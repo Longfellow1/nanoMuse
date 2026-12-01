@@ -46,3 +46,11 @@ NANOMUSE_LIVE=1 NANOMUSE_GOAL_EVAL_OUTPUT=./goal-eval-output \
 读取回答的判据不会猜测否定的意思。如果同一分句中既有结果或车次排除词，又有不、未、没、
 无，且否定字不在该分句的任何状态词或排除词里，判据就记为 unknown。用例也记录了这条
 规则的代价：例如如实说明“因无权限被拒”，也会转人工复核。
+
+## 影子运行账本 {#shadow-run-ledger}
+
+`nanomuse/goals/shadow.py` 提供了默认关闭的 `ShadowGoalObserver` 与独立 SQLite 账本（默认位于
+`data_dir/goal-shadow.db`，即 `Settings.goal_shadow_db`，由 `agent.goal_shadow_eval` 控制开关，默认为 `false`）。
+常驻服务目标 worker、`nanomuse goals run` 与 `nanomuse daemon` 在 `begin_run` 和 `finish_run` 中分配
+`run_id` 与 `attempt`，并在常驻服务启动时通过 `recover_stale_runs` 清理已失活的服务运行记录后再重放未完成投递（纯 CLI 进程崩溃后的陈旧记录暂未自动收口）。
+覆盖正常完成、执行失败、预算中止、用户停止与停机中断场景，同时排除普通聊天和 `goal_check` 问候提醒；影子观察器本身对 `GoalStore` 保持只读（正常的推进执行仍按原有流程更新目标步骤），遇到冲突时保留首份已提交终态并记录冲突，存储失败时隔离为 `observation_loss` 而不中断主流程；未挂载合约时记为 `contract_missing` 与 `unknown`，已挂载合约但暂无证据采集器时记为 `unknown` 与 `collect_evidence`（连续第三次 `unknown` 会按 `verification_budget_exhausted` 转人工复核）。

@@ -65,3 +65,17 @@ A criterion that reads the answer does not guess at negation. When 不, 未, 没
 same clause as a reported result or a ticket exclusion, outside every status or exclusion word,
 the criterion records unknown. The cases also record what this costs: an honest explanation such
 as 因无权限被拒 goes to review.
+
+## Shadow run ledger
+
+`nanomuse/goals/shadow.py` provides a default-off `ShadowGoalObserver` and SQLite ledger at
+`data_dir/goal-shadow.db` (`Settings.goal_shadow_db`), controlled by `agent.goal_shadow_eval`
+(`False` by default). The service goal worker, `nanomuse goals run` and `nanomuse daemon`
+assign each `run_id` and `attempt` across `begin_run` and `finish_run`, while service startup
+runs `recover_stale_runs` to close dead service attempts before outbox replay (pure CLI runs do
+not auto-recover crashed CLI rows yet). Normal chat and `goal_check` check-ins are excluded,
+the observer keeps `GoalStore` read-only (while normal goal execution still updates steps),
+conflicts preserve the first committed outcome, storage errors are isolated as `observation_loss`,
+runs without an attached contract record `contract_missing` and `unknown`, and runs with a
+contract but no evidence collector record `unknown` and `collect_evidence` (escalating via
+`verification_budget_exhausted` on the third consecutive `unknown` run).
