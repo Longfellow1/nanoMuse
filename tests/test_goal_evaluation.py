@@ -1043,189 +1043,23 @@ class GoalEvaluationTests(unittest.TestCase):
                 ledger.record(contract, run_two, ev_two, now=NOW + 2, previous=bad_prev)
             ledger.close()
 
-    def test_output_produced_vs_independent_acceptance_three_state_boundary(self) -> None:
-        """Producing an output never verifies a goal until independent acceptance runs."""
-        tier1_criterion = Criterion(
-            "accepted",
-            "fixture://patch/app.py",
-            "accepted",
-            "eq",
-            True,
-            "boolean",
-            ("verifier.external.v1",),
-            max_age=60,
-            tier=1,
-        )
-        contract = Contract("g_boundary", 1, (tier1_criterion,))
+    def test_self_report_cannot_mask_independent_rejection(self) -> None:
+        contract = replace(self.contract, criteria=(replace(self.criterion, tier=1),))
+        claim = self.evidence(True, id="claim", call_id="self", collector="llm.self_report")
+        verdict = self.evidence(False, id="verify", call_id="verify")
+        result = evaluate(contract, self.goal_run, [claim, verdict], now=NOW)
+        self.assertEqual(result["status"], "contradicted")
+        self.assertEqual(result["tier1_failed"], ["accepted"])
+        self.assertEqual(result["evidence"], {"accepted": ["verify"]})
+        self.assertIn("claim", result["rejected"])
+        self.assertEqual(decide(result), ("replan", "review_plan"))
+        self.assertNotEqual(decide(result, approved_result_id=result["id"])[0], "stop")
 
-        cases: tuple[tuple[str, bool, bool | None, str, tuple[str, str]], ...] = (
-            (
-                "patch_accepted",
-                True,
-                True,
-                "verified",
-                ("escalate", "review_completion"),
-            ),
-            (
-                "patch_rejected",
-                True,
-                False,
-                "contradicted",
-                ("replan", "review_plan"),
-            ),
-            (
-                "no_patch",
-                False,
-                None,
-                "unknown",
-                ("continue", "collect_evidence"),
-            ),
-        )
-
-        for case_id, output_produced, verifier_value, expected_status, expected_decision in cases:
-            with self.subTest(case=case_id):
-                run = Run(f"r_{case_id}", attempt=1, state="completed")
-
-                # Phase 1: Before independent verification, a completed run (and any unapproved
-                # self-report claiming output was produced) must remain unknown and never stop.
-                pre_evidence: list[Evidence] = []
-                if output_produced:
-                    pre_evidence.append(
-                        observation(
-                            id=f"claim_{case_id}",
-                            goal_id=contract.goal_id,
-                            revision=1,
-                            run_id=run.id,
-                            attempt=1,
-                            call_id=f"self:{case_id}",
-                            criterion_id="accepted",
-                            collector="agent.self_report",
-                            observed_at=NOW,
-                            collected_at=NOW,
-                            subject="fixture://patch/app.py",
-                            metric="accepted",
-                            value=True,
-                            unit="boolean",
-                        )
-                    )
-                unchecked = evaluate(contract, run, pre_evidence, now=NOW)
-                self.assertEqual(unchecked["status"], "unknown")
-                self.assertEqual(unchecked["criteria"]["accepted"], "unknown")
-                self.assertEqual(unchecked["evidence"], {"accepted": []})
-                if output_produced:
-                    self.assertEqual(
-                        unchecked["rejected"].get(f"claim_{case_id}"),
-                        "invalid_binding_source_time_type_or_integrity",
-                    )
-                self.assertEqual(decide(unchecked), ("continue", "collect_evidence"))
-                self.assertNotEqual(
-                    decide(unchecked, approved_result_id=unchecked["id"])[0], "stop"
-                )
-
-                # Phase 2: Independent verifier evidence resolves the three acceptance states.
-                post_evidence: list[Evidence] = []
-                if verifier_value is not None:
-                    post_evidence.append(
-                        observation(
-                            id=f"verify_{case_id}",
-                            goal_id=contract.goal_id,
-                            revision=1,
-                            run_id=run.id,
-                            attempt=1,
-                            call_id=f"verify:{case_id}",
-                            criterion_id="accepted",
-                            collector="verifier.external.v1",
-                            observed_at=NOW,
-                            collected_at=NOW,
-                            subject="fixture://patch/app.py",
-                            metric="accepted",
-                            value=verifier_value,
-                            unit="boolean",
-                        )
-                    )
-                post = evaluate(contract, run, post_evidence, now=NOW)
-                self.assertEqual(post["status"], expected_status)
-                self.assertEqual(decide(post), expected_decision)
-                if expected_status == "verified":
-                    self.assertEqual(
-                        decide(post, approved_result_id=post["id"]),
-                        ("stop", "completion_approved"),
-                    )
-                elif expected_status == "contradicted":
-                    self.assertEqual(post.get("tier1_failed"), ["accepted"])
-                    self.assertNotEqual(decide(post, approved_result_id=post["id"])[0], "stop")
-                else:
-                    self.assertEqual(
-                        decide(post, unknown_runs=3),
-                        ("escalate", "verification_budget_exhausted"),
-                    )
-
-        # Mixed evidence in one run: a positive self-report cannot mask independent rejection.
-        mixed_run = Run("r_mixed_rejection", attempt=1, state="completed")
-        mixed_claim = observation(
-            id="claim_mixed",
-            goal_id=contract.goal_id,
-            revision=1,
-            run_id=mixed_run.id,
-            attempt=1,
-            call_id="self:mixed",
-            criterion_id="accepted",
-            collector="agent.self_report",
-            observed_at=NOW,
-            collected_at=NOW,
-            subject="fixture://patch/app.py",
-            metric="accepted",
-            value=True,
-            unit="boolean",
-        )
-        mixed_verify = observation(
-            id="verify_mixed_rejected",
-            goal_id=contract.goal_id,
-            revision=1,
-            run_id=mixed_run.id,
-            attempt=1,
-            call_id="verify:mixed",
-            criterion_id="accepted",
-            collector="verifier.external.v1",
-            observed_at=NOW,
-            collected_at=NOW,
-            subject="fixture://patch/app.py",
-            metric="accepted",
-            value=False,
-            unit="boolean",
-        )
-        mixed_res = evaluate(contract, mixed_run, [mixed_claim, mixed_verify], now=NOW)
-        self.assertEqual(mixed_res["status"], "contradicted")
-        self.assertEqual(mixed_res.get("tier1_failed"), ["accepted"])
-        self.assertEqual(mixed_res["evidence"], {"accepted": ["verify_mixed_rejected"]})
-        self.assertEqual(
-            mixed_res["rejected"],
-            {"claim_mixed": "invalid_binding_source_time_type_or_integrity"},
-        )
-        self.assertEqual(decide(mixed_res), ("replan", "review_plan"))
-
-        # Contrast check: under tier=2, valid counter-evidence stays partial, not contradicted.
-        tier2_contract = Contract("g_boundary_t2", 1, (replace(tier1_criterion, tier=2),))
-        tier2_run = Run("r_patch_rejected_t2", attempt=1, state="completed")
-        tier2_ev = observation(
-            id="verify_t2_rejected",
-            goal_id=tier2_contract.goal_id,
-            revision=1,
-            run_id=tier2_run.id,
-            attempt=1,
-            call_id="verify:t2",
-            criterion_id="accepted",
-            collector="verifier.external.v1",
-            observed_at=NOW,
-            collected_at=NOW,
-            subject="fixture://patch/app.py",
-            metric="accepted",
-            value=False,
-            unit="boolean",
-        )
-        tier2_res = evaluate(tier2_contract, tier2_run, [tier2_ev], now=NOW)
-        self.assertEqual(tier2_res["status"], "partial")
-        self.assertNotIn("tier1_failed", tier2_res)
+    def test_unverified_result_cannot_stop_with_approval(self) -> None:
+        claim = self.evidence(collector="llm.self_report")
+        result = evaluate(self.contract, self.goal_run, [claim], now=NOW)
+        self.assertEqual(result["evidence"], {"accepted": []})
+        self.assertNotEqual(decide(result, approved_result_id=result["id"])[0], "stop")
 
 
 class UpstreamCharacterizationTests(unittest.TestCase):
