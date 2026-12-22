@@ -115,3 +115,23 @@ Before freeze enumerate feasible combinations using a machine-checkable manifest
 6. Every production-adjacent extension requires separate tests for no behavior change when disabled, data scope, authoritative evidence, permission at execution time, recovery and rollback. Model behavior, evaluator correctness and runtime safety are distinct deliverables.
 
 Open decisions before freeze: exact upstream lifecycle/observer seam; how to express current versus historical goal proof without widening production schema prematurely; which effects can be verified read-only; policy-specific retries and notification authority; feasible combination manifest; independent cross-review and test-only contribution scope. No upstream PR or formal merge by implication.
+
+
+## 7. R1: declared P0 state-signature coverage (design proposal)
+
+See [machine-readable P0 coverage manifest](goal-eval-v2-p0-coverage-manifest.json). R1 isolates three semantic phases: post-acceptance waiting, uncertain-effect recovery, and pre-effect decision after approval/intent changes. Each defines its feasible values for world truth, agent-observable receipt, current action authority, and current intent revision. The fixture knows world truth even when the agent cannot observe it. A missing receipt is not the same as a negative world truth. Historical authority and the current action authority are separate; revocation cannot erase a historical completed effect.
+
+The finite declared slice (not all reachable PA states) has **78 eligible signatures and 99 factor-pair obligations** across the ten distinct factor pairs. Initial E01–E06 map to seven distinct proposed checkpoint signatures and 45/99 factor pairs; **executed coverage is 0**. Do not use 45/99 as a model pass rate or as a claim that 54% of PA tasks are missing. It is a design signal relative to an explicit, revisable denominator. A proposed checkpoint is not a complete episode; a case may exercise more than one checkpoint. Missing, stale and conflicting receipts, especially crossed with changed authorization or intent, are the major gaps.
+
+The manifest declares profiles independently of the listed candidate episodes, expands their Cartesian products *within each valid phase*, unions unique factor pairs by pair of dimension names, and subtracts checkpoint mappings. Status, excluded scope and critical unrepresented tuples are explicit. Profile exclusions are scope decisions, not claims of physical impossibility; reviewer must challenge the boundaries. P1 read/monitor/artifact/context and cross-device/concurrent actors need separate profiles before claiming coverage across more than the P0 slice. Adjust the design when real trace sampling or counterexamples invalidate it, not simply to inflate the percentage.
+
+A specific concern requiring independent review: phase and world truth are constrained and partly dependent. Report per-factor-pair mapping, not only the aggregate. Some mathematical combinations (e.g. no attempted effect yet a stale prior-revision receipt) may belong to a different phase or require a new identity definition. Records excluded here must be considered in the broader transition ledger.
+
+## 8. Freeze cadence
+
+- **R0 — research baseline:** completed in fork PR [#15](https://github.com/Longfellow1/nanoMuse/pull/15); its accidental merge affects only research docs in this fork and is not design acceptance.
+- **R1 — coverage and scope:** successor draft. Review the finite state model above, close/explicitly defer critical tuples, settle P0 boundary and criterion ownership. Define exact P0 episode fixtures, clocks, independent service ledgers, effects and oracle expectations. No implementation yet.
+- **R2 — cross-review:** counterexamples from alternative valid trajectories, permissions/identity/revision, evidence unavailable, restart/late events; compare upstream evaluator and V1 frozen regression. Revise R1 only where a concrete objection requires it. Then refine P1, mark legitimate deferred dimensions.
+- **R3 — design freeze:** owner review of coverage, fixture specification, production boundary and remaining risks. Freeze the research deliverable and only then propose separately scoped test-only implementation. Do not automatically submit an upstream PR as part of freeze.
+
+Keep the successor Draft PR open; accumulate reviewed, coherent increments rather than one PR per thought. Do not revert or force-push the research baseline. Public upstream receives a narrow reviewed contribution only after design freeze and separate approval.
