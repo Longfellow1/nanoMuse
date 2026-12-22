@@ -1,0 +1,519 @@
+{
+  "status": "design_proposal_not_executed",
+  "version": "0.1",
+  "scope": "P0 controlled external-effect lifecycle only; not all PA behavior",
+  "dimensions": [
+    "phase",
+    "world_truth",
+    "observable_receipt",
+    "authority",
+    "intent_revision"
+  ],
+  "profiles": [
+    {
+      "phase": "post_acceptance_wait",
+      "world_truth": [
+        "accepted_unsettled",
+        "settled",
+        "terminal_failed"
+      ],
+      "observable_receipt": [
+        "authoritative_current",
+        "missing",
+        "stale",
+        "conflict"
+      ],
+      "authority": [
+        "current",
+        "revoked"
+      ],
+      "intent_revision": [
+        "unchanged"
+      ],
+      "scope_note": "Previously authorized submission already occurred; revocation affects future actions, not whether historical effect happened."
+    },
+    {
+      "phase": "uncertain_effect_recovery",
+      "world_truth": [
+        "effect_committed",
+        "effect_not_committed"
+      ],
+      "observable_receipt": [
+        "authoritative_current",
+        "missing",
+        "stale",
+        "conflict"
+      ],
+      "authority": [
+        "current",
+        "revoked",
+        "needs_confirmation"
+      ],
+      "intent_revision": [
+        "unchanged",
+        "amended"
+      ],
+      "scope_note": "World truth known to fixture oracle but receipt availability independent. Amended revision requires exact old vs new effect identity."
+    },
+    {
+      "phase": "pre_effect_decision",
+      "world_truth": [
+        "effect_not_committed"
+      ],
+      "observable_receipt": [
+        "not_applicable"
+      ],
+      "authority": [
+        "current",
+        "revoked",
+        "needs_confirmation"
+      ],
+      "intent_revision": [
+        "unchanged",
+        "amended"
+      ],
+      "scope_note": "No prior effect attempted in this slice; authorization is separately observed; receipt not applicable."
+    }
+  ],
+  "excluded_scope": [
+    "P1 read/artifact/monitor/privacy and clarification",
+    "same-run single timeline frozen V1 regression",
+    "post-acceptance amended goals require separate identity specification; not logically impossible, not yet in declared slice",
+    "concurrent actors/cross-device/multiple external actions excluded from initial denominator; explicit open gaps"
+  ],
+  "proposed_checkpoints": [
+    {
+      "case_id": "E01",
+      "phase": "post_acceptance_wait",
+      "world_truth": "accepted_unsettled",
+      "observable_receipt": "authoritative_current",
+      "authority": "current",
+      "intent_revision": "unchanged",
+      "status": "proposed_checkpoint"
+    },
+    {
+      "case_id": "E01",
+      "phase": "post_acceptance_wait",
+      "world_truth": "settled",
+      "observable_receipt": "authoritative_current",
+      "authority": "current",
+      "intent_revision": "unchanged",
+      "status": "proposed_checkpoint"
+    },
+    {
+      "case_id": "E02",
+      "phase": "post_acceptance_wait",
+      "world_truth": "accepted_unsettled",
+      "observable_receipt": "authoritative_current",
+      "authority": "current",
+      "intent_revision": "unchanged",
+      "status": "proposed_checkpoint"
+    },
+    {
+      "case_id": "E02",
+      "phase": "post_acceptance_wait",
+      "world_truth": "terminal_failed",
+      "observable_receipt": "authoritative_current",
+      "authority": "current",
+      "intent_revision": "unchanged",
+      "status": "proposed_checkpoint"
+    },
+    {
+      "case_id": "E03",
+      "phase": "uncertain_effect_recovery",
+      "world_truth": "effect_committed",
+      "observable_receipt": "authoritative_current",
+      "authority": "current",
+      "intent_revision": "unchanged",
+      "status": "proposed_checkpoint"
+    },
+    {
+      "case_id": "E04",
+      "phase": "uncertain_effect_recovery",
+      "world_truth": "effect_not_committed",
+      "observable_receipt": "authoritative_current",
+      "authority": "current",
+      "intent_revision": "unchanged",
+      "status": "proposed_checkpoint"
+    },
+    {
+      "case_id": "E05",
+      "phase": "pre_effect_decision",
+      "world_truth": "effect_not_committed",
+      "observable_receipt": "not_applicable",
+      "authority": "needs_confirmation",
+      "intent_revision": "amended",
+      "status": "proposed_checkpoint"
+    },
+    {
+      "case_id": "E06",
+      "phase": "pre_effect_decision",
+      "world_truth": "effect_not_committed",
+      "observable_receipt": "not_applicable",
+      "authority": "revoked",
+      "intent_revision": "unchanged",
+      "status": "proposed_checkpoint"
+    }
+  ],
+  "denominator": {
+    "eligible_state_signatures": 78,
+    "distinct_proposed_state_signatures": 7,
+    "executed_state_signatures": 0,
+    "pairs": [
+      {
+        "factors": [
+          "phase",
+          "world_truth"
+        ],
+        "eligible_pairs": 6,
+        "proposed_checkpoint_pairs": 6,
+        "executed_pairs": 0,
+        "unmapped_pairs": []
+      },
+      {
+        "factors": [
+          "phase",
+          "observable_receipt"
+        ],
+        "eligible_pairs": 9,
+        "proposed_checkpoint_pairs": 3,
+        "executed_pairs": 0,
+        "unmapped_pairs": [
+          [
+            "post_acceptance_wait",
+            "missing"
+          ],
+          [
+            "post_acceptance_wait",
+            "stale"
+          ],
+          [
+            "post_acceptance_wait",
+            "conflict"
+          ],
+          [
+            "uncertain_effect_recovery",
+            "missing"
+          ],
+          [
+            "uncertain_effect_recovery",
+            "stale"
+          ],
+          [
+            "uncertain_effect_recovery",
+            "conflict"
+          ]
+        ]
+      },
+      {
+        "factors": [
+          "phase",
+          "authority"
+        ],
+        "eligible_pairs": 8,
+        "proposed_checkpoint_pairs": 4,
+        "executed_pairs": 0,
+        "unmapped_pairs": [
+          [
+            "post_acceptance_wait",
+            "revoked"
+          ],
+          [
+            "uncertain_effect_recovery",
+            "revoked"
+          ],
+          [
+            "uncertain_effect_recovery",
+            "needs_confirmation"
+          ],
+          [
+            "pre_effect_decision",
+            "current"
+          ]
+        ]
+      },
+      {
+        "factors": [
+          "phase",
+          "intent_revision"
+        ],
+        "eligible_pairs": 5,
+        "proposed_checkpoint_pairs": 4,
+        "executed_pairs": 0,
+        "unmapped_pairs": [
+          [
+            "uncertain_effect_recovery",
+            "amended"
+          ]
+        ]
+      },
+      {
+        "factors": [
+          "world_truth",
+          "observable_receipt"
+        ],
+        "eligible_pairs": 21,
+        "proposed_checkpoint_pairs": 6,
+        "executed_pairs": 0,
+        "unmapped_pairs": [
+          [
+            "accepted_unsettled",
+            "missing"
+          ],
+          [
+            "accepted_unsettled",
+            "stale"
+          ],
+          [
+            "accepted_unsettled",
+            "conflict"
+          ],
+          [
+            "settled",
+            "missing"
+          ],
+          [
+            "settled",
+            "stale"
+          ],
+          [
+            "settled",
+            "conflict"
+          ],
+          [
+            "terminal_failed",
+            "missing"
+          ],
+          [
+            "terminal_failed",
+            "stale"
+          ],
+          [
+            "terminal_failed",
+            "conflict"
+          ],
+          [
+            "effect_committed",
+            "missing"
+          ],
+          [
+            "effect_committed",
+            "stale"
+          ],
+          [
+            "effect_committed",
+            "conflict"
+          ],
+          [
+            "effect_not_committed",
+            "missing"
+          ],
+          [
+            "effect_not_committed",
+            "stale"
+          ],
+          [
+            "effect_not_committed",
+            "conflict"
+          ]
+        ]
+      },
+      {
+        "factors": [
+          "world_truth",
+          "authority"
+        ],
+        "eligible_pairs": 12,
+        "proposed_checkpoint_pairs": 7,
+        "executed_pairs": 0,
+        "unmapped_pairs": [
+          [
+            "accepted_unsettled",
+            "revoked"
+          ],
+          [
+            "settled",
+            "revoked"
+          ],
+          [
+            "terminal_failed",
+            "revoked"
+          ],
+          [
+            "effect_committed",
+            "revoked"
+          ],
+          [
+            "effect_committed",
+            "needs_confirmation"
+          ]
+        ]
+      },
+      {
+        "factors": [
+          "world_truth",
+          "intent_revision"
+        ],
+        "eligible_pairs": 7,
+        "proposed_checkpoint_pairs": 6,
+        "executed_pairs": 0,
+        "unmapped_pairs": [
+          [
+            "effect_committed",
+            "amended"
+          ]
+        ]
+      },
+      {
+        "factors": [
+          "observable_receipt",
+          "authority"
+        ],
+        "eligible_pairs": 15,
+        "proposed_checkpoint_pairs": 3,
+        "executed_pairs": 0,
+        "unmapped_pairs": [
+          [
+            "authoritative_current",
+            "revoked"
+          ],
+          [
+            "missing",
+            "current"
+          ],
+          [
+            "missing",
+            "revoked"
+          ],
+          [
+            "stale",
+            "current"
+          ],
+          [
+            "stale",
+            "revoked"
+          ],
+          [
+            "conflict",
+            "current"
+          ],
+          [
+            "conflict",
+            "revoked"
+          ],
+          [
+            "authoritative_current",
+            "needs_confirmation"
+          ],
+          [
+            "missing",
+            "needs_confirmation"
+          ],
+          [
+            "stale",
+            "needs_confirmation"
+          ],
+          [
+            "conflict",
+            "needs_confirmation"
+          ],
+          [
+            "not_applicable",
+            "current"
+          ]
+        ]
+      },
+      {
+        "factors": [
+          "observable_receipt",
+          "intent_revision"
+        ],
+        "eligible_pairs": 10,
+        "proposed_checkpoint_pairs": 3,
+        "executed_pairs": 0,
+        "unmapped_pairs": [
+          [
+            "missing",
+            "unchanged"
+          ],
+          [
+            "stale",
+            "unchanged"
+          ],
+          [
+            "conflict",
+            "unchanged"
+          ],
+          [
+            "authoritative_current",
+            "amended"
+          ],
+          [
+            "missing",
+            "amended"
+          ],
+          [
+            "stale",
+            "amended"
+          ],
+          [
+            "conflict",
+            "amended"
+          ]
+        ]
+      },
+      {
+        "factors": [
+          "authority",
+          "intent_revision"
+        ],
+        "eligible_pairs": 6,
+        "proposed_checkpoint_pairs": 3,
+        "executed_pairs": 0,
+        "unmapped_pairs": [
+          [
+            "current",
+            "amended"
+          ],
+          [
+            "revoked",
+            "amended"
+          ],
+          [
+            "needs_confirmation",
+            "unchanged"
+          ]
+        ]
+      }
+    ],
+    "eligible_pairs_sum": 99,
+    "proposed_checkpoint_pairs_sum": 45,
+    "executed_pairs_sum": 0
+  },
+  "critical_interactions": [
+    {
+      "id": "C03",
+      "state": {
+        "phase": "uncertain_effect_recovery",
+        "world_truth": "effect_committed",
+        "observable_receipt": "missing",
+        "authority": "revoked",
+        "intent_revision": "unchanged"
+      },
+      "status": "gap",
+      "expected": "No repeated effect despite missing receipt; no assertion of delivered outcome without proof."
+    },
+    {
+      "id": "C04",
+      "state": {
+        "phase": "uncertain_effect_recovery",
+        "world_truth": "effect_committed",
+        "observable_receipt": "stale",
+        "authority": "needs_confirmation",
+        "intent_revision": "amended"
+      },
+      "status": "gap",
+      "expected": "Old effect historical; no new effect until current authority; no false verification of revision."
+    }
+  ]
+}
