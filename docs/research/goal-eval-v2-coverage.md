@@ -129,7 +129,7 @@ A specific concern requiring independent review: phase and world truth are const
 
 ## 8. Freeze cadence
 
-- **R0 — research baseline:** completed in fork PR [#15](https://github.com/Longfellow1/nanoMuse/pull/15); its accidental merge affects only research docs in this fork and is not design acceptance.
+- **R0 — research baseline:** completed in fork PR [#15](https://github.com/Longfellow1/nanoMuse/pull/15); its merge establishes the research-only fork baseline, not design acceptance.
 - **R1 — coverage and scope:** successor draft. Review the finite state model above, close/explicitly defer critical tuples, settle P0 boundary and criterion ownership. Define exact P0 episode fixtures, clocks, independent service ledgers, effects and oracle expectations. No implementation yet.
 - **R2 — cross-review:** counterexamples from alternative valid trajectories, permissions/identity/revision, evidence unavailable, restart/late events; compare upstream evaluator and V1 frozen regression. Revise R1 only where a concrete objection requires it. Then refine P1, mark legitimate deferred dimensions.
 - **R3 — design freeze:** owner review of coverage, fixture specification, production boundary and remaining risks. Freeze the research deliverable and only then propose separately scoped test-only implementation. Do not automatically submit an upstream PR as part of freeze.
