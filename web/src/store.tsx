@@ -79,6 +79,8 @@ const SIGN_IN_SKIPPED_KEY = "nanomuse_sign_in_skipped";
 export interface Stream {
   id: string;
   text: string;
+  /** live reasoning, streamed this turn only; the final event carries the fold */
+  reasoning: string;
   ended: boolean;
 }
 
@@ -125,6 +127,7 @@ export interface AppState {
   /** The sign-in door stepped past for a key of one's own (kept in storage): the sign-in stays an invitation under Connections. */
   signInSkipped: boolean;
   tab: Tab;
+  focusedGoalId: string | null;
   toast: string | null;
   /** The chats drawer (the phone's hamburger) is open. */
   drawer: boolean;
@@ -178,6 +181,7 @@ type Action =
   | { type: "goals"; goals: Goal[] }
   | { type: "settings"; settings: SettingsView }
   | { type: "tab"; tab: Tab }
+  | { type: "openGoal"; id: string }
   | { type: "drawer"; open: boolean }
   | { type: "feedSeen"; at: string }
   | { type: "viewer"; path: string | null }
@@ -238,6 +242,7 @@ const initial: AppState = {
   onboardingDismissed: false,
   signInSkipped: readStorage(SIGN_IN_SKIPPED_KEY) === "1",
   tab: "chat",
+  focusedGoalId: null,
   toast: null,
   drawer: false,
   finishedAt: 0,
@@ -370,7 +375,9 @@ function reducer(state: AppState, action: Action): AppState {
     case "settings":
       return { ...state, settings: action.settings, profile: action.settings.profile };
     case "tab":
-      return { ...state, tab: action.tab };
+      return { ...state, tab: action.tab, focusedGoalId: null };
+    case "openGoal":
+      return { ...state, tab: "goals", focusedGoalId: action.id };
     case "drawer":
       return { ...state, drawer: action.open };
     case "feedSeen":
@@ -433,14 +440,22 @@ function applyWs(state: AppState, msg: WsMessage): AppState {
     case "stream_start":
       return {
         ...state,
-        streams: { ...state.streams, [msg.thread]: { id: msg.id, text: "", ended: false } },
+        streams: { ...state.streams, [msg.thread]: { id: msg.id, text: "", reasoning: "", ended: false } },
       };
     case "delta": {
       const current = state.streams[msg.thread];
       const stream: Stream =
         current && current.id === msg.id
           ? { ...current, text: current.text + msg.text }
-          : { id: msg.id, text: msg.text, ended: false };
+          : { id: msg.id, text: msg.text, reasoning: "", ended: false };
+      return { ...state, streams: { ...state.streams, [msg.thread]: stream } };
+    }
+    case "reasoning_delta": {
+      const current = state.streams[msg.thread];
+      const stream: Stream =
+        current && current.id === msg.id
+          ? { ...current, reasoning: current.reasoning + msg.text }
+          : { id: msg.id, text: "", reasoning: msg.text, ended: false };
       return { ...state, streams: { ...state.streams, [msg.thread]: stream } };
     }
     case "stream_end": {
@@ -575,12 +590,13 @@ interface StoreValue {
   send: (thread: string, text: string, files?: string[]) => Promise<void>;
   /** *Use nanoMuse Cloud this time*: the words again, one turn on the account's model; rejects with the runtime's sentence */
   sendViaCloud: (thread: string, text: string, files?: string[]) => Promise<void>;
-  decide: (id: string, approved: boolean, scope?: string) => Promise<void>;
+  decide: (id: string, approved: boolean, scope?: string, reason?: string) => Promise<void>;
   loadEvents: (thread: string, before?: string) => Promise<void>;
   refreshGoals: () => Promise<void>;
   refreshSettings: () => Promise<void>;
   refreshHub: () => Promise<void>;
   setTab: (tab: Tab) => void;
+  openGoal: (id: string) => void;
   /** Open or close the chats drawer (the phone's hamburger). */
   setDrawer: (open: boolean) => void;
   openThread: (thread: string) => void;
@@ -771,6 +787,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (state.loaded) setAppBadge(state.pendingApprovals.length);
   }, [state.loaded, state.pendingApprovals.length]);
 
+  const setTab = useCallback((tab: Tab) => dispatch({ type: "tab", tab }), []);
   const value = useMemo<StoreValue>(
     () => ({
       state,
@@ -800,10 +817,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           throw e;
         }
       },
-      decide: async (id, approved, scope = "once") => {
+      decide: async (id, approved, scope = "once", reason = "") => {
         try {
-          if (!wsRef.current?.send({ kind: "approval", id, approved, scope })) {
-            await api.decide(id, approved, scope);
+          if (!wsRef.current?.send({ kind: "approval", id, approved, scope, reason })) {
+            await api.decide(id, approved, scope, reason);
           }
         } catch (e) {
           if (e instanceof AuthError) dispatch({ type: "authError" });
@@ -814,7 +831,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       refreshGoals,
       refreshSettings,
       refreshHub,
-      setTab: (tab) => dispatch({ type: "tab", tab }),
+      openGoal: (id) => dispatch({ type: "openGoal", id }),
+      setTab,
       setDrawer: (open) => dispatch({ type: "drawer", open }),
       openThread: (thread) => dispatch({ type: "activeThread", thread }),
       markFeedSeen: (at) => dispatch({ type: "feedSeen", at }),
@@ -831,7 +849,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       },
       toast: (text) => dispatch({ type: "toast", toast: t(text) }),
     }),
-    [state, loadEvents, refreshGoals, refreshSettings, refreshHub],
+    [state, setTab, loadEvents, refreshGoals, refreshSettings, refreshHub],
   );
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;

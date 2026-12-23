@@ -4,36 +4,66 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import tempfile
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from nanomuse import prompts
+from nanomuse.agent.context import fit_context
 from nanomuse.calendar import CalendarFeeds
 from nanomuse.config import Settings
 from nanomuse.contacts import ContactBook
 from nanomuse.goals import GoalStore
+from nanomuse.llm import budget as task_budget
 from nanomuse.llm import session as llm_session
 from nanomuse.llm.base import BaseLLM
 from nanomuse.llm.vision import keep_newest_images
 from nanomuse.logger import logger
 from nanomuse.memory import MemoryItem, MemoryStore
+from nanomuse.persona_docs import PersonaDocStore
 from nanomuse.runtime import device
-from nanomuse.schema import AgentState, Attachment, Message, Role, ToolResult
+from nanomuse.schema import (
+    AgentState,
+    Attachment,
+    Message,
+    RiskLevel,
+    Role,
+    ToolCall,
+    ToolResult,
+    new_id,
+)
 from nanomuse.sentinel import AuditLog, Sentinel
 from nanomuse.skills import SkillLibrary
-from nanomuse.tools.base import ToolCollection
+from nanomuse.tools.base import BaseTool, CallAssessment, ToolCollection
 from nanomuse.ui import UI
+
+MAX_SANDBOX_WRITE_RETRIES = 2
+SANDBOX_WRITE_RETRY_DELAYS = (0.2, 0.5)
+
+
+def _format_retry_summary(retries: list[dict[str, Any]]) -> str:
+    parts = []
+    for entry in retries:
+        outcome = "succeeded" if entry["ok"] else f"failed: {entry['last_error']}"
+        parts.append(
+            f"{entry['summary']} (retried {entry['retries']} time(s) after "
+            f"'{entry['first_error']}'; {outcome})"
+        )
+    return "[Retry summary] " + "; ".join(parts)
 
 
 class Incoming:
     """A user message on its way to the agent: the text, what was attached to it, the
     language of the client's screens (a BCP-47 tag, "" when the client did not say), and,
     for *Use nanoMuse Cloud this time*, the model client this one turn runs on (``llm``)
-    and its id (``model``); None and "" for a turn on the configured model."""
+    and its id (``model``); None and "" for a turn on the configured model. ``run`` is what
+    set the turn going, in the relay's word (``person``, ``schedule``, ``feed``, ``goal``,
+    ``hub``; docs/cloud.md "Provenance")."""
 
-    __slots__ = ("files", "language", "llm", "model", "text")
+    __slots__ = ("delivery", "files", "language", "llm", "model", "run", "text")
 
     def __init__(
         self,
@@ -42,12 +72,16 @@ class Incoming:
         language: str = "",
         llm: BaseLLM | None = None,
         model: str = "",
+        delivery: str = "",
+        run: str = "person",
     ):
         self.text = text
         self.files = files or []
         self.language = language
         self.llm = llm
         self.model = model
+        self.delivery = delivery
+        self.run = run
 
 
 class MuseAgent:
@@ -85,14 +119,22 @@ class MuseAgent:
         # The id model calls carry for a vendor that wants one per conversation (OpenCode Go):
         # the thread's, else one of this agent's own for as long as it lives.
         self.session_id = conversation_id or llm_session.new_fallback()
+        # the id the record keeps the latest model call under and where it was kept
+        # (``cloud`` or ``own``; ""/"" before the first), for the notes about the turn
+        self.last_call: tuple[str, str] = ("", "")
         self.messages: list[Message] = []
         self.state = AgentState.IDLE
         self.turns = 0
+        self.last_retry_summary = ""
+        self.last_stop_reason = ""
+        self.last_turn_calls: list[dict[str, Any]] = []
         # Optional queue of user messages that arrive *while* a run is in progress (the app
         # lets you interrupt or pile on requests). They are folded into the conversation
         # before the next model call instead of waiting for the current run to finish.
         self.inbox: asyncio.Queue[str | Incoming] | None = None
         self._told_no_vision = False
+        self.last_budget: dict[str, Any] = {}
+        self._task_start = 0
         # The language of the screens the person reads this conversation on, from the latest
         # message that said (a BCP-47 tag); the language rule names it ahead of the script
         # of one message. "" means no client has said, and the script decides.
@@ -106,23 +148,49 @@ class MuseAgent:
             return 0
         count = 0
         while not self.inbox.empty():
+            # a look at the head before taking it: what must run as a turn of its own stays
+            item = self.inbox._queue[0]  # type: ignore[attr-defined]
+            incoming = item if isinstance(item, Incoming) else Incoming(item)
+            if (
+                incoming.llm is not None
+                or incoming.model
+                or incoming.delivery
+                or (self.settings.sentinel.mode == "unattended_local" and incoming.run != "person")
+            ):
+                # A one-turn client belongs to the queued turn, not to the run that happens
+                # to be in progress, and scheduled work (a reminder, a routine, a trigger)
+                # is a background run with a purpose of its own that acknowledges its
+                # source when it ends. A non-local request also needs its own approval scope.
+                break
             try:
-                item = self.inbox.get_nowait()
+                self.inbox.get_nowait()
             except asyncio.QueueEmpty:  # pragma: no cover
                 break
-            incoming = item if isinstance(item, Incoming) else Incoming(item)
             if incoming.language:
                 self.ui_language = incoming.language
-            self.messages.append(self.user_message(incoming.text, incoming.files))
-            self.audit.record("user_message", content=incoming.text, interjected=True)
+            text = self._expand_skill(incoming.text)
+            self.messages.append(self.user_message(text, incoming.files))
+            self.audit.record("user_message", content=text, interjected=True)
             count += 1
         return count
+
+    def _expand_skill(self, text: str) -> str:
+        """A message that opens with a skill's slash command (``/weekly-review …``) gets
+        the skill's instructions, whether it starts a turn or is folded into one already
+        running."""
+        if self.skills is not None and "skills" in self.tools:
+            return self.skills.expand(text)
+        return text
 
     def user_message(self, text: str, files: list[Attachment] | None = None) -> Message:
         """The user's message as the model gets it: the text, a line per attached file
         (path and what it is), and the pictures as images when the model takes them."""
         if not files:
-            return Message.user(text)
+            return Message(
+                role=Role.USER,
+                content=text,
+                meta={"user_request": True, "request_id": new_id("message")},
+            )
         lines = [f"- {a.path} ({a.describe()})" for a in files]
         note = "[Attached files]\n" + "\n".join(lines)
         if any(a.kind != "image" for a in files):
@@ -130,7 +198,12 @@ class MuseAgent:
         content = f"{text}\n\n{note}" if text.strip() else note
         workspace = Path(self.settings.agent.workspace).expanduser()
         images = [str(workspace / a.path) for a in files if a.kind == "image"]
-        return Message.user(content, images=images or None)
+        return Message(
+            role=Role.USER,
+            content=content,
+            images=images or None,
+            meta={"user_request": True, "request_id": new_id("message")},
+        )
 
     # ------------------------------------------------------------------ prompt
     def sandbox_note(self) -> str:
@@ -336,6 +409,24 @@ class MuseAgent:
             if a.instructions.strip()
             else ""
         )
+        if self.settings.sentinel.mode in ("unattended_local", "unattended"):
+            extra += (
+                "\n## Unattended safety level\n"
+                "Unattended mode skips routine permission cards for eligible local actions, so "
+                "handle routine choices yourself without interrupting. Do not be rigid when you "
+                "genuinely need the user: in a local chat, still use `hand_over` for account "
+                "sign-in, 2FA, or CAPTCHA on a browser or screen, and use `ask_user` for "
+                "missing required information they have not given you. If the user already "
+                "provided non-payment account credentials or choices upfront in this chat, "
+                "proceed directly without interrupting (never save credentials, and keep "
+                "payment and protected-action boundaries intact).\n"
+            )
+        has_profile_doc = any(t.name == "profile_doc" for t in self.tools)
+        docs_text = PersonaDocStore(self.settings.data_dir).render_prompt_sections(
+            include_routing=has_profile_doc
+        )
+        if docs_text:
+            extra += f"\n{docs_text}\n"
         addendum = (self.prompt_addendum() if self.prompt_addendum is not None else "").strip()
         if addendum:
             extra += f"\n## This conversation\n{addendum}\n"
@@ -374,9 +465,21 @@ class MuseAgent:
         else:
             cutoff = len(msgs) - limit
             # Never start in the middle of a tool exchange: advance to the next user message.
-            while cutoff < len(msgs) and msgs[cutoff].role != Role.USER:
+            # The step-limit wrap-up prompt is not a boundary: cutting there would leave the
+            # next turn only the wrap-up, none of the work it sums up.
+            while cutoff < len(msgs) and (
+                msgs[cutoff].role != Role.USER or msgs[cutoff].meta.get("wrap_up")
+            ):
                 cutoff += 1
-            window = list(msgs[cutoff:]) if cutoff < len(msgs) else list(msgs[-limit:])
+            if cutoff >= len(msgs) or all(m.role != Role.USER for m in msgs[cutoff + 1 :]):
+                # A single long turn can fill the window, and after one the next user
+                # message is the only boundary left: cutting there would leave the model
+                # nothing of the work before it. Keep the newest messages instead, with the
+                # leading tool exchange whole, even if that takes a few over the limit.
+                cutoff = slice(-limit, None).indices(len(msgs))[0]
+                while 0 < cutoff < len(msgs) and msgs[cutoff].role == Role.TOOL:
+                    cutoff -= 1
+            window = list(msgs[cutoff:])
         return keep_newest_images(window, self.settings.agent.max_context_images)
 
     # ------------------------------------------------------------------ stuck detection
@@ -398,6 +501,152 @@ class MuseAgent:
         purpose: str | None = None,
         files: list[Attachment] | None = None,
         language: str = "",
+        run: str = "person",
+    ) -> str:
+        if self.state == AgentState.RUNNING:
+            raise RuntimeError("agent is already running")
+        self.last_retry_summary = ""
+        self.last_stop_reason = ""
+        self.last_turn_calls = []
+        token = task_budget.begin(self.settings.agent.budget, inherit=False)
+        budget = task_budget.current()
+        assert budget is not None
+        self._task_start = len(self.messages)
+        deadline = asyncio.timeout(self.settings.agent.budget.max_seconds or None)
+        try:
+            async with deadline:
+                return await self._run(
+                    user_input, purpose=purpose, files=files, language=language, run=run
+                )
+        except (task_budget.BudgetExceeded, TimeoutError) as exc:
+            if isinstance(exc, TimeoutError) and not deadline.expired():
+                raise
+            reason = exc.reason if isinstance(exc, task_budget.BudgetExceeded) else "time"
+            budget.stopped = reason
+            self.last_stop_reason = f"budget:{reason}"
+            reply_language = language or self.ui_language or self.settings.agent.language
+            if reply_language in ("", "auto"):
+                reply_language = "zh" if prompts.detect_language(user_input) == "Chinese" else "en"
+            final = task_budget.BudgetExceeded(reason).message(reply_language)
+            if self.last_retry_summary:
+                final = f"{final}\n\n{self.last_retry_summary}"
+            self._repair_dangling_tool_calls(reason=final)
+            self.messages.append(Message.assistant(final))
+            self.ui.on_assistant_message(final, None)
+            self.state = AgentState.FINISHED
+            self._save_session()
+            return final
+        finally:
+            try:
+                self.last_budget = budget.snapshot()
+                # a line in the audit log when a budget is in force or was reached; a task
+                # with no limits set leaves the log as it was
+                if budget.limited or budget.stopped:
+                    self.audit.record("task_budget", **self.last_budget)
+            finally:
+                task_budget.end(token)
+
+    def _previous_requests(self) -> list[Message]:
+        """The requests of the turn before this one. "Carry on" or "send that report" means
+        nothing once a long turn has pushed them out of the window."""
+        earlier = self.messages[: self._task_start]
+        starts = [i for i, m in enumerate(earlier) if m.meta.get("turn_start")]
+        if not starts:
+            # history saved before turns were marked: its last request
+            return [m for m in earlier if m.meta.get("user_request")][-1:]
+        return [m for m in earlier[starts[-1] :] if m.meta.get("user_request")]
+
+    def _request_context(
+        self,
+        system_prompt: str,
+        tools: list[dict[str, Any]] | None,
+        tail: Message | None = None,
+    ) -> list[Message]:
+        window = self.context_messages()
+        protected = self._previous_requests() + [
+            m for m in self.messages[self._task_start :] if m.meta.get("user_request")
+        ]
+        # A long turn pushes the request out of the message window; without it the model
+        # forgets what it was asked and guesses, so it stays in view whatever the limits,
+        # and so do the previous turn's.
+        present = {m.meta.get("request_id") for m in window}
+        window = [m for m in protected if m.meta.get("request_id") not in present] + window
+        if tail:
+            window.append(tail)
+        # pinned requests may carry pictures: the cap counts them too
+        window = keep_newest_images(window, self.settings.agent.max_context_images)
+        window = fit_context(
+            [Message.system(system_prompt), *window],
+            tools,
+            self.settings.agent.max_context_tokens,
+            protected,
+        )
+        while True:
+            visible = {call.id for message in window for call in message.tool_calls or []}
+            ledger = self._task_ledger(visible)
+            if ledger is None:
+                return window
+            # The note can evict another exchange. Recompute from the retained window
+            # until the action IDs stop changing; removed messages never reenter.
+            position = len(window) - 1 if tail is not None and window[-1] is tail else len(window)
+            candidate = window[:position] + [ledger] + window[position:]
+            fitted = fit_context(
+                candidate,
+                tools,
+                self.settings.agent.max_context_tokens,
+                protected + [ledger],
+            )
+            remaining = {call.id for message in fitted for call in message.tool_calls or []}
+            if remaining == visible:
+                return fitted
+            window = [message for message in fitted if message is not ledger]
+
+    def _task_ledger(self, visible: set[str]) -> Message | None:
+        """The sensitive actions and file writes whose calls are no longer in view.
+        Out of the window, the model sends the same mail again. Files
+        read are left out: listing their names did not cut rereads."""
+        pending: dict[str, tuple[int, Any]] = {}
+        succeeded: list[tuple[int, Any]] = []
+        for index, message in enumerate(self.messages):
+            if message.role == Role.ASSISTANT:
+                for call in message.tool_calls or []:
+                    pending[call.id] = (index, call)
+            elif message.role == Role.TOOL and message.tool_call_id in pending:
+                entry = pending.pop(message.tool_call_id)
+                if message.meta.get("tool_ok") is True and message.tool_call_id not in visible:
+                    succeeded.append(entry)
+
+        done: list[str] = []
+        for _, call in sorted(succeeded, key=lambda entry: entry[0]):
+            tool = self.tools.get(call.name)
+            if tool is None:
+                continue
+            args = call.arguments
+            action = args.get("action") if call.name == "files" else None
+            try:
+                assessment = tool.assess(args)
+                risk, summary = assessment.risk, assessment.summary
+            except Exception:  # noqa: BLE001
+                risk, summary = tool.risk, tool.name
+            if risk == RiskLevel.SENSITIVE or action in ("write", "append"):
+                done.append(summary)
+        if not done:
+            return None
+        lines = ["[Runtime note, not from the user] Earlier in this conversation, out of view now:"]
+        lines.append("Done:")
+        if len(done) > 60:
+            lines.append(f"({len(done) - 60} older actions omitted)")
+        lines.extend(f"- {summary}" for summary in done[-60:])
+        lines.append("Do not repeat an action listed as done unless the user asks for it again.")
+        return Message.user("\n".join(lines))
+
+    async def _run(
+        self,
+        user_input: str,
+        purpose: str | None = None,
+        files: list[Attachment] | None = None,
+        language: str = "",
+        run: str = "person",
     ) -> str:
         """One task: a user message (or a background prompt) worked to completion.
 
@@ -405,30 +654,40 @@ class MuseAgent:
         to the message itself. ``files`` are the attachments that came with the message.
         ``language`` is the BCP-47 tag of the client's screens when the client sent one;
         it is remembered for the conversation and names the reply language ahead of the
-        script of the message. Task-scoped approvals end when this call returns.
+        script of the message. ``run`` is what set the turn going (``person`` by default;
+        ``schedule``, ``feed``, ``goal``, ``hub`` for the runs nobody typed), told to the
+        relay with every call of the turn. Task-scoped approvals end when this call returns.
         """
         if self.state == AgentState.RUNNING:
             raise RuntimeError("agent is already running")
         self.state = AgentState.RUNNING
         self.turns += 1
-        if language:
-            self.ui_language = language
-        if self.skills is not None and "skills" in self.tools:
-            # "/weekly-review …" — the skill's instructions ride along with the message
-            user_input = self.skills.expand(user_input)
-        self.messages.append(self.user_message(user_input, files))
-        attached = {"files": [a.path for a in files]} if files else {}
-        self.audit.record("user_message", content=user_input, **attached)
-        system_prompt = self.build_system_prompt(user_input, await self.recall_for(user_input))
-        tool_params = self.tools.to_params()
         final: str | None = None
-        step = 0
-        empty_replies = 0
-        task_token = self.sentinel.begin_task(
-            purpose or user_input, conversation=self.conversation_id
-        )
-        session_token = llm_session.enter(self.session_id)
+        turn_retries: list[dict[str, Any]] = []
+        task_token: Any = None
+        session_token: Any = None
+        turn_token: Any = None
         try:
+            if language:
+                self.ui_language = language
+            user_input = self._expand_skill(user_input)
+            request = self.user_message(user_input, files)
+            request.meta["turn_start"] = True
+            self.messages.append(request)
+            attached = {"files": [a.path for a in files]} if files else {}
+            self.audit.record("user_message", content=user_input, **attached)
+            system_prompt = self.build_system_prompt(user_input, await self.recall_for(user_input))
+            tool_params = self.tools.to_params()
+            step = 0
+            empty_replies = 0
+            task_token = self.sentinel.begin_task(
+                purpose or user_input,
+                conversation=self.conversation_id,
+                execution_llm=self.llm,
+                run=run,
+            )
+            session_token = llm_session.enter(self.session_id)
+            turn_token = llm_session.begin_turn(run, self.turns)
             while step < self.settings.agent.max_steps:
                 step += 1
                 if self._drain_inbox():
@@ -436,9 +695,13 @@ class MuseAgent:
                     # the language rule and the memory section follow the latest message
                     latest = self.messages[-1].content or ""
                     system_prompt = self.build_system_prompt(latest, await self.recall_for(latest))
-                context = [Message.system(system_prompt), *self.context_messages()]
-                response = await self.llm.ask(
-                    context, tools=tool_params, on_delta=self.ui.on_text_delta
+                context = self._request_context(system_prompt, tool_params)
+                response = await task_budget.ask(
+                    self.llm,
+                    context,
+                    tools=tool_params,
+                    on_delta=self.ui.on_text_delta,
+                    on_reasoning_delta=self.ui.on_reasoning_delta,
                 )
                 if (
                     response.finish_reason == "length"
@@ -448,12 +711,16 @@ class MuseAgent:
                     # the model thought until the budget ran out (reasoning models do on a
                     # hard step): the same call once more, with room to think and answer
                     logger.info("reply cut off before it began; asking again with more room")
-                    response = await self.llm.ask(
+                    response = await task_budget.ask(
+                        self.llm,
                         context,
                         tools=tool_params,
                         on_delta=self.ui.on_text_delta,
+                        on_reasoning_delta=self.ui.on_reasoning_delta,
                         max_tokens=self.llm.roomier_max_tokens(),
                     )
+                if response.request_id:
+                    self.last_call = (response.request_id, response.turn_source)
                 if self.llm.vision_available is False and not self._told_no_vision:
                     if any(m.images for m in self.messages if m.role == Role.USER):
                         self._told_no_vision = True
@@ -477,10 +744,12 @@ class MuseAgent:
                 if not response.tool_calls:
                     if response.content:
                         final = response.content
+                        self.last_stop_reason = "normal"
                         break
                     empty_replies += 1
                     if empty_replies >= 2:
                         final = ""
+                        self.last_stop_reason = "normal"
                         break
                     self.messages.append(
                         Message.user(
@@ -492,7 +761,11 @@ class MuseAgent:
                 stop = False
                 pictures: list[str] = []
                 for call in response.tool_calls:
+                    budget = task_budget.current()
+                    if budget is not None:
+                        budget.check()
                     tool = self.tools.get(call.name)
+                    assessment = None
                     if tool is None:
                         summary = f"{call.name}(?)"
                     elif "__raw__" in call.arguments:
@@ -500,23 +773,45 @@ class MuseAgent:
                         summary = f"{call.name}: arguments cut off ({len(raw)} chars)"
                     else:
                         try:
-                            summary = tool.assess(call.arguments).summary
+                            assessment = tool.assess(call.arguments)
+                            summary = assessment.summary
                         except Exception as exc:  # noqa: BLE001
                             # the gate's assess will fail the same way, as a tool result
                             summary = f"{call.name}: bad arguments ({type(exc).__name__})"
                     self.ui.on_tool_call(call, summary)
+                    call_entry: dict[str, Any] = {
+                        "call_id": call.id,
+                        "tool": call.name,
+                        "ok": None,
+                        "blocked": False,
+                    }
+                    self.last_turn_calls.append(call_entry)
                     if tool is None:
                         result = ToolResult.fail(
                             f"unknown tool '{call.name}'. Available tools: {', '.join(t.name for t in self.tools)}"
                         )
                     else:
-                        result = await self.sentinel.guard(call, tool)
+                        result, retry_info = await self._execute_with_bounded_retry(
+                            call, tool, assessment, summary
+                        )
+                        if retry_info is not None:
+                            turn_retries.append(retry_info)
                     self.ui.on_tool_result(call, result)
-                    self.messages.append(Message.tool(result.for_model(), call.id, call.name))
+                    call_entry["ok"] = result.ok
+                    call_entry["blocked"] = result.blocked
+                    tool_message = Message.tool(result.for_model(), call.id, call.name)
+                    tool_message.meta["tool_ok"] = result.ok  # read by the task ledger
+                    self.messages.append(tool_message)
                     if result.images:
                         pictures.extend(result.images)
                     if result.stop:
                         final = result.output
+                        self.last_stop_reason = (
+                            "terminate_failure"
+                            if call.name == "terminate"
+                            and call.arguments.get("status") == "failure"
+                            else "normal"
+                        )
                         stop = True
                 if stop:
                     break
@@ -534,25 +829,126 @@ class MuseAgent:
                         )
                     )
                 if self._is_stuck():
-                    logger.warning("agent seems stuck – nudging")
+                    logger.warning("agent seems stuck; nudging")
                     self.messages.append(Message.user(prompts.STUCK_PROMPT))
             else:
                 # Step budget exhausted: ask for a wrap-up without tools.
-                self.messages.append(Message.user(prompts.MAX_STEPS_PROMPT))
-                context = [Message.system(system_prompt), *self.context_messages()]
-                response = await self.llm.ask(context, tools=None, on_delta=self.ui.on_text_delta)
+                # The window is taken before the prompt joins the history: as the newest
+                # user message it would be the cutoff, and the wrap-up would see no work.
+                wrap_up = Message.user(prompts.MAX_STEPS_PROMPT)
+                wrap_up.meta["wrap_up"] = True
+                context = self._request_context(system_prompt, None, wrap_up)
+                self.messages.append(wrap_up)
+                response = await task_budget.ask(
+                    self.llm,
+                    context,
+                    tools=None,
+                    on_delta=self.ui.on_text_delta,
+                    on_reasoning_delta=self.ui.on_reasoning_delta,
+                )
                 self.messages.append(response.to_message())
                 self.ui.on_assistant_message(response.content, response.reasoning)
                 final = response.content or "(step limit reached)"
+                self.last_stop_reason = "step_limit"
             self.state = AgentState.FINISHED
+        except asyncio.CancelledError:
+            self._repair_dangling_tool_calls(reason="Cancelled before this tool finished.")
+            self.state = AgentState.IDLE
+            raise
         except Exception:
             self.state = AgentState.ERROR
             raise
         finally:
-            llm_session.leave(session_token)
-            self.sentinel.end_task(task_token)
+            text = final or ""
+            if turn_retries:
+                note = _format_retry_summary(turn_retries)
+                self.last_retry_summary = note
+                text = f"{text}\n\n{note}" if text else note
+                final = text
+                if (
+                    self.state == AgentState.FINISHED
+                    and self.messages
+                    and self.messages[-1].role == Role.ASSISTANT
+                ):
+                    existing = self.messages[-1].content or ""
+                    self.messages[-1].content = f"{existing}\n\n{note}" if existing else note
+            if turn_token is not None:
+                llm_session.end_turn(turn_token)
+            if session_token is not None:
+                llm_session.leave(session_token)
+            if task_token is not None:
+                self.sentinel.end_task(task_token)
             self._save_session()
-        return final or ""
+        return text
+
+    async def _execute_with_bounded_retry(
+        self,
+        call: ToolCall,
+        tool: BaseTool,
+        assessment: CallAssessment | None,
+        summary: str,
+    ) -> tuple[ToolResult, dict[str, Any] | None]:
+        """Retry only idempotent in-sandbox writes up to MAX_SANDBOX_WRITE_RETRIES,
+        rechecking eligibility and routing every attempt through Sentinel."""
+        result = await self.sentinel.guard(call, tool)
+
+        identity = assessment.retry_identity if assessment is not None else None
+        if (
+            result.ok
+            or result.blocked
+            or assessment is None
+            or not assessment.permits_retry(identity)
+        ):
+            return result, None
+
+        first_error = result.error or "unknown error"
+        retries = 0
+        for retry_num in range(1, MAX_SANDBOX_WRITE_RETRIES + 1):
+            try:
+                fresh_assessment = tool.assess(call.arguments)
+            except Exception:  # noqa: BLE001
+                break
+            if not fresh_assessment.permits_retry(identity):
+                break
+            budget = task_budget.current()
+            if budget is not None:
+                budget.check()
+            delay = SANDBOX_WRITE_RETRY_DELAYS[
+                min(retry_num - 1, len(SANDBOX_WRITE_RETRY_DELAYS) - 1)
+            ]
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                fresh_assessment = tool.assess(call.arguments)
+            except Exception:  # noqa: BLE001
+                break
+            if not fresh_assessment.permits_retry(identity):
+                break
+            if budget is not None:
+                budget.check()
+            self.ui.warn(f"Retrying {summary} ({retry_num}/{MAX_SANDBOX_WRITE_RETRIES})")
+            result = await self.sentinel.guard(call, tool, retry_identity=identity)
+            retries = retry_num
+            if result.ok or result.blocked:
+                break
+
+        if retries == 0:
+            return result, None
+
+        note = f"[retried {retries} time(s) inside sandbox; initial error: {first_error}]"
+        if result.ok:
+            result.output = f"{result.output}\n{note}" if result.output else note
+        elif result.error:
+            result.error = f"{result.error} {note}"
+        else:
+            result.error = note
+        return result, {
+            "summary": summary,
+            "retries": retries,
+            "ok": result.ok,
+            "first_error": first_error,
+            "last_error": result.error or "",
+        }
 
     # ------------------------------------------------------------------ session persistence
     def reset(self) -> None:
@@ -564,6 +960,7 @@ class MuseAgent:
     def _save_session(self) -> None:
         if not self.session_file:
             return
+        temporary: Path | None = None
         try:
             self.session_file.parent.mkdir(parents=True, exist_ok=True)
             data: dict[str, Any] = {
@@ -571,9 +968,25 @@ class MuseAgent:
                 "turns": self.turns,
                 "messages": [m.model_dump(mode="json") for m in self.messages],
             }
-            self.session_file.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=self.session_file.parent,
+                prefix=f".{self.session_file.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                json.dump(data, handle, ensure_ascii=False, indent=1)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.session_file)
+            temporary = None
         except OSError as exc:  # pragma: no cover
             logger.warning("could not save session: {}", exc)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def load_session(self, path: Path) -> int:
         data = json.loads(Path(path).read_text("utf-8"))
@@ -582,7 +995,7 @@ class MuseAgent:
         self._repair_dangling_tool_calls()
         return len(self.messages)
 
-    def _repair_dangling_tool_calls(self) -> None:
+    def _repair_dangling_tool_calls(self, reason: str = "") -> None:
         """A restart in the middle of a tool call (say, while an approval was pending)
         leaves an assistant message whose tool calls have no results. Providers reject
         that history outright, so give every orphan a result that says what happened."""
@@ -603,11 +1016,14 @@ class MuseAgent:
                 if call.id not in answered:
                     repaired.append(
                         Message.tool(
-                            "(no result: the app was restarted before this call finished)",
+                            reason
+                            or "(no result: the app was restarted before this call finished)",
                             call.id,
                             call.function.name,
                         )
                     )
+                    if reason:
+                        self.ui.on_tool_result(call, ToolResult.fail(reason))
         if len(repaired) != len(self.messages):
             logger.info("repaired {} unanswered tool call(s)", len(repaired) - len(self.messages))
             self.messages = repaired

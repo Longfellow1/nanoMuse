@@ -9,12 +9,26 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
+import unicodedata
 from dataclasses import dataclass
 
 _EMAIL = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 _CN_MOBILE = re.compile(r"^1[3-9]\d{9}$")
 _E164 = re.compile(r"^\+[1-9]\d{7,14}$")
+_PHONE_SEPARATORS = re.compile(r"[\s\-.()\u2010-\u2015\u2212\uFF0D\u3000]")
 _GMAIL_DOMAINS = frozenset({"gmail.com", "googlemail.com"})
+
+
+def _clean_text(raw: str) -> str:
+    """Strip invisible Unicode format characters (bidi markers, zero-width spaces,
+    BOM) and fold full-width digits/punctuation copied from mobile contacts or SMS."""
+    cleaned = "".join(ch for ch in (raw or "") if unicodedata.category(ch) != "Cf")
+    return unicodedata.normalize("NFKC", cleaned).strip()
+
+
+def normalize_code(raw: str) -> str:
+    """Normalize a 6-digit verification code pasted with spaces, dashes, or full-width digits."""
+    return re.sub(r"[\s\-\u2010-\u2015]", "", _clean_text(raw))
 
 
 class BadIdentifier(ValueError):
@@ -24,16 +38,16 @@ class BadIdentifier(ValueError):
 def _canonical_email(address: str) -> str:
     """Canonical form of an e-mail address for hashing and account identity.
 
-    Every address has any ``+tag`` subaddress stripped from its local part so
-    ``user+1@example.com`` and ``user@example.com`` are one account; Gmail and
-    Googlemail addresses also have ``googlemail.com`` folded to ``gmail.com``
-    and dots removed from the local part, matching how Gmail routes mail.
+    Gmail and Googlemail addresses have ``googlemail.com`` folded to
+    ``gmail.com``, dots removed and ``+tag`` stripped from the local part,
+    matching how Gmail routes mail. Other providers decide for themselves
+    whether plus addressing is an alias, so their local parts stay exact.
     """
     local, _, domain = address.partition("@")
-    if "+" in local:
-        local = local.split("+", 1)[0]
     if domain in _GMAIL_DOMAINS:
         domain = "gmail.com"
+        if "+" in local:
+            local = local.split("+", 1)[0]
         local = local.replace(".", "")
     if not local:
         raise BadIdentifier("email")
@@ -80,7 +94,7 @@ class Identifier:
 
 
 def parse(raw: str) -> Identifier:
-    s = (raw or "").strip()
+    s = _clean_text(raw)
     if not s:
         raise BadIdentifier("empty")
     if "@" in s:
@@ -89,7 +103,7 @@ def parse(raw: str) -> Identifier:
             raise BadIdentifier("email")
         canonical = _canonical_email(s)
         return Identifier("email", canonical, raw_value=s if canonical != s else "")
-    digits = re.sub(r"[\s\-()]", "", s)
+    digits = _PHONE_SEPARATORS.sub("", s)
     if digits.startswith("0086"):
         digits = "+" + digits[2:]
     elif digits.startswith("86") and len(digits) == 13:

@@ -29,13 +29,22 @@ import { avatarFence, avatarMemoryLine } from './avatar-flow.ts'
 import { FENCE_FEED, FENCE_GOAL, FENCE_GOAL_UPDATE, findFences, goalCategory, goalCheckPrompt, goalCreationNote, goalHomeNote, goalOpener, parseFeedDraft, parseGoalBlock, parseGoalUpdate, parseIdeas, type GoalBlock, type GoalUpdateBlock, type IdeaKind, type StaticIdea } from './fences.ts'
 import { afterTurn, boundTo, currentSuggestions, dismissChooser, FIRST_RUN_EMPTY, pickName, promptAddendum, readFirstRun, startConversation, type FirstRunState } from './firstrun.ts'
 import { DEFAULT_NUDGES, dueAsk, LEDGER_EMPTY, NUDGES_EVERY_MS, NUDGES_ORIGIN, NUDGES_TIMEOUT_MS, readLedger, readNudges, recordAsk, recordDay, recordStarred, recordTask, type Ask, type Moment, type NudgeLedger, type NudgesPolicy, type NudgesView } from './nudges.ts'
+import { noteCommitment, draftDelivered, dueSoon, canCheckIn, commitmentText, type ChatCommitments } from './chat-commitments.ts'
+import { asksForDraft, canPrepare, currentFeedGoals, contextKey, parsePreparation, preparationRequest, preparationSources, type Preparation, type Source } from './feed-preparation.ts'
+import { followUpText, localDateKey, nextGoalFollowUp, validGoalDate, type GoalFollowUpReason } from './goal-follow-up.ts'
+import { publicShareGrant, pendingChanges, runWatchWorker, watchView, type DiscoveryInput, type PublicLedger } from './public-watches.ts'
+import { changeMessage, changeRequest, matchingGoals, privateLine, type ResourceChoice, type ResourceWatch } from './context-resource.ts'
+import type { SessionLine } from './sync.ts'
+import type {} from './connectors.ts'
+import { homeDir, homeWorkspace } from './home.ts'
 import { packageAssetsDir } from './profile.ts'
-import { randomBytes } from 'node:crypto'
+import { describeCall, ownWords, parseArgs } from './steps.ts'
+import { createHash, randomBytes } from 'node:crypto'
 import { createReadStream, readFileSync } from 'node:fs'
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open as openFile, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { deflateRawSync } from 'node:zlib'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { basename, extname, isAbsolute, join, resolve } from 'node:path'
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type ContextFormed } from '@deepseek-ai/dsh-llm'
@@ -71,6 +80,135 @@ const ACTIVITY_KEEP = 60
 const LIBRARY_KEEP = 500
 const CHECK_EVERY_MS = 30 * 60_000
 const FIRST_CHECK_MS = 90_000
+// what one zip of the classic format holds (16-bit entry count, 32-bit offsets, with room)
+export const EXPORT_MAX_FILES = 65_000
+export const EXPORT_MAX_BYTES = 3 * 1024 * 1024 * 1024
+// a single file larger than this is left out, as it always was (a stray video in the library)
+export const EXPORT_MAX_FILE_BYTES = 64 * 1024 * 1024
+
+export interface ExportSource {
+  name: string
+  path?: string
+  data?: Buffer
+  at: Date
+}
+
+export interface ExportBudget {
+  files: number
+  bytes: number
+}
+
+/** A proxy kept in desktop.json may contain credentials; exported settings never do. */
+export function redactProxyUserinfo(data: Buffer): Buffer {
+  try {
+    const parsed: unknown = JSON.parse(data.toString('utf8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return Buffer.from('{}\n')
+    const raw = parsed as Record<string, unknown>
+    if (typeof raw.proxy !== 'string') return data
+    let proxy: URL
+    try {
+      proxy = new URL(raw.proxy)
+    } catch {
+      // A malformed old setting is not useful in a backup and must not make a
+      // credential-shaped string escape in the export.
+      delete raw.proxy
+      return Buffer.from(`${JSON.stringify(raw, null, 2)}\n`)
+    }
+    if (!proxy.username && !proxy.password) return data
+    proxy.username = ''
+    proxy.password = ''
+    raw.proxy = proxy.href.replace(/\/$/, '')
+    return Buffer.from(`${JSON.stringify(raw, null, 2)}\n`)
+  } catch {
+    // Fail closed. A damaged settings file is recoverable from desktop.json.bak,
+    // but its unparsed bytes cannot be proven free of proxy credentials.
+    return Buffer.from('{}\n')
+  }
+}
+
+/**
+ * Top-level files and folders under `$DSH_HOME/nanomuse/` safe to include in
+ * "download your agent data". Credential stores (`hands.json`, `connectors.json`)
+ * and any future secret files added beside them are left out by default.
+ */
+const NANOMUSE_EXPORT_ALLOWED = new Set([
+  'avatar',
+  'cloud.json',
+  'coding',
+  'faces',
+  'firstrun.json',
+  'hub-turns.json',
+  'nudges.json',
+  'profile.json',
+  'rooms.json',
+  'skills.json',
+  'sync-remote.json',
+])
+
+export function skipNanomuseExportEntry(name: string, rel: string): boolean {
+  const lower = name.toLowerCase()
+  if (lower.endsWith('.tmp') || lower.endsWith('.bak')) return true
+  const top = rel.split(/[\\/]/, 1)[0]?.toLowerCase() ?? lower
+  return !NANOMUSE_EXPORT_ALLOWED.has(top)
+}
+
+/**
+ * The files under one export root, by name, for the zip. Links and special files are
+ * left out rather than followed (a link in the workspace must not pull another folder
+ * into the export), so are files over `EXPORT_MAX_FILE_BYTES`; a root that is not there
+ * is nothing. The count and size are what one zip holds; past them the export fails
+ * rather than writes a zip no tool can open.
+ */
+export async function scanExportRoot(root: string, under: string, budget: ExportBudget, skip: (name: string, rel: string) => boolean = () => false): Promise<ExportSource[]> {
+  const base = resolve(root)
+  const rootInfo = await lstat(base).catch(() => null)
+  if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return []
+  const entries: ExportSource[] = []
+  const add = async (folder: string, prefix: string): Promise<void> => {
+    let names: string[]
+    try {
+      names = await readdir(folder)
+    } catch {
+      return
+    }
+    for (const name of names) {
+      const full = resolve(folder, name)
+      const rel = relative(base, full)
+      if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue
+      if (skip(name, rel)) continue
+      const info = await lstat(full).catch(() => null)
+      if (!info || info.isSymbolicLink()) continue
+      if (info.isDirectory()) {
+        await add(full, `${prefix}${name}/`)
+        continue
+      }
+      if (!info.isFile() || info.size > EXPORT_MAX_FILE_BYTES) continue
+      budget.files += 1
+      budget.bytes += info.size
+      if (budget.files > EXPORT_MAX_FILES) throw new Error(`the export has more than ${EXPORT_MAX_FILES} files, more than one zip holds`)
+      if (budget.bytes > EXPORT_MAX_BYTES) throw new Error(`the export is over ${EXPORT_MAX_BYTES} bytes, more than one zip holds`)
+      entries.push({ name: `${prefix}${name}`, path: full, at: info.mtime })
+    }
+  }
+  await add(base, under)
+  return entries
+}
+
+/** Assemble the zip entries for "download your agent data" from one dsh home directory. */
+export async function collectExportEntries(home: string, budget: ExportBudget = { files: 0, bytes: 0 }): Promise<ExportSource[]> {
+  const entries: ExportSource[] = [
+    ...await scanExportRoot(join(home, 'nanomuse'), 'nanomuse/', budget, skipNanomuseExportEntry),
+    ...await scanExportRoot(join(home, 'sessions'), 'sessions/', budget),
+  ]
+  const prefs = join(home, 'desktop.json')
+  const prefsInfo = await lstat(prefs).catch(() => null)
+  if (prefsInfo?.isFile()) {
+    // the proxy address may carry a password: the export never does
+    entries.push({ name: 'desktop.json', data: redactProxyUserinfo(await readFile(prefs)), at: prefsInfo.mtime })
+  }
+  entries.push({ name: 'README.txt', at: new Date(), data: Buffer.from(['Your nanoMuse data, exported ' + new Date().toISOString(), '', 'nanomuse/cloud.json    the account snapshot (no sign-in token)', 'nanomuse/profile.json  the agent’s name and look; faces/ its pictures', 'nanomuse/rooms.json    feed, ideas, goals, the library index and memory', 'sessions/              the chats, as DeepSeek Harness keeps them (zstd-compressed JSON lines)', ''].join('\n')) })
+  return entries
+}
 
 export const AREAS = ['planning', 'research', 'goals', 'money', 'health', 'home', 'learning', 'people', 'files', 'fun', 'news'] as const
 export type Area = (typeof AREAS)[number]
@@ -92,6 +230,11 @@ export interface FeedPost {
   /** A follow-up the person could send, or empty. */
   prompt: string
   liked: boolean
+  /** A local follow-up opens the existing goal conversation without starting a turn. */
+  goalId?: string
+  goalReason?: GoalFollowUpReason
+  goalExpiresAt?: number
+  preparation?: Preparation
   /** The chat opened to discuss it, once there is one. */
   sessionId?: string
 }
@@ -157,6 +300,10 @@ export interface Goal {
   progress: number
   /** The agent's last update said the goal needs the person's attention. */
   attention: boolean
+  due?: string
+  nextStep?: string
+  feedMuted?: boolean
+  followUpSeen?: { due?: string; stage?: number; attention?: boolean }
 }
 
 export interface LibraryItem {
@@ -175,6 +322,7 @@ export interface MemoryItem {
   at: number
   text: string
   /** Who wrote it: the agent in a chat, the person by hand, or an import. */
+  prepOwner?: string | undefined
   source: 'agent' | 'person' | 'import'
 }
 
@@ -204,6 +352,10 @@ export interface ActivityRecord {
   status: 'running' | 'done' | 'error' | 'stopped' | 'waiting'
   /** The person's first words in the latest turn (the task), cut. */
   request: string
+  requestAt?: number
+  requestOwner?: string
+  /** Private Feed state scoped to this chat and account. */
+  commitments?: ChatCommitments
   /** The agent's last words, cut. */
   words: string
   /** The tool step under way, for the status line under the face. */
@@ -213,8 +365,8 @@ export interface ActivityRecord {
   turns: number
 }
 
-/** The agent's own documents: who it is, how it carries itself, and what it remembers. */
-export type DocName = 'identity' | 'soul' | 'memory'
+/** The agent's own documents: who it is, how it carries itself, who the user is, and what it remembers. */
+export type DocName = 'identity' | 'soul' | 'user' | 'memory'
 
 /** The feed's daily routine (C5): on by default, 08:00, ensured when the Feed is first opened. */
 export interface FeedRoutine {
@@ -223,25 +375,61 @@ export interface FeedRoutine {
   time: string
   /** When the Feed was first opened and the routine written; 0 until then. */
   ensuredAt: number
+  reading?: boolean
+  /** Scoped to the active account in the public view only. */
+  chatCheckIns?: boolean
+  checkInScope?: string
+  newResourceOffer?: string
+  contextResource?: ResourceWatch
+}
+
+interface ChatCheckIn {
+  id: string
+  sessionId: string
+  at: number
+  commitmentAt?: number
+  external?: boolean
+  /** Only a public-only review can create this distinct copy for another device. */
+  publicShare?: { grant: string; watchId: string; text: string }
+  text: string
+  unread: boolean
+}
+interface CheckInMailbox {
+  publicWatches?: PublicLedger
+  publicReviews?: { day: string; count: number }
+  allowNewResource?: boolean
+  /** Missing follows the default, zero is an explicit opt-out. */
+  enabledSince?: number
+  lastDay: string
+  messages: ChatCheckIn[]
+  resource?: ResourceWatch & { seen: string[]; checkedAt: number }
 }
 
 interface Store {
+  mailboxes: Record<string, CheckInMailbox>
   lang: string
-  feed: { instructions: string; generatedAt: number; lastTry: number; posts: FeedPost[]; routine: FeedRoutine }
+  feed: { instructions: string; generatedAt: number; lastTry: number; posts: FeedPost[]; routine: FeedRoutine; lastGoalFollowUpDay?: string; preparation?: { context: string; day: string; seen: string[]; published?: { owner: string; subject: string; source: string }; revisedOn?: string } }
   /** `marks` is what the person did with each idea of the static list; `items` is the list as the browser sees it. */
   ideas: { generatedAt: number; lastTry: number; items: Idea[]; marks: Record<string, { started?: string; dismissed?: boolean }> }
   goals: Goal[]
   library: LibraryItem[]
   memory: MemoryItem[]
-  /** IDENTITY.md and SOUL.md as the person last wrote them (empty = the template). */
-  docs: { identity: string; soul: string; identityAt: number; soulAt: number }
+  /** IDENTITY.md, SOUL.md and USER.md as last written (empty = the template). */
+  docs: { identity: string; soul: string; user: string; identityAt: number; soulAt: number; userAt: number }
   activity: ActivityRecord[]
   /** When the first-run introduction was posted, so it happens once. */
   introducedAt: number
+  /**
+   * The chats of the batches run so far (the feed's), newest first: a batch is the agent's
+   * workbench, not a chat of the person's, so these are kept out of the conversation sync
+   * (`NanomuseCloud`, through `isBatch`) and never reach the account's other devices.
+   */
+  batches: string[]
 }
 
 /** What the browser mirrors. */
-export interface RoomsView extends Omit<Store, 'activity'> {
+export interface RoomsView extends Omit<Store, 'activity' | 'mailboxes'> {
+  checkIns: Array<Pick<ChatCheckIn, 'id' | 'sessionId' | 'at' | 'unread'>>
   busy: { feed: boolean; ideas: boolean }
   /** The chats of the batches running right now (the feed's): the chats column leaves them out. */
   batches: string[]
@@ -270,7 +458,7 @@ interface ScheduleLike {
   list(request: { sessionId: SessionId }): Promise<ScheduleRecordLike[]>
   delete(request: { sessionId: SessionId; id: string }): Promise<unknown>
 }
-interface ScheduleRecordLike {
+export interface ScheduleRecordLike {
   id: string
   kind: string
   title: string
@@ -281,6 +469,7 @@ interface ScheduleRecordLike {
   everySeconds?: number
 }
 interface RegistryLike {
+  readonly archivedSessionIds: readonly string[]
   archiveSession(sessionId: SessionId, options?: { stopActivity?: boolean }): Promise<void>
   /** The workspace owning `path`, created when there is none yet (idempotent by canonical path). */
   create(path: string, title?: string): Promise<{ id: string }>
@@ -293,16 +482,20 @@ interface Run {
 }
 
 const EMPTY: Store = {
+  mailboxes: {},
   lang: '',
-  feed: { instructions: '', generatedAt: 0, lastTry: 0, posts: [], routine: { on: true, time: '08:00', ensuredAt: 0 } },
+  feed: { instructions: '', generatedAt: 0, lastTry: 0, posts: [], routine: { on: true, time: '08:00', ensuredAt: 0, reading: true } },
   ideas: { generatedAt: 0, lastTry: 0, items: [], marks: {} },
   goals: [],
   library: [],
   memory: [],
-  docs: { identity: '', soul: '', identityAt: 0, soulAt: 0 },
+  docs: { identity: '', soul: '', user: '', identityAt: 0, soulAt: 0, userAt: 0 },
   activity: [],
   introducedAt: 0,
+  batches: [],
 }
+/** Batch chats remembered (one a day for the feed): enough for the archive's lifetime. */
+const BATCHES_KEEP = 400
 /** Activity records kept, steps per record, and how much of a step's text. */
 const ACTIVITY_RECORDS = 80
 const ACTIVITY_STEPS = 60
@@ -326,6 +519,35 @@ const MIME: Record<string, string> = {
   '.pdf': 'application/pdf', '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',
 }
 const TEXT_KINDS = new Set(['.md', '.markdown', '.txt', '.html', '.htm', '.csv', '.json', '.tex', '.svg'])
+/** What the Library takes in from disk for now: Markdown and plain text, which the editor shows and the agent reads as they are (#689). */
+export const IMPORT_KINDS = new Set(['.md', '.markdown', '.txt'])
+/** The most one imported file may hold — the editor's own reading limit. */
+export const IMPORT_MAX_BYTES = 2 * 1024 * 1024
+/** Characters no file system takes in a name, control characters, and the path separators (one segment only). */
+const UNSAFE_IN_NAME = /[\u0000-\u001f<>:"/\\|?*]+/g
+const NAME_MAX = 80
+
+/** The stem of a file name a person typed or brought in, made safe for every file system: one path
+ * segment, no reserved characters, trailing dots and spaces dropped (Windows), at most 80 characters;
+ * `''` when nothing is left. */
+export function safeStem(name: string): string {
+  const base = name.replace(/\\/g, '/').split('/').filter(Boolean).pop() ?? ''
+  const stem = base.replace(/\.[^.]*$/, '')
+  return stem.replace(UNSAFE_IN_NAME, ' ').replace(/\s+/g, ' ').trim().replace(/[. ]+$/, '').slice(0, NAME_MAX).trim()
+}
+
+/** `stem.ext` under `folder`, or `stem (2).ext`, `stem (3).ext`… when that name is taken. */
+export async function freePath(folder: string, stem: string, ext: string): Promise<string> {
+  for (let n = 1; n < 1000; n++) {
+    const candidate = join(folder, `${stem}${n > 1 ? ` (${n})` : ''}${ext}`)
+    try {
+      await lstat(candidate)
+    } catch {
+      return candidate
+    }
+  }
+  throw new RelayError(409, 'exists', 'Too many files of that name')
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -338,6 +560,19 @@ export default class NanomuseRooms extends Service {
 
   private store: Store = structuredClone(EMPTY)
   private readonly streams = new Set<ServerResponse>()
+  private readonly docListeners = new Set<(doc: DocName, text: string) => void>()
+
+  /** Subscribe to local edits of IDENTITY.md, SOUL.md, USER.md or MEMORY.md (used by Cloud docs sync). */
+  onDocChange(fn: (doc: DocName, text: string) => void): () => void {
+    this.docListeners.add(fn)
+    return () => { this.docListeners.delete(fn) }
+  }
+
+  private emitDocChange(doc: DocName, text: string): void {
+    for (const fn of this.docListeners) {
+      try { fn(doc, text) } catch { /* listener errors never block local saves */ }
+    }
+  }
   private readonly runs = new Map<SessionId, Run>()
   /** Goal sessions → goal, and the last words the agent said in each (the next activity entry). */
   private readonly goalBySession = new Map<string, string>()
@@ -356,6 +591,19 @@ export default class NanomuseRooms extends Service {
   private ready = false
   private studio = { description: '', style: 'muse', at: 0 }
   private writing: Promise<void> = Promise.resolve()
+  private followUpNeedsSave = false
+  private unpublishedCheckIn: string | undefined
+  private publishingCheckIn: Promise<void> | undefined
+  private watchEpoch = randomBytes(12).toString('hex')
+  private watchPoll: AbortController | undefined
+  private watchEdit: AbortController | undefined
+  private watchObservedAt = 0
+  private watchInputs: Array<DiscoveryInput & { current: () => boolean }> = []
+  private newResourceRevision = 0
+  private resourceAbort: AbortController | undefined
+  private resourceChoiceAbort: AbortController | undefined
+  private prepAbort: AbortController | undefined
+  private prepLastTry = 0
   private timer: NodeJS.Timeout | undefined
   /** A broadcast is due: coalesced, so a burst of tool calls is one frame. */
   private pendingFrame: NodeJS.Timeout | undefined
@@ -391,30 +639,64 @@ export default class NanomuseRooms extends Service {
     for (const goal of this.store.goals) this.goalBySession.set(goal.sessionId, goal.id)
     this.ctx.effect(() => this.ctx.on('session/event', (session: Session, event: SessionEvent) => this.onEvent(session, event)), 'nanomuse rooms: session events')
     this.ctx.effect(() => this.ctx.on('schedule/changed' as never, (() => void this.refreshAutomations()) as never), 'nanomuse rooms: schedule changes')
-    this.ctx.effect(() => this.ctx.nanomuseCloud.onChange(() => void this.syncReady().catch(() => undefined)), 'nanomuse rooms: cloud changes')
+    let feedOwner = this.ctx.nanomuseCloud.feedOwner
+    this.ctx.effect(() => this.ctx.nanomuseCloud.onChange(() => {
+      const owner = this.ctx.nanomuseCloud.feedOwner
+      if (owner !== feedOwner) {
+        feedOwner = owner
+        this.resetWatchWork()
+        this.newResourceRevision++
+        this.resourceAbort?.abort()
+        this.resourceChoiceAbort?.abort()
+        this.prepAbort?.abort()
+        this.broadcast()
+      }
+      void this.syncReady().catch(() => undefined)
+    }), 'nanomuse rooms: cloud changes')
     mountGuarded(this.ctx, API_PREFIX, this.handle, 'nanomuse rooms: api')
     this.timer = setInterval(() => void this.tick().catch((error: unknown) => this.warn('tick', error)), CHECK_EVERY_MS)
     const first = setTimeout(() => void this.tick().catch((error: unknown) => this.warn('tick', error)), FIRST_CHECK_MS)
     this.ctx.effect(() => () => {
+      this.resetWatchWork()
       if (this.timer) clearInterval(this.timer)
       clearTimeout(first)
+      this.resourceAbort?.abort()
+      this.resourceChoiceAbort?.abort()
       if (this.pendingFrame) clearTimeout(this.pendingFrame)
       if (this.pendingSave) clearTimeout(this.pendingSave)
       for (const res of this.streams) res.end()
+      this.prepAbort?.abort()
       this.streams.clear()
       for (const run of this.runs.values()) run.reject(new Error('nanomuse rooms: shutting down'))
     }, 'nanomuse rooms: stop')
     // the schedule service may come up after us: read the automations once it is there, and again on demand
     this.ctx.inject(['schedule' as never], () => void this.refreshAutomations().catch(() => undefined))
+    this.ctx.effect(() => this.onDocChange((doc) => this.ctx.nanomuseCloud.docsSync.schedulePush(doc)), 'nanomuse rooms: docs sync push')
+    void this.ctx.nanomuseCloud.docsSync.syncAll().catch((error: unknown) => this.warn('docs sync', error))
   }
 
   // ---- the view --------------------------------------------------------------------
 
   view(): RoomsView {
     // the records travel without their steps' texts; `/activity?session=` has one in full
-    const activity = this.store.activity.map((r) => ({ ...r, steps: r.steps.map((s) => ({ ...s, detail: '', result: '' })) }))
+    const activity = this.store.activity.filter((r) => !this.ctx.nanomuseCloud.isClearedSession(r.sessionId)).map(({ commitments: _private, requestOwner: _owner, ...r }) => ({ ...r, steps: r.steps.map((s) => ({ ...s, detail: '', result: '' })) }))
+    const goals = this.goals
+    const now = Date.now()
+    const accessibleGoals = new Set(currentFeedGoals(goals, this.store.activity, this.ctx.nanomuseCloud.feedOwner, now).map(goal => goal.id))
+    const prepSources = this.store.feed.posts.some(p => p.preparation) ? this.prepSources(now, this.store.feed.posts) : []
+    const visible = this.store.feed.posts.filter(post => this.prepVisible(post, prepSources))
+    const { preparation: _ledger, ...publicFeed } = this.store.feed
+    const preparedGoals = new Set(visible.flatMap(post => post.preparation?.sources.map(s => s.goalId) ?? []))
+    const posts = visible.filter(post => !post.goalId || (!preparedGoals.has(post.goalId) && (post.goalExpiresAt ?? 0) > now && accessibleGoals.has(post.goalId)))
+    const { mailboxes: _private, ...publicStore } = this.store
+    const box = this.checkInMailbox()
+    const watched = box?.resource
+    const contextResource = watched ? { connection: watched.connection, generation: watched.generation, key: watched.key, label: watched.label } : undefined
     return {
-      ...this.store,
+      ...publicStore,
+      goals,
+      checkIns: this.checkInMessages().map(({ id, sessionId, at, unread }) => ({ id, sessionId, at, unread })),
+      feed: { ...publicFeed, posts, routine: { ...publicFeed.routine, chatCheckIns: Boolean(this.ctx.nanomuseCloud.feedOwner && box?.enabledSince !== 0), newResourceOffer: this.newResourceOffer(), ...(contextResource ? { contextResource } : {}), checkInScope: this.checkInScope() } },
       ideas: { ...this.store.ideas, items: this.ideaItems() },
       activity,
       busy: { ...this.busy },
@@ -474,15 +756,7 @@ export default class NanomuseRooms extends Service {
       await this.saveFirstRun()
       return { sessionId: synced }
     }
-    const folder = join(homeDir(), 'nanoMuse')
-    await mkdir(folder, { recursive: true })
-    let workspaceId: string | undefined
-    try {
-      workspaceId = (await (this.ctx.get('workspaceRegistry') as RegistryLike | undefined)?.create(folder, 'nanoMuse'))?.id
-    } catch (error) {
-      this.warn('home workspace', error)
-    }
-    const created = await sc.create(workspaceId ? { agentPreset: 'nanomuse', workspaceId: workspaceId as NonNullable<SessionCreateRequest['workspaceId']> } : { agentPreset: 'nanomuse', cwd: folder })
+    const created = await sc.create(await homeWorkspace(this.ctx, (error) => this.warn('home workspace', error)))
     await sc.rename({ sessionId: created.sessionId, title: this.lang.startsWith('zh') ? '主要聊天' : 'Main chat' }).catch(() => undefined)
     // a conversation that already ran its course on an older chat stays over; a fresh install begins
     this.firstRun = startConversation(this.firstRun.phase === 'done' ? this.firstRun : { ...this.firstRun, phase: 'none' }, created.sessionId)
@@ -540,9 +814,9 @@ export default class NanomuseRooms extends Service {
 
   /** The first conversation reached its end: the feed's first day is written in the background, once. */
   private onFirstConversationOver(): void {
-    if (this.store.feed.posts.length || this.busy.feed) return
+    if (!this.store.feed.routine.on || this.store.feed.posts.length || this.busy.feed) return
     if (!this.ready) return
-    void this.refreshFeed().catch((error: unknown) => this.warn('first feed', error))
+    void this.prepareFeed().catch((error: unknown) => this.warn('first feed', error))
   }
 
   private saveFirstRun(): Promise<void> {
@@ -672,35 +946,95 @@ export default class NanomuseRooms extends Service {
   }
 
   /** One task in full, for the detail view. */
-  activityOf(sessionId: string): ActivityRecord | undefined {
-    return this.store.activity.find((r) => r.sessionId === sessionId)
+  /** Remove task records once sync has durably blocked the corresponding sessions. */
+  async clearActivity(ids: string[]): Promise<void> {
+    const cleared = new Set(ids)
+    this.watchPoll?.abort()
+    this.store.activity = this.store.activity.filter((record) => !cleared.has(record.sessionId))
+    for (const box of Object.values(this.store.mailboxes ?? {})) box.messages = box.messages.filter(m => !cleared.has(m.sessionId))
+    const removedGoals = new Set(this.store.goals.filter((goal) => cleared.has(goal.sessionId)).map((goal) => goal.id))
+    this.store.feed.posts = this.store.feed.posts.filter((post) => !post.goalId || !removedGoals.has(post.goalId))
+    await this.save()
   }
 
-  // ---- the agent's documents: IDENTITY.md, SOUL.md, MEMORY.md -------------------------------
+  activityOf(sessionId: string): ActivityRecord | undefined {
+    if (this.ctx.nanomuseCloud.isClearedSession(sessionId)) return undefined
+    const record = this.store.activity.find((r) => r.sessionId === sessionId)
+    if (!record) return
+    const { commitments: _private, requestOwner: _owner, ...activity } = record
+    return activity
+  }
 
-  /** The three documents as the editor shows them; the templates are ours, in the person's language. */
+  // ---- the agent's documents: IDENTITY.md, SOUL.md, USER.md, MEMORY.md ----------------------
+
+  /** The four documents as the editor shows them; the templates are ours, in the person's language. */
   docs(): Record<DocName, { text: string; updatedAt: number; template: boolean }> {
     const profile = this.ctx.nanomuseCloud.profile.current()
     const zh = this.lang.startsWith('zh')
     const identity = this.store.docs.identity || identityTemplate(profile.name, profile.description, zh)
     const soul = this.store.docs.soul || soulTemplate(profile.name, zh)
+    const user = this.store.docs.user || userTemplate(zh)
     const memoryAt = this.store.memory.reduce((max, m) => Math.max(max, m.at), 0)
     return {
       identity: { text: identity, updatedAt: this.store.docs.identityAt, template: !this.store.docs.identity },
       soul: { text: soul, updatedAt: this.store.docs.soulAt, template: !this.store.docs.soul },
+      user: { text: user, updatedAt: this.store.docs.userAt, template: !this.store.docs.user },
       memory: { text: memoryDoc(this.store.memory, zh), updatedAt: memoryAt, template: this.store.memory.length === 0 },
     }
   }
 
-  /** What the prompt carries of IDENTITY.md and SOUL.md once the person has written them (the templates say nothing new). */
+  /** Raw stored doc text without falling back to starter templates (used by multi-device sync). */
+  rawDoc(doc: DocName): { text: string; updatedAt: number; untouched: boolean } {
+    if (doc === 'memory') {
+      const zh = this.lang.startsWith('zh')
+      const updatedAt = this.store.memory.reduce((max, m) => Math.max(max, m.at), 0)
+      return { text: this.store.memory.length ? memoryDoc(this.store.memory, zh) : '', updatedAt, untouched: this.store.memory.length === 0 }
+    }
+    if (doc === 'identity') return { text: this.store.docs.identity, updatedAt: this.store.docs.identityAt, untouched: !this.store.docs.identity.trim() }
+    if (doc === 'user') return { text: this.store.docs.user, updatedAt: this.store.docs.userAt, untouched: !this.store.docs.user.trim() }
+    return { text: this.store.docs.soul, updatedAt: this.store.docs.soulAt, untouched: !this.store.docs.soul.trim() }
+  }
+
+  /** What the prompt carries of IDENTITY.md and SOUL.md once written (starter templates cost zero tokens). */
   get persona(): string {
     const parts: string[] = []
     if (this.store.docs.identity.trim()) parts.push(stripDoc(this.store.docs.identity).slice(0, 1500))
-    if (this.store.docs.soul.trim()) parts.push(stripDoc(this.store.docs.soul).slice(0, 2500))
+    if (this.store.docs.soul.trim()) parts.push(stripDoc(this.store.docs.soul).slice(0, 16000))
     return parts.join('\n\n')
   }
 
-  async writeDoc(doc: DocName, text: string): Promise<void> {
+  /** What the prompt carries of USER.md once written (durable user profile & preferences). */
+  get userDoc(): string {
+    return this.store.docs.user.trim() ? stripDoc(this.store.docs.user).slice(0, 4000) : ''
+  }
+
+  async writeDoc(doc: DocName, text: string, options?: { notifySync?: boolean }): Promise<void> {
+    const notifySync = options?.notifySync !== false
+    const body = text.replace(/\r\n/g, '\n').slice(0, DOC_MAX)
+    if (doc === 'memory') {
+      await this.applyMemoryDoc(body)
+      if (notifySync && typeof this.emitDocChange === 'function' && typeof this.rawDoc === 'function') {
+        this.emitDocChange('memory', this.rawDoc('memory').text)
+      }
+      return
+    }
+    const now = Date.now()
+    if (doc === 'identity') {
+      this.store.docs.identity = body
+      this.store.docs.identityAt = now
+    } else if (doc === 'user') {
+      this.store.docs.user = body
+      this.store.docs.userAt = now
+    } else {
+      this.store.docs.soul = body
+      this.store.docs.soulAt = now
+    }
+    await this.save()
+    if (notifySync && typeof this.emitDocChange === 'function') this.emitDocChange(doc, body)
+  }
+
+  /** Apply a synced document pulled from nanoMuse Cloud without re-emitting a sync push. */
+  async applyRemoteDoc(doc: DocName, text: string, updatedAt = Date.now()): Promise<void> {
     const body = text.replace(/\r\n/g, '\n').slice(0, DOC_MAX)
     if (doc === 'memory') {
       await this.applyMemoryDoc(body)
@@ -708,10 +1042,13 @@ export default class NanomuseRooms extends Service {
     }
     if (doc === 'identity') {
       this.store.docs.identity = body
-      this.store.docs.identityAt = Date.now()
+      this.store.docs.identityAt = updatedAt
+    } else if (doc === 'user') {
+      this.store.docs.user = body
+      this.store.docs.userAt = updatedAt
     } else {
       this.store.docs.soul = body
-      this.store.docs.soulAt = Date.now()
+      this.store.docs.soulAt = updatedAt
     }
     await this.save()
   }
@@ -723,14 +1060,14 @@ export default class NanomuseRooms extends Service {
       .map((l) => /^\s*(?:[-*•]|\d+[.)])\s+(.*)$/.exec(l)?.[1]?.trim() ?? '')
       .map((l) => l.replace(/^\(?\d{4}-\d{2}-\d{2}\)?[:：]?\s*/, '').trim())
       .filter((l) => l.length > 1)
-    const keep = new Set(lines.map(titleKey))
+    const keep = new Set(lines.map(memoryKey))
     const before = this.store.memory.length
-    this.store.memory = this.store.memory.filter((m) => keep.has(titleKey(m.text)))
-    const have = new Set(this.store.memory.map((m) => titleKey(m.text)))
+    this.store.memory = this.store.memory.filter((m) => keep.has(memoryKey(m.text)))
+    const have = new Set(this.store.memory.map((m) => memoryKey(m.text)))
     for (const line of lines.slice(0, MEMORY_MAX)) {
-      if (have.has(titleKey(line))) continue
-      have.add(titleKey(line))
-      this.store.memory.push({ id: newId('mem'), at: Date.now(), text: line.slice(0, MEMORY_LINE), source: 'person' })
+      if (have.has(memoryKey(line))) continue
+      have.add(memoryKey(line))
+      this.store.memory.push({ id: newId('mem'), at: Date.now(), text: line.slice(0, MEMORY_LINE), source: 'person', prepOwner: this.ctx?.nanomuseCloud?.feedOwner })
     }
     if (this.store.memory.length !== before || lines.length) await this.save()
   }
@@ -776,10 +1113,30 @@ export default class NanomuseRooms extends Service {
     }
   }
 
+  private commitmentOwner(record: ActivityRecord, goal: Goal | undefined): string | undefined {
+    const owner = this.ctx.nanomuseCloud.feedOwner
+    if (owner !== undefined && this.store.feed.routine.on && !this.isBatch(record.sessionId) &&
+        (!goal || (!goal.feedMuted && goal.status === 'tracking')) &&
+        this.ctx.nanomuseCloud.scheduleSessionAccess('nanomuse-feed')(record.sessionId)) return owner
+  }
+
   private trackActivity(session: Session, event: SessionEvent): void {
+    if (this.ctx.nanomuseCloud.isClearedSession(String(session.id))) return
     const type: string = event.type
     if (type === 'turn/start') {
       const record = this.recordFor(session.id, true)!
+      // Migrate the previous human request before turn/start discards its answer.
+      if (!record.commitments && record.status === 'done' && record.requestAt && record.request) {
+        const goal = this.store.goals.find(g => g.sessionId === record.sessionId)
+        const owner = this.commitmentOwner(record, goal)
+        if (owner !== undefined && (record.requestOwner === undefined || record.requestOwner === owner)) {
+          const state: ChatCommitments = { owner, items: [] }
+          noteCommitment(state, record.request, record.requestAt, goal)
+          const item = state.items[0]
+          if (item && asksForDraft(item.request) && record.steps.some(s => s.kind === 'answer' && s.at >= item.at && draftDelivered(s.detail))) item.closed = true
+          record.commitments = state
+        }
+      }
       record.status = 'running'
       record.current = null
       record.endedAt = 0
@@ -795,8 +1152,35 @@ export default class NanomuseRooms extends Service {
       case 'user/message': {
         if (event.data.source.kind !== 'user') return
         const text = textOf(event.data.content).replace(/\s+/g, ' ').trim()
-        if (text) record.request = text.slice(0, 200)
-        this.activityChanged(record)
+        if (text) {
+          const at = Date.now()
+          const goal = this.store.goals.find(g => g.sessionId === record.sessionId)
+          const owner = this.commitmentOwner(record, goal)
+          if (owner !== undefined && session.header?.origin !== 'subagent' && !session.header?.parentSession) {
+            const state: ChatCommitments = record.commitments?.owner === owner ? record.commitments : { owner, items: [] }
+            // A short reply such as “done” answers the question most recently shown in this chat.
+            const last = this.checkInMessages(record.sessionId).at(-1)
+            if (last && last.at > (record.requestAt ?? 0)) {
+              const asked = state.items.find(item => item.at === last.commitmentAt)
+              if (asked) state.focus = asked.request
+            }
+            if (record.sessionId === this.watchMainSession()) {
+              const access = this.ctx.nanomuseCloud.scheduleSessionAccess(record.sessionId)
+              this.queueWatchInput(textOf(event.data.content), true, createHash('sha256').update(JSON.stringify([record.sessionId, record.turns, record.startedAt])).digest('hex'), () =>
+                owner === this.ctx.nanomuseCloud.feedOwner && record.sessionId === this.watchMainSession() && access(record.sessionId))
+            }
+            noteCommitment(state, text.slice(0, 200), at, goal)
+            state.turn = record.turns
+            record.commitments = state
+          } else if (record.commitments) {
+            // A turn we cannot track may have settled the open task.
+            delete record.commitments
+          }
+          record.request = text.slice(0, 200)
+          record.requestAt = at
+          record.requestOwner = this.ctx.nanomuseCloud.feedOwner ?? ''
+        }
+        this.activityChanged(record, true)
         return
       }
       case 'tool/call': {
@@ -837,8 +1221,20 @@ export default class NanomuseRooms extends Service {
         record.status = reason.kind === 'error' ? 'error' : reason.kind === 'completed' ? 'done' : 'stopped'
         record.current = null
         record.endedAt = Date.now()
+        const state = record.commitments
+        const focus = state?.owner === this.ctx.nanomuseCloud.feedOwner ? state?.items.find(i => i.request === state.focus) : undefined
+        if (record.status === 'done' && state?.turn === record.turns && focus && !focus.closed && asksForDraft(focus.request) &&
+            record.steps.some(s => s.kind === 'answer' && draftDelivered(s.detail))) {
+          focus.closed = true
+          focus.changedAt = record.endedAt
+          focus.changed = true
+        }
         this.pushStep(record, { at: Date.now(), kind: 'end', name: '', title: '', detail: reason.kind === 'error' ? String(reason.error.message ?? '') : reason.kind, result: '', callId: '' })
         this.activityChanged(record, true)
+        if (this.watchInputs.length && record.sessionId === this.watchMainSession() && Date.now() - this.watchObservedAt >= 60_000) {
+          this.watchObservedAt = Date.now()
+          void this.checkPublicWatches(Date.now(), true).catch(() => this.warn('public source discovery', 'check deferred'))
+        }
         return
       }
       default:
@@ -852,8 +1248,8 @@ export default class NanomuseRooms extends Service {
   }
 
   /** The goals, for the agent's prompt context. */
-  get goals(): readonly Goal[] {
-    return this.store.goals
+  get goals(): Goal[] {
+    return this.store.goals.filter((goal) => !this.ctx.nanomuseCloud.isClearedSession(goal.sessionId))
   }
 
   /** The agent asks the window to open the avatar studio with these words (the person draws from there). */
@@ -867,40 +1263,79 @@ export default class NanomuseRooms extends Service {
     return this.store.memory
   }
 
-  /** Keep one line; a line already there (loosely compared) is refreshed, not doubled. */
+  /** Keep one line; a line already there (case and spacing aside) is refreshed, not doubled. */
   async remember(text: string, source: MemoryItem['source'] = 'agent'): Promise<MemoryItem | null> {
     const line = text.replace(/\s+/g, ' ').trim().slice(0, MEMORY_LINE)
     if (!line) return null
-    const key = titleKey(line)
-    const existing = this.store.memory.find((m) => titleKey(m.text) === key)
+    const key = memoryKey(line)
+    const existing = this.store.memory.find((m) => memoryKey(m.text) === key)
     if (existing) {
       existing.at = Date.now()
+      if (source === 'person') { existing.prepOwner = this.ctx?.nanomuseCloud?.feedOwner; existing.source = source }
       await this.save()
       return existing
     }
-    const item: MemoryItem = { id: newId('mem'), at: Date.now(), text: line, source }
+    const item: MemoryItem = { id: newId('mem'), at: Date.now(), text: line, source, prepOwner: this.ctx?.nanomuseCloud?.feedOwner }
     this.store.memory.push(item)
     if (this.store.memory.length > MEMORY_MAX) this.store.memory.splice(0, this.store.memory.length - MEMORY_MAX)
     await this.save()
+    if (typeof this.emitDocChange === 'function' && typeof this.rawDoc === 'function') {
+      this.emitDocChange('memory', this.rawDoc('memory').text)
+    }
     return item
   }
 
   async forget(id: string): Promise<void> {
     const before = this.store.memory.length
     this.store.memory = this.store.memory.filter((m) => m.id !== id)
-    if (this.store.memory.length !== before) await this.save()
+    if (this.store.memory.length !== before) {
+      await this.save()
+      if (typeof this.emitDocChange === 'function' && typeof this.rawDoc === 'function') {
+        this.emitDocChange('memory', this.rawDoc('memory').text)
+      }
+    }
   }
 
-  /** Muse's "import memory": a text pasted from another assistant — one line or paragraph per memory. */
-  async importMemory(text: string): Promise<number> {
-    const lines = text.split(/\n+/).map((l) => l.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').trim()).filter((l) => l.length > 1)
-    let added = 0
-    for (const line of lines.slice(0, 200)) {
-      const before = this.store.memory.length
-      await this.remember(line, 'import')
-      if (this.store.memory.length > before) added++
+  /** Remove every memory whose text contains `query` (case-insensitive). Returns how many were removed. */
+  async forgetMatching(query: string): Promise<number> {
+    const needle = query.trim().toLowerCase()
+    if (!needle) return 0
+    const before = this.store.memory.length
+    this.store.memory = this.store.memory.filter((m) => !m.text.toLowerCase().includes(needle))
+    const removed = before - this.store.memory.length
+    if (removed > 0) {
+      await this.save()
+      if (typeof this.emitDocChange === 'function' && typeof this.rawDoc === 'function') {
+        this.emitDocChange('memory', this.rawDoc('memory').text)
+      }
     }
-    return added
+    return removed
+  }
+
+  /** Validate a whole import before changing memory; an import never evicts existing lines. */
+  async importMemory(text: string): Promise<number> {
+    const lines = text.split(/\r\n?|\n/).map((line) => line.replace(/^\s*(?:[-*•]|\d+[.)])(?:\s+|$)/, '').replace(/\s+/g, ' ').trim()).filter(Boolean)
+    if (lines.length > 200) throw new RelayError(400, 'memory_import_lines', 'Import at most 200 lines at a time. Nothing was imported.')
+    if (lines.some((line) => line.length > MEMORY_LINE)) throw new RelayError(400, 'memory_import_length', 'Each memory must fit within 400 characters. Nothing was imported.')
+    const known = new Set(this.store.memory.map((item) => memoryKey(item.text)))
+    const incoming: MemoryItem[] = []
+    for (const line of lines) {
+      const key = memoryKey(line)
+      if (known.has(key)) continue
+      known.add(key)
+      incoming.push({ id: newId('mem'), at: Date.now(), text: line, source: 'import', prepOwner: this.ctx?.nanomuseCloud?.feedOwner })
+    }
+    if (this.store.memory.length + incoming.length > MEMORY_MAX) throw new RelayError(409, 'memory_import_capacity', 'Memory holds 400 entries. Remove unneeded entries or import fewer new lines. Nothing was imported.')
+    if (lines.length) {
+      this.store.memory.push(...incoming)
+      try {
+        // A retry must persist even when all its lines are already present in memory.
+        await this.save(true)
+      } catch {
+        throw new RelayError(503, 'memory_import_save', 'Imported memories could not be saved. They are only in memory; check disk space and access, then retry before closing the app.')
+      }
+    }
+    return incoming.length
   }
 
   /** Snapshot the catalogue through an agent's view; the registry shows nothing from the root. */
@@ -946,29 +1381,8 @@ export default class NanomuseRooms extends Service {
     const folder = await downloadsDir()
     const out = join(folder, `nanoMuse-data-${stamp}.zip`)
     await mkdir(folder, { recursive: true })
-    const entries: ZipEntry[] = []
-    const add = async (folder: string, under: string, skip: (name: string) => boolean = () => false) => {
-      let names: string[]
-      try {
-        names = await readdir(folder)
-      } catch {
-        return
-      }
-      for (const name of names) {
-        if (skip(name)) continue
-        const full = join(folder, name)
-        const info = await stat(full).catch(() => null)
-        if (!info) continue
-        if (info.isDirectory()) await add(full, `${under}${name}/`, skip)
-        else if (info.size <= 64 * 1024 * 1024) entries.push({ name: `${under}${name}`, data: await readFile(full), at: info.mtime })
-      }
-    }
-    await add(join(home, 'nanomuse'), 'nanomuse/', (name) => name.endsWith('.tmp'))
-    await add(join(home, 'sessions'), 'sessions/')
-    const prefs = join(home, 'desktop.json')
-    if (await stat(prefs).catch(() => null)) entries.push({ name: 'desktop.json', data: await readFile(prefs), at: new Date() })
-    entries.push({ name: 'README.txt', at: new Date(), data: Buffer.from(['Your nanoMuse data, exported ' + new Date().toISOString(), '', 'nanomuse/cloud.json    the account snapshot (no sign-in token)', 'nanomuse/profile.json  the agent’s name and look; faces/ its pictures', 'nanomuse/rooms.json    feed, ideas, goals, the library index and memory', 'sessions/              the chats, as DeepSeek Harness keeps them (zstd-compressed JSON lines)', ''].join('\n'))})
-    await writeFile(out, zip(entries), { mode: 0o600 })
+    const entries = await collectExportEntries(home, { files: 0, bytes: 0 })
+    await writeZipFile(out, entries)
     const sc = this.ctx.get('sessionController')
     if (sc) await sc.openWorkspacePath({ path: out, action: 'reveal' }, new AbortController().signal).catch(() => undefined)
     return out
@@ -976,6 +1390,7 @@ export default class NanomuseRooms extends Service {
 
   /** Muse's "reset": memory, rooms and the local profile go, the account signs out; the chats stay (dsh's). */
   async resetData(): Promise<void> {
+    this.resetWatchWork()
     for (const goal of this.store.goals) this.goalBySession.delete(goal.sessionId)
     this.store = { ...structuredClone(EMPTY), lang: this.store.lang }
     this.automations = {}
@@ -1015,7 +1430,12 @@ export default class NanomuseRooms extends Service {
   }
 
   async deletePost(id: string): Promise<void> {
-    this.store.feed.posts = this.store.feed.posts.filter((p) => p.id !== id)
+    const post = this.store.feed.posts.find(p => p.id === id)
+    if (post?.preparation?.sources.some(source => source.id === this.store.feed.preparation?.published?.source)) {
+      delete this.store.feed.preparation!.published
+    }
+    const covered = new Set(post?.preparation?.sources.map(s => s.goalId))
+    this.store.feed.posts = this.store.feed.posts.filter(p => p.id !== id && (!p.goalId || !covered.has(p.goalId)))
     await this.save()
   }
 
@@ -1037,7 +1457,98 @@ export default class NanomuseRooms extends Service {
     return post
   }
 
-  /** Write a new batch now; resolves when the posts are in. */
+  private prepSources(now: number, posts?: FeedPost[]): Source[] {
+    const cloud = this.ctx.nanomuseCloud
+    const owner = cloud.feedOwner
+    if (owner === undefined) return []
+    const accessible = cloud.scheduleSessionAccess('nanomuse-feed')
+    return preparationSources({ owner, accessible: id => accessible(id) && !this.isBatch(id),
+      goals: this.store.goals, files: this.store.library, memory: this.memory, activity: this.store.activity }, now,
+      posts ? new Set(posts.flatMap(p => p.preparation?.sources.map(s => s.id) ?? [])) : undefined)
+  }
+
+  private prepVisible(post: FeedPost, sources: Source[]): boolean {
+    const p = post.preparation
+    return !p || (p.owner === this.ctx.nanomuseCloud.feedOwner && p.expiresAt > Date.now() && p.sources.every(ref => sources.some(s => s.id === ref.id)))
+  }
+
+  /** One read-only model call. Recheck the sources after the await: a goal may have finished
+   * or the person may have forgotten a memory, muted a goal, or switched accounts meanwhile. */
+  async prepareFeed(manual = false): Promise<'prepared' | 'quiet' | 'busy'> {
+    const feed = this.store.feed
+    const now = Date.now()
+    const day = localDateKey(now)
+    if (this.busy.feed) return 'busy'
+    if (!manual && (!feed.routine.on || !routineDue(feed.routine.time, 0, now))) return 'quiet'
+    const cloud = this.ctx.nanomuseCloud
+    const owner = cloud.feedOwner
+    if (owner === undefined) return 'quiet'
+    const access = cloud.scheduleSessionAccess('nanomuse-feed')
+    const replacement = !manual && feed.preparation?.day === day
+    const published = feed.preparation?.published
+    if (replacement && (!published || published.owner !== owner || feed.preparation?.revisedOn === day)) return 'quiet'
+    const forReview = (at: number) => {
+      const all = this.prepSources(at)
+      if (!replacement || !published) return all
+      const revised = all.find(s => s.commitment === published.subject && s.id !== published.source)
+      return revised ? [revised, ...all.filter(s => !s.timing && s.origin !== revised.origin)] : []
+    }
+    const sources = forReview(now)
+    if (!canPrepare(sources)) return 'quiet'
+    const key = contextKey(sources, this.lang, feed.instructions, owner)
+    if (!manual && key === feed.preparation?.context) return 'quiet'
+    this.busy.feed = true
+    this.prepLastTry = now
+    const abort = new AbortController()
+    this.prepAbort = abort
+    const timeout = setTimeout(() => abort.abort(), 90_000)
+    const lang = this.lang, instructions = feed.instructions
+    this.broadcast()
+    try {
+      const request = preparationRequest(sources, instructions, lang, now)
+      const answer = await cloud.prepareFeed(request.system, request.input, abort.signal)
+      if (abort.signal.aborted || !access('nanomuse-feed') || cloud.feedOwner !== owner || this.store.feed !== feed ||
+          this.lang !== lang || feed.instructions !== instructions || (!manual && !feed.routine.on)) return 'quiet'
+      const current = forReview(Date.now())
+      if (localDateKey(Date.now()) !== day || contextKey(current, lang, instructions, owner) !== key) return 'quiet'
+      const result = parsePreparation(answer, sources, owner, now)
+      const seen = feed.preparation?.seen ?? []
+      const publish = result && !seen.includes(result.preparation.key)
+      const prevState = feed.preparation
+      const prevPosts = feed.posts
+      let addedId = ''
+      if (publish) {
+        addedId = newId('post')
+        feed.posts = [{ ...result, id: addedId, at: Date.now(), area: 'planning', image: '', prompt: '', emoji: '📝', liked: false }, ...feed.posts].slice(0, FEED_KEEP)
+      }
+      const anchor = publish ? sources.find(s => s.commitment && result.preparation.sources.some(ref => ref.id === s.id)) : undefined
+      feed.preparation = { ...prevState, context: key, day: publish ? localDateKey(Date.now()) : prevState?.day ?? '',
+        seen: publish ? [result.preparation.key, ...seen].slice(0, FEED_KEEP) : seen,
+        ...(replacement ? { revisedOn: day } : {}),
+      }
+      if (publish && anchor?.commitment) feed.preparation.published = { owner, subject: anchor.commitment, source: anchor.id }
+      else if (publish) delete feed.preparation.published
+      try {
+        await this.save(true, true)
+      } catch (error) {
+        // Only roll back our own rows; likes or new posts may have arrived during the write.
+        if (addedId) {
+          const unchanged = feed.posts[0]?.id === addedId && feed.posts.slice(1).every((p, i) => p.id === prevPosts[i]?.id)
+          feed.posts = unchanged ? prevPosts : feed.posts.filter(post => post.id !== addedId)
+        }
+        if (prevState) feed.preparation = prevState
+        else delete feed.preparation
+        throw error
+      }
+      return publish ? 'prepared' : 'quiet'
+    } finally {
+      clearTimeout(timeout)
+      this.prepAbort = undefined
+      this.busy.feed = false
+      this.broadcast()
+    }
+  }
+
   async refreshFeed(): Promise<void> {
     if (this.busy.feed) return
     this.busy.feed = true
@@ -1074,6 +1585,15 @@ export default class NanomuseRooms extends Service {
   async discuss(id: string): Promise<string> {
     const post = this.store.feed.posts.find((p) => p.id === id)
     if (!post) throw new RelayError(404, 'not_found', 'No such post')
+    if (post.preparation) {
+      if (!this.prepVisible(post, this.prepSources(Date.now(), [post]))) throw new RelayError(404, 'not_found', 'This preparation is unavailable')
+      return post.preparation.sessionId
+    }
+    if (post.goalId) {
+      const goal = this.store.goals.find((g) => g.id === post.goalId)
+      if (!goal || goal.feedMuted || goal.status !== 'tracking' || (post.goalExpiresAt ?? 0) <= Date.now() || this.ctx.nanomuseCloud.isClearedSession(goal.sessionId)) throw new RelayError(404, 'not_found', 'This goal is unavailable')
+      return goal.sessionId
+    }
     if (post.sessionId && (await this.alive(post.sessionId))) return post.sessionId
     const zh = this.lang.startsWith('zh')
     const framing = zh
@@ -1181,8 +1701,9 @@ export default class NanomuseRooms extends Service {
 
   // ---- goals -----------------------------------------------------------------------
 
-  async createGoal(input: { title?: string | undefined; category?: string | undefined; text: string }): Promise<Goal> {
+  async createGoal(input: { title?: string | undefined; category?: string | undefined; text: string; due?: string | undefined }): Promise<Goal> {
     const text = input.text.trim()
+    if (input.due && !validGoalDate(input.due)) throw new RelayError(400, 'invalid_due', 'Use a valid date for the deadline')
     if (!text) throw new RelayError(400, 'usage', 'Say what the goal is')
     const category = (CATEGORIES as readonly string[]).includes(input.category ?? '') ? (input.category as Category) : 'other'
     const title = (input.title ?? '').trim().slice(0, 80) || goalTitle(text)
@@ -1193,7 +1714,7 @@ export default class NanomuseRooms extends Service {
       : `[A goal the person set in their Goals room (category: ${categoryLabel(category, false)}, id ${id}). This chat is the goal's home: say in a few sentences how you will help and what you need from them; when a recurring check helps (a daily price check, a weekly review), set it up here with schedule_create; in this first turn call goals_room_update (goal_id "${id}") with a short title (eight words at most) and a one-line summary; and whenever something worth noting happens later, call goals_room_update again with an activity entry. Keep replies short.]`
     const sessionId = await this.open(title, `${framing}\n\n${text}`, { notice: zh ? `新目标 · ${title}` : `New goal · ${title}` })
     const now = Date.now()
-    const goal: Goal = { id, title, description: text.slice(0, 2000), category, status: 'tracking', sessionId, createdAt: now, updatedAt: now, summary: '', activity: [], steps: [], progress: -1, attention: false }
+    const goal: Goal = { id, title, description: text.slice(0, 2000), category, ...(input.due ? { due: input.due } : {}), status: 'tracking', sessionId, createdAt: now, updatedAt: now, summary: '', activity: [], steps: [], progress: -1, attention: false }
     this.store.goals = [goal, ...this.store.goals]
     this.goalBySession.set(sessionId, id)
     await this.save()
@@ -1201,9 +1722,17 @@ export default class NanomuseRooms extends Service {
   }
 
   /** From the room (status, title) or from the agent (`goals_room_update`: summary, activity). */
-  async updateGoal(ref: string, patch: { title?: string; description?: string; status?: string; summary?: string; activity?: { title: string; text?: string } }): Promise<Goal> {
+  async updateGoal(ref: string, patch: { title?: string; description?: string; status?: string; summary?: string; due?: string; nextStep?: string; feedMuted?: boolean; activity?: { title: string; text?: string } }): Promise<Goal> {
     const goal = this.findGoal(ref)
     if (!goal) throw new RelayError(404, 'not_found', `No goal "${ref}"`)
+    if (patch.due !== undefined && patch.due !== '' && !validGoalDate(patch.due)) throw new RelayError(400, 'invalid_due', 'Use a valid date for the deadline')
+    const dateChanged = typeof patch.due === 'string' && patch.due !== (goal.due ?? '')
+    if (typeof patch.due === 'string') {
+      if (patch.due) goal.due = patch.due
+      else delete goal.due
+    }
+    if (typeof patch.nextStep === 'string') goal.nextStep = patch.nextStep.trim().slice(0, 240)
+    if (typeof patch.feedMuted === 'boolean') goal.feedMuted = patch.feedMuted
     if (typeof patch.title === 'string' && patch.title.trim()) goal.title = patch.title.trim().slice(0, 80)
     if (typeof patch.description === 'string') goal.description = patch.description.trim().slice(0, 2000)
     const wasDone = goal.status === 'done'
@@ -1214,6 +1743,7 @@ export default class NanomuseRooms extends Service {
       goal.activity = [{ at: Date.now(), title: patch.activity.title.trim().slice(0, 120), text: (patch.activity.text ?? '').trim().slice(0, 600) }, ...goal.activity].slice(0, ACTIVITY_KEEP)
     }
     goal.updatedAt = Date.now()
+    this.refreshGoalPost(goal, dateChanged)
     await this.save()
     return goal
   }
@@ -1224,6 +1754,7 @@ export default class NanomuseRooms extends Service {
     this.store.goals = this.store.goals.filter((g) => g.id !== id)
     this.goalBySession.delete(goal.sessionId)
     delete this.automations[id]
+    this.store.feed.posts = this.store.feed.posts.filter((post) => post.goalId !== id)
     await this.save()
     // Its automations stop with it; the chat stays in the archive.
     const schedule = this.ctx.get('schedule') as ScheduleLike | undefined
@@ -1307,6 +1838,40 @@ export default class NanomuseRooms extends Service {
     await this.save()
   }
 
+  /**
+   * A blank Markdown file in the Library folder, for the person to write in the editor
+   * themselves (#689): `Untitled.md` (`未命名.md`), numbered when the name is taken.
+   */
+  async newDocument(name: string): Promise<LibraryItem> {
+    const folder = this.libraryFolder()
+    await mkdir(folder, { recursive: true })
+    const stem = safeStem(name) || (this.lang.startsWith('zh') ? '未命名' : 'Untitled')
+    const path = await freePath(folder, stem, '.md')
+    await writeFile(path, '', { encoding: 'utf8', flag: 'wx' })
+    const item = await this.addToLibrary(path, '', '')
+    if (!item) throw new RelayError(500, 'internal', 'The file could not be listed')
+    return item
+  }
+
+  /**
+   * A file brought in from disk (#689): its text is written under the Library folder with the
+   * name it had (numbered when taken) and listed on the Documents shelf, so the editor shows it
+   * and a Library chat can read it. Markdown and plain text only for now; other formats will
+   * come once there is a conversion to Markdown.
+   */
+  async importDocument(name: string, text: string): Promise<LibraryItem> {
+    const ext = extname(name).toLowerCase()
+    if (!IMPORT_KINDS.has(ext)) throw new RelayError(415, 'unsupported', 'Only Markdown and plain-text files can be imported for now')
+    if (Buffer.byteLength(text, 'utf8') > IMPORT_MAX_BYTES) throw new RelayError(413, 'too_large', 'The file is too large to import')
+    const folder = this.libraryFolder()
+    await mkdir(folder, { recursive: true })
+    const path = await freePath(folder, safeStem(name) || 'Document', ext)
+    await writeFile(path, text, { encoding: 'utf8', flag: 'wx' })
+    const item = await this.addToLibrary(path, '', '')
+    if (!item) throw new RelayError(500, 'internal', 'The file could not be listed')
+    return item
+  }
+
   /** A new document / web page / video / podcast: a chat where the agent makes it and presents the file. */
   async createArtifact(kind: string, brief: string): Promise<string> {
     const text = brief.trim()
@@ -1374,15 +1939,15 @@ export default class NanomuseRooms extends Service {
   // ---- the agent's sessions -------------------------------------------------------------
 
   /**
-   * A chat the person will see. It starts in their home folder; a `preset` of
-   * `workspace-write` (used for the Library's creations, whose cwd is the
-   * Library folder) lets the agent write there without asking — everything
-   * outside still asks, as the deployment's presets say.
+   * A chat the person will see. It starts in the home workspace (`~/nanoMuse`, as the main
+   * chat does; never the bare home folder, #705); a `preset` of `workspace-write` (used for
+   * the Library's creations, whose cwd is the Library folder) lets the agent write there
+   * without asking — everything outside still asks, as the deployment's presets say.
    */
   private async open(title: string, prompt: string, options: { cwd?: string; preset?: string; notice?: string } = {}): Promise<string> {
     const sc = this.ctx.get('sessionController')
     if (!sc) throw new RelayError(503, 'no_sessions', 'Chats are not available yet')
-    const created = await sc.create({ agentPreset: 'nanomuse', cwd: options.cwd ?? homeDir() })
+    const created = await sc.create(options.cwd ? { agentPreset: 'nanomuse', cwd: options.cwd } : await homeWorkspace(this.ctx, (error) => this.warn('home workspace', error)))
     await sc.rename({ sessionId: created.sessionId, title: title.slice(0, 80) }).catch(() => undefined)
     await this.say(created.sessionId, prompt, options.preset, options.notice ?? title)
     return created.sessionId
@@ -1476,7 +2041,7 @@ export default class NanomuseRooms extends Service {
       : sessionId
     const now = Date.now()
     const description = [block.why, ...block.steps.map((step) => `- ${step}`)].filter(Boolean).join('\n')
-    const goal: Goal = { id, title: block.title, description: description.slice(0, 2000), category: block.category, status: 'tracking', sessionId: home, createdAt: now, updatedAt: now, summary: block.why.slice(0, 240), activity: [], steps: block.steps, progress: -1, attention: false }
+    const goal: Goal = { id, title: block.title, description: description.slice(0, 2000), category: block.category, ...(block.due ? { due: block.due } : {}), ...(block.steps[0] ? { nextStep: block.steps[0].slice(0, 240) } : {}), status: 'tracking', sessionId: home, createdAt: now, updatedAt: now, summary: block.why.slice(0, 240), activity: [], steps: block.steps, progress: -1, attention: false }
     this.store.goals = [goal, ...this.store.goals]
     this.goalBySession.set(home, id)
     await this.save()
@@ -1499,8 +2064,11 @@ export default class NanomuseRooms extends Service {
   private async applyGoalUpdate(update: GoalUpdateBlock, sessionId: string): Promise<void> {
     const goal = (update.goalId ? this.findGoal(update.goalId) : undefined) ?? this.store.goals.find((g) => g.id === this.goalBySession.get(sessionId))
     if (!goal) return
+    if (update.nextStep !== undefined) goal.nextStep = update.nextStep
+    else if (update.progress >= 0 && update.progress !== goal.progress) delete goal.nextStep
     if (update.progress >= 0) goal.progress = update.progress
     goal.attention = update.status === 'attention'
+    if (!goal.attention && goal.followUpSeen) delete goal.followUpSeen.attention
     if (update.status === 'done') {
       if (goal.status !== 'done') void this.askNudge('goal_done').catch((error: unknown) => this.warn('nudges', error))
       goal.status = 'done'
@@ -1514,6 +2082,7 @@ export default class NanomuseRooms extends Service {
       }
     }
     goal.updatedAt = Date.now()
+    this.refreshGoalPost(goal)
     await this.save()
   }
 
@@ -1522,6 +2091,11 @@ export default class NanomuseRooms extends Service {
     if (!sc) return false
     const resolved = await sc.resolveAgent(sessionId as SessionId).catch(() => undefined)
     return Boolean(resolved && 'agent' in resolved)
+  }
+
+  /** Whether a session is (or was) one of the batches' chats: the sync leaves those out. */
+  isBatch(sessionId: string): boolean {
+    return this.runs.has(sessionId as SessionId) || this.store.batches.includes(sessionId)
   }
 
   /**
@@ -1534,7 +2108,10 @@ export default class NanomuseRooms extends Service {
     const sc = this.ctx.get('sessionController')
     if (!sc) throw new Error('chats are not available yet')
     if (!(await this.ctx.nanomuseCloud.status()).ready) throw new Error('no model is set up')
-    const created = await sc.create({ agentPreset: 'nanomuse', cwd: homeDir() })
+    const created = await sc.create(await homeWorkspace(this.ctx, (error) => this.warn('home workspace', error)))
+    // remembered before a word is said, so the sync never sees the chat as one of the person's
+    this.store.batches = [String(created.sessionId), ...this.store.batches.filter((id) => id !== String(created.sessionId))].slice(0, BATCHES_KEEP)
+    await this.save()
     await sc.rename({ sessionId: created.sessionId, title }).catch(() => undefined)
     const resolved = await sc.resolveAgent(created.sessionId)
     if ('error' in resolved) throw new Error(`the chat could not be opened: ${String(resolved.error)}`)
@@ -1681,14 +2258,428 @@ export default class NanomuseRooms extends Service {
     return ready
   }
 
+  /** A goal card reflects the current plan. Re-dating it invalidates its original reminder. */
+  private refreshGoalPost(goal: Goal, dateChanged = false): void {
+    this.store.feed.posts = this.store.feed.posts.flatMap((post) => {
+      if (post.goalId !== goal.id) return [post]
+      if (dateChanged || goal.feedMuted || goal.status !== 'tracking' || !post.goalReason ||
+          (post.goalExpiresAt ?? 0) <= Date.now() || (post.goalReason === 'attention' && !goal.attention)) return []
+      return [{ ...post, title: goal.title, body: followUpText(goal, post.goalReason, this.lang) }]
+    })
+  }
+
+  private async writeGoalFollowUp(now: number): Promise<void> {
+    const feed = this.store.feed
+    const day = localDateKey(now)
+    const previousCount = feed.posts.length
+    feed.posts = feed.posts.filter((post) => !post.goalId || (feed.routine.on && (post.goalExpiresAt ?? 0) > now))
+    const due = feed.routine.on && (!feed.lastGoalFollowUpDay || feed.lastGoalFollowUpDay < day) && routineDue(feed.routine.time, 0, now)
+    const candidate = due ? nextGoalFollowUp(currentFeedGoals(this.goals, this.store.activity, this.ctx.nanomuseCloud.feedOwner, now), day, now) : undefined
+    if (candidate) {
+      const { goal, stage, reason } = candidate
+      goal.followUpSeen ??= {}
+      if (stage && goal.due) Object.assign(goal.followUpSeen, { due: goal.due, stage })
+      if (goal.attention) goal.followUpSeen.attention = true
+      feed.lastGoalFollowUpDay = day
+      const tomorrow = new Date(now)
+      tomorrow.setHours(24, 0, 0, 0)
+      const post: FeedPost = {
+        id: newId('post'), at: now, title: goal.title, body: followUpText(goal, reason, this.lang),
+        area: 'goals', emoji: '📅', image: '', prompt: '', liked: false, goalId: goal.id,
+        goalReason: reason, goalExpiresAt: tomorrow.getTime(),
+      }
+      feed.posts = [post, ...feed.posts].slice(0, FEED_KEEP)
+    }
+    if (!candidate && previousCount === feed.posts.length && !this.followUpNeedsSave) return
+    // The card and both delivery markers reach disk together before the browser receives them.
+    try {
+      await this.save(true, true)
+      this.followUpNeedsSave = false
+    } catch (error) {
+      this.followUpNeedsSave = true
+      throw error
+    }
+  }
+
+  private checkInScope(): string {
+    const owner = this.ctx.nanomuseCloud.feedOwner
+    return owner ? createHash('sha256').update(owner).digest('hex').slice(0, 24) : ''
+  }
+
+  private checkInMailbox(): CheckInMailbox | undefined {
+    const owner = this.ctx.nanomuseCloud.feedOwner
+    return owner ? this.store.mailboxes[owner] : undefined
+  }
+
+  private ensureMailbox(owner: string): CheckInMailbox {
+    return this.store.mailboxes[owner] ??= { allowNewResource: true, lastDay: '', messages: [] }
+  }
+
+  private newResourceOffer(): string {
+    const scope = this.checkInScope(), box = this.checkInMailbox()
+    // A legacy mailbox without a current resource cannot tell us whether its owner removed one.
+    if (!scope || !this.store.feed.routine.on || box && (box.resource || box.enabledSince === 0 || box.allowNewResource !== true)) return ''
+    return scope + ':' + this.newResourceRevision
+  }
+
+  /** Text is available to the originating chat only. The rooms stream carries unread IDs. */
+  checkInMessages(sessionId?: string): ChatCheckIn[] {
+    const box = this.checkInMailbox()
+    if (!box?.messages.length) return []
+    const access = this.ctx.nanomuseCloud.scheduleSessionAccess('nanomuse-feed')
+    return box.messages.filter(m => m.id !== this.unpublishedCheckIn && (!sessionId || m.sessionId === sessionId) && access(m.sessionId))
+  }
+
+  /** Supply a separate public-only wire message. No private check-in text or context is exported. */
+  publicWatchSyncLines(session: string): SessionLine[] {
+    const cloud = this.ctx.nanomuseCloud
+    const box = this.checkInMailbox(), ledger = box?.publicWatches
+    if (!cloud.feedOwner?.startsWith('account:') || !box || !ledger || !publicShareGrant(ledger, cloud.feedOwner, cloud.baseURL) || session !== cloud.syncMainSession() ||
+        !cloud.publicWatchSyncAvailable(session)) return []
+    const permitted = (msg: ChatCheckIn) => {
+      const share = msg.publicShare, current = this.checkInMailbox()?.publicWatches
+      return Boolean(!this.watchEdit && msg.id !== this.unpublishedCheckIn && share && box === this.checkInMailbox() &&
+        msg.sessionId === session && current?.enabled !== false && current &&
+        publicShareGrant(current, cloud.feedOwner ?? '', cloud.baseURL) === share.grant && current.watches?.[share.watchId]?.status === 'active' &&
+        cloud.publicWatchSyncAvailable(session) && cloud.scheduleSessionAccess('nanomuse-feed')(session))
+    }
+    return box.messages.flatMap(msg => msg.publicShare && permitted(msg)
+      ? [{ id: msg.id, role: 'assistant' as const, text: msg.publicShare.text, at: msg.at, authorized: () => permitted(msg) }] : [])
+  }
+
+  private persistChatCheckIn(): Promise<void> {
+    // A failed write can be retried without exposing two messages or losing the daily limit.
+    return this.publishingCheckIn ??= this.save(true, true).then(() => {
+      const msg = this.checkInMailbox()?.messages.find(m => m.id === this.unpublishedCheckIn)
+      this.unpublishedCheckIn = undefined
+      if (msg?.publicShare) this.ctx.nanomuseCloud.publicWatchReady(msg.sessionId)
+      this.broadcast()
+    }).finally(() => { this.publishingCheckIn = undefined })
+  }
+
+  private async writeChatCheckIn(now: number): Promise<void> {
+    if (this.unpublishedCheckIn) return this.persistChatCheckIn()
+    const cloud = this.ctx.nanomuseCloud
+    const owner = cloud.feedOwner
+    const box = this.checkInMailbox()
+    const routine = this.store.feed.routine
+    const day = localDateKey(now)
+    const hour = new Date(now).getHours()
+    if (!owner || box?.enabledSince === 0 || !routine.on || hour < 9 || hour >= 20 ||
+        (box?.lastDay ?? '') >= day || !routineDue(routine.time, 0, now)) return
+    const access = cloud.scheduleSessionAccess('nanomuse-feed')
+    const registry = this.ctx.get('workspaceRegistry') as RegistryLike | undefined
+    if (!registry) return
+    for (const record of this.store.activity) {
+      const sid = record.sessionId
+      if (record.status !== 'done' || record.requestOwner !== owner || record.commitments?.owner !== owner ||
+          record.endedAt > now - 15 * 60_000 || this.isBatch(sid) || !access(sid) ||
+          registry.archivedSessionIds.includes(sid)) continue
+      const goal = this.store.goals.find(g => g.sessionId === sid)
+      if (goal && (goal.status !== 'tracking' || goal.feedMuted)) continue
+      const heldAt = record.commitments.checkInHeldAt ?? 0
+      const item = record.commitments.items.find(i => i.changedAt > heldAt && i.at >= (box?.enabledSince ?? 0) && canCheckIn(i) && i.due === day &&
+        !cloud.hasRemoteReplySince(sid, i.changedAt) && dueSoon(i, now) && !box?.messages.some(m => m.sessionId === sid && m.commitmentAt === i.at))
+      if (!item) continue
+      const quote = commitmentText(item)
+      const text = /^zh/i.test(this.lang)
+        ? `你之前写过「${quote}」。这件事排在今天，需要我帮你准备下一步吗？`
+        : `Earlier you wrote, “${quote}”
+
+You planned this for today. Would you like help preparing the next step?`
+      const msg: ChatCheckIn = { id: newId('checkin'), sessionId: sid, at: now, commitmentAt: item.at, text, unread: true }
+      const mailbox = this.ensureMailbox(owner)
+      mailbox.lastDay = day
+      mailbox.messages.push(msg)
+      this.unpublishedCheckIn = msg.id
+      return this.persistChatCheckIn()
+    }
+  }
+
+  resourceConnections(): { id: string; label: string; generation: number }[] {
+    return this.ctx.get('nanomuseConnectors')?.resourceConnections() ?? []
+  }
+
+  async watchNewConnection(offer: string, connection: string, generation: number): Promise<void> {
+    if (!offer || offer !== this.newResourceOffer() || this.resourceChoiceAbort) return
+    await this.selectResource(this.checkInScope(), connection, generation, '', true, offer)
+  }
+
+  async selectResource(scope: string, connection: string, generation: number, key: string, save: boolean, offer?: string): Promise<ResourceChoice[]> {
+    const owner = this.ctx.nanomuseCloud.feedOwner
+    if (!owner || scope !== this.checkInScope()) throw new RelayError(409, 'account_changed', 'Reopen Feed settings.')
+    const access = this.ctx.nanomuseCloud.scheduleSessionAccess('nanomuse-feed')
+    if (save) {
+      this.watchPoll?.abort()
+      if (!offer) this.newResourceRevision++
+      this.resourceAbort?.abort(); this.resourceChoiceAbort?.abort()
+    }
+    const abort = new AbortController()
+    if (save) this.resourceChoiceAbort = abort
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(18_000)])
+    const current = () => !signal.aborted && scope === this.checkInScope() && (!offer || offer === this.newResourceOffer()) && access('nanomuse-feed')
+    try {
+      const connectors = this.ctx.get('nanomuseConnectors')
+      if (connection && !connectors) throw new RelayError(409, 'no_connector', 'Connector is unavailable.')
+      const result = connection ? await connectors!.inspectResource(connection, generation, signal, current, offer ? { single: true } : save ? key : undefined) : { choices: [] }
+      if (!current()) throw new RelayError(409, 'account_changed', 'Reopen Feed settings.')
+      if (!save) return result.choices
+      if (offer && !result.sample) return []
+      if (connection && (!result.sample || !result.choices[0])) throw new RelayError(409, 'no_resource', 'Choose a listed text resource.')
+      const box = this.ensureMailbox(owner)
+      const previous = box.resource
+      if (!connection) box.allowNewResource = false
+      if (result.sample && result.choices[0]) {
+        box.resource = { connection, generation, ...result.choices[0], seen: result.sample.signatures, checkedAt: Date.now() }
+      } else delete box.resource
+      const next = box.resource
+      try {
+        await this.save(true, true)
+      } catch (error) {
+        if (next && box.resource === next) {
+          if (previous) box.resource = previous
+          else delete box.resource
+        }
+        throw error
+      }
+      return []
+    } finally {
+      if (this.resourceChoiceAbort === abort) this.resourceChoiceAbort = undefined
+    }
+  }
+
+  private async checkResource(now: number): Promise<void> {
+    const cloud = this.ctx.nanomuseCloud, box = this.checkInMailbox(), watch = box?.resource
+    if (!watch || !box || this.resourceAbort || this.resourceChoiceAbort || this.unpublishedCheckIn) return
+    const connectors = this.ctx.get('nanomuseConnectors')
+    const day = localDateKey(now)
+    const session = cloud.syncMainSession()
+    const access = cloud.scheduleSessionAccess('nanomuse-feed')
+    const awake = (at: number) => new Date(at).getHours() >= 9 && new Date(at).getHours() < 20
+    const eligible = (at: number) => {
+      const last = this.store.activity.find(r => r.sessionId === session)
+      const registry = this.ctx.get('workspaceRegistry') as RegistryLike | undefined
+      return awake(at) && localDateKey(at) === day && box.lastDay < day && cloud.syncMainSession() === session &&
+        Boolean(session && registry && !registry.archivedSessionIds.includes(session)) && access(session) &&
+        (!last || last.status !== 'running' && last.status !== 'waiting' && last.updatedAt <= at - 15 * 60_000) &&
+        !cloud.hasRemoteReplySince(session, at - 15 * 60_000) && !box.messages.some(m => m.sessionId === session && m.unread)
+    }
+    if (!connectors || !eligible(now) || now - watch.checkedAt < 15 * 60_000) return
+    const abort = new AbortController()
+    this.resourceAbort = abort
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(75_000)])
+    const permitted = () => !signal.aborted && box === this.checkInMailbox() && watch === box.resource &&
+      access(session) && this.resourceConnections().some(c => c.id === watch.connection && c.generation === watch.generation)
+    const read = async () => (await connectors.inspectResource(watch.connection, watch.generation, signal, permitted, watch.key)).sample
+    try {
+      if (!permitted()) return
+      const sample = await read()
+      if (!sample || !permitted() || !eligible(Date.now())) return
+      for (const text of sample.references ?? []) {
+        this.queueWatchInput(text, false, '', () => box === this.checkInMailbox() && watch === box.resource &&
+          this.resourceConnections().some(c => c.id === watch.connection && c.generation === watch.generation))
+      }
+      const seen = new Set(watch.seen)
+      const freshLines = sample.lines.filter((_, i) => !seen.has(sample.signatures[i]!))
+      const changed = freshLines.slice(0, 24)
+      const goalsFor = () => matchingGoals(changed, this.prepSources(Date.now()).filter(s =>
+        s.kind === 'goal' && this.store.activity.some(a => a.sessionId === s.origin && a.requestOwner === cloud.feedOwner)))
+      let text: string | undefined
+      if (changed.length) {
+        const goals = goalsFor()
+        const lang = this.lang
+        const request = changeRequest(changed, goals, now)
+        const answer = await cloud.prepareFeed(request.system, request.input, signal)
+        if (!permitted() || !eligible(Date.now()) || lang !== this.lang || goals.map(g => g.id).join() !== goalsFor().map(g => g.id).join()) return
+        text = changeMessage(answer, watch.label, changed, goals, /^zh/i.test(lang))
+        if (text) {
+          // A project update can be withdrawn while the model reads it.
+          const fresh = await read()
+          if (!fresh || !permitted() || !eligible(Date.now()) || goals.map(g => g.id).join() !== goalsFor().map(g => g.id).join() ||
+              !changed.every(line => fresh.lines.includes(line))) return
+        }
+      }
+      const at = Date.now()
+      // Store fingerprints for a bounded history, including lines that disappeared and returned.
+      const processed = new Set(changed)
+      const remembered = sample.signatures.filter((hash, i) => seen.has(hash) || processed.has(sample.lines[i]!))
+      watch.seen = [...new Set([...remembered, ...watch.seen])].slice(0, 1800)
+      watch.checkedAt = at
+      if (text) {
+        const msg: ChatCheckIn = { id: newId('context'), sessionId: session, at, text, unread: true, external: true }
+        box.lastDay = day
+        box.messages.push(msg)
+        this.unpublishedCheckIn = msg.id
+        await this.persistChatCheckIn()
+      } else await this.save(true, true)
+    } finally {
+      if (this.resourceAbort === abort) this.resourceAbort = undefined
+    }
+  }
+
+  private resetWatchWork(): void {
+    this.watchEpoch = randomBytes(12).toString('hex')
+    this.watchPoll?.abort()
+    this.watchEdit?.abort()
+    this.watchInputs = []
+  }
+
+  private watchMainSession(): string {
+    const cloud = this.ctx.nanomuseCloud
+    return cloud.syncMainSession?.() || (cloud.feedOwner === 'local' ? this.firstRun.sessionId ?? '' : '')
+  }
+
+  private queueWatchInput(text: string, personal: boolean, turn: string, current: () => boolean): void {
+    const box = this.checkInMailbox()
+    if (!this.store.feed.routine.on || box?.enabledSince === 0 || box?.publicWatches?.enabled === false ||
+        !current() || !text || !/https?:|github|openalex|orcid|scholar|research|papers?|10\.\d{4,}|长期|引用|研究|论文|订阅|学术/iu.test(text)) return
+    // Preserve quoted blocks and whole sentences for the shared offline recogniser.
+    if (text.length > 6000) text = text.slice(0, Math.max(0, text.lastIndexOf('\n', 6000)))
+    if (!text.trim() || this.watchInputs.some(input => input.text === text && input.personal === personal && input.turn === turn && input.current())) return
+    this.watchInputs.push({ text, personal, turn, at: Date.now(), current })
+    this.watchInputs = this.watchInputs.slice(-16)
+  }
+
+  private async publicWatchSettings(body: Record<string, unknown>) {
+    const scope = this.checkInScope()
+    const cloud = this.ctx.nanomuseCloud, owner = cloud.feedOwner
+    const stale = () => new RelayError(409, 'account_changed', 'Reopen Feed settings.')
+    if (!owner || !scope || body.scope !== scope) throw stale()
+    const box = this.ensureMailbox(owner)
+    const state = box.publicWatches
+    const view = watchView(state ?? {}, scope, this.watchEpoch, owner.startsWith('account:'))
+    if (Object.keys(body).every(k => k === 'scope')) return view
+    if (body.revision !== view.revision || this.watchEdit || (body.share_public_updates === true && !view.can_share)) throw stale()
+    const edit: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(body)) {
+      if (key === 'scope' || key === 'revision') continue
+      if (!['enabled', 'share_public_updates', 'kind', 'target', 'action', 'id'].includes(key)) throw stale()
+      edit[key === 'id' ? 'watch_id' : key] = value
+    }
+    this.watchPoll?.abort()
+    const abort = new AbortController()
+    this.watchEdit = abort
+    const access = cloud.scheduleSessionAccess('nanomuse-feed')
+    try {
+      const next = await this.watchWorker(state ?? {}, { op: 'edit', edit }, abort.signal)
+      if (abort.signal.aborted || box !== this.checkInMailbox() || state !== box.publicWatches || !access('nanomuse-feed')) throw stale()
+      box.publicWatches = next
+      if (typeof edit.enabled === 'boolean') this.watchInputs = []
+      try { await this.save(true, true) } catch (error) {
+        if (state) box.publicWatches = state
+        else delete box.publicWatches
+        throw error
+      }
+      if (abort.signal.aborted || box !== this.checkInMailbox() || !access('nanomuse-feed')) throw stale()
+      return watchView(next, scope, this.watchEpoch, owner.startsWith('account:'))
+    } finally { if (this.watchEdit === abort) this.watchEdit = undefined }
+  }
+
+  private watchWorker = runWatchWorker
+
+  private async checkPublicWatches(now: number, observeOnly = false): Promise<void> {
+    const cloud = this.ctx.nanomuseCloud, owner = cloud.feedOwner
+    if (!owner || !this.store.feed.routine.on || this.watchPoll || this.watchEdit || this.unpublishedCheckIn) return
+    const box = this.ensureMailbox(owner)
+    const state = box.publicWatches
+    if (state?.enabled === false || box.enabledSince === 0) return
+    const inputs = this.watchInputs.filter(input => input.at >= now - 30 * 86_400_000 && input.at <= now && input.current())
+    const due = !observeOnly && Object.values(state?.watches ?? {}).some(row => row.status === 'active' && (row.next ?? 0) * 1000 <= now)
+    const existing = pendingChanges(state ?? {}, now)
+    if (!inputs.length && !due && (observeOnly || !existing.length)) return
+    const abort = new AbortController()
+    this.watchPoll = abort
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(105_000)])
+    const access = cloud.scheduleSessionAccess('nanomuse-feed')
+    const current = () => !signal.aborted && box === this.checkInMailbox() && this.store.feed.routine.on &&
+      box.publicWatches?.enabled !== false && box.enabledSince !== 0 && access('nanomuse-feed')
+    try {
+      let next = state
+      if (due || inputs.length) {
+        next = await this.watchWorker(state ?? {}, { op: observeOnly ? 'observe' : 'poll', texts: inputs.map(({ text, personal, turn, at }) => ({ text, personal, turn, at })) }, signal)
+        if (!current() || state !== box.publicWatches || !inputs.every(input => input.current())) return
+        box.publicWatches = next
+        try { await this.save(true, true) } catch (error) {
+          if (box.publicWatches === next) {
+            if (state) box.publicWatches = state
+            else delete box.publicWatches
+          }
+          throw error
+        }
+        this.watchInputs = this.watchInputs.filter(input => !inputs.includes(input))
+      }
+      if (observeOnly || !next || !current()) return
+      const day = localDateKey(now), session = this.watchMainSession()
+      const eligible = (at: number) => {
+        const hour = new Date(at).getHours()
+        const last = this.store.activity.find(r => r.sessionId === session)
+        const registry = this.ctx.get('workspaceRegistry') as RegistryLike | undefined
+        return current() && box.publicWatches === next && hour >= 9 && hour < 20 && localDateKey(at) === day &&
+          box.lastDay < day && session && this.watchMainSession() === session && registry &&
+          !registry.archivedSessionIds.includes(session) && access(session) &&
+          (!last || last.status !== 'running' && last.status !== 'waiting' && last.updatedAt <= at - 15 * 60_000) &&
+          !cloud.hasRemoteReplySince(session, at - 15 * 60_000) && !box.messages.some(m => m.sessionId === session && m.unread)
+      }
+      if (!eligible(Date.now()) || box.publicReviews?.day === day && box.publicReviews.count >= 2) return
+      const pending = pendingChanges(next, Date.now()).filter(item => !privateLine(item.change.text))
+      const row = pending[0]?.row
+      if (!row) return
+      const group = pending.filter(item => item.row === row)
+      const lines = group.map(item => item.change.text)
+      const goalsFor = () => matchingGoals(lines, this.prepSources(Date.now()).filter(s => s.kind === 'goal' &&
+        this.store.activity.some(a => a.sessionId === s.origin && a.requestOwner === owner)))
+      const goals = goalsFor(), lang = this.lang
+      box.publicReviews = { day, count: box.publicReviews?.day === day ? box.publicReviews.count + 1 : 1 }
+      await this.save(true, true)
+      if (!eligible(Date.now())) return
+      const request = changeRequest(lines, goals, now, row)
+      const answer = await cloud.prepareFeed(request.system, request.input, signal)
+      if (!eligible(Date.now()) || lang !== this.lang || goals.map(g => g.id).join() !== goalsFor().map(g => g.id).join()) return
+      const text = changeMessage(answer, row.label, lines, goals, /^zh/i.test(lang), true)
+      const decision = JSON.parse(answer.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/g, ''))
+      if (decision.notify !== false && !text) return
+      const selected = group[Number(decision.line) - 1]
+      const url = selected?.change.url
+      // Check consent and an active sync before making anything shareable. Changes
+      // reviewed alongside a private goal keep only their existing local representation.
+      const shared = owner.startsWith('account:') && text && url && !goals.length && publicShareGrant(next, owner, cloud.baseURL) &&
+        cloud.publicWatchSyncAvailable(session) && await cloud.publicWatchSyncActive(session)
+      if (!eligible(Date.now()) || lang !== this.lang || goals.map(g => g.id).join() !== goalsFor().map(g => g.id).join()) return
+      const reviewed = new Set(text && selected ? [selected.key] : group.map(item => item.key))
+      for (const watched of Object.values(next.watches ?? {})) {
+        for (const key of reviewed) if (watched.pending) delete watched.pending[key]
+      }
+      if (!text) { await this.save(true, true); return }
+      const at = Date.now()
+      const msg: ChatCheckIn = { id: newId('context'), sessionId: session, at, text: url ? text + '\n' + url : text, unread: true, external: true }
+      if (shared && selected) {
+        // The selected reader supplied both fields. Never serialize account context,
+        // the user's topic, the model output or the local message into the sync outbox.
+        msg.publicShare = { grant: publicShareGrant(next, owner, cloud.baseURL), watchId: row.id, text: selected.change.text.replace(/[\\*_`<>|[\]]/g, '\\$&') + '\n' + url }
+      }
+      box.lastDay = day
+      box.messages.push(msg)
+      this.unpublishedCheckIn = msg.id
+      await this.persistChatCheckIn()
+    } finally { if (this.watchPoll === abort) this.watchPoll = undefined }
+  }
+
   private async tick(): Promise<void> {
+    await this.checkResource(Date.now()).catch(() => this.warn('connected resource', 'check deferred'))
+    await this.checkPublicWatches(Date.now()).catch(() => this.warn('public sources', 'check deferred'))
+    await this.writeChatCheckIn(Date.now())
+    await this.writeGoalFollowUp(Date.now())
     const ready = await this.syncReady()
     if (!ready) return
     const now = Date.now()
     const feed = this.store.feed
-    if (this.busy.feed || now - feed.lastTry < RETRY_AFTER_MS) return
+    if (!feed.routine.on || this.busy.feed) return
+    if (routineDue(feed.routine.time, 0, now) && now - this.prepLastTry >= 15 * 60_000) {
+      await this.prepareFeed().catch((error: unknown) => this.warn('preparation', error))
+    }
+    if (!this.store.feed.routine.on || !this.store.feed.routine.reading || now - feed.lastTry < RETRY_AFTER_MS) return
     // the daily routine (C5): once the Feed was opened, a batch every day at its hour
-    if (feed.routine.ensuredAt && feed.routine.on) {
+    if (feed.routine.ensuredAt) {
       if (routineDue(feed.routine.time, feed.generatedAt, now)) await this.refreshFeed().catch((error: unknown) => this.warn('feed', error))
       return
     }
@@ -1704,16 +2695,28 @@ export default class NanomuseRooms extends Service {
       this.store.feed.routine = { ...this.store.feed.routine, ensuredAt: Date.now() }
       await this.save()
     }
+    await this.writeGoalFollowUp(Date.now())
     return this.store.feed.routine
   }
 
   /** The routine's switch and hour, from the Feed's settings sheet. */
-  async setFeedRoutine(patch: { on?: boolean; time?: string }): Promise<FeedRoutine> {
+  async setFeedRoutine(patch: { on?: boolean; time?: string; reading?: boolean; chatCheckIns?: boolean; checkInScope?: string }): Promise<FeedRoutine> {
     const routine = { ...this.store.feed.routine, ensuredAt: this.store.feed.routine.ensuredAt || Date.now() }
-    if (typeof patch.on === 'boolean') routine.on = patch.on
+    if (typeof patch.chatCheckIns === 'boolean') {
+      const owner = this.ctx.nanomuseCloud.feedOwner
+      if (!owner || patch.checkInScope !== this.checkInScope()) throw new RelayError(409, 'account_changed', 'Reopen Feed settings for the current account.')
+      const box = this.ensureMailbox(owner)
+      this.newResourceRevision++
+      if (!patch.chatCheckIns) { this.watchInputs = []; this.watchPoll?.abort() }
+      box.enabledSince = patch.chatCheckIns ? box.enabledSince || Date.now() : 0
+    }
+    if (typeof patch.on === 'boolean' && routine.on !== patch.on) { routine.on = patch.on; this.newResourceRevision++ }
+    if (typeof patch.reading === 'boolean') routine.reading = patch.reading
+    if (!routine.on) { this.prepAbort?.abort(); this.watchPoll?.abort(); this.watchInputs = [] }
     if (typeof patch.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(patch.time)) routine.time = patch.time
     this.store.feed.routine = routine
     await this.save()
+    await this.writeGoalFollowUp(Date.now())
     return routine
   }
 
@@ -1730,7 +2733,7 @@ export default class NanomuseRooms extends Service {
     const lines: string[] = []
     lines.push(`- the agent's name, as the person chose it: ${profile.name}`)
     if (profile.description) lines.push(`- the agent's look, as the person drew it: ${profile.description.slice(0, 200)}`)
-    for (const goal of this.store.goals.slice(0, 10)) {
+    for (const goal of this.goals.filter((goal) => !goal.feedMuted).slice(0, 10)) {
       lines.push(`- goal (${goal.status}, ${goal.category}): ${goal.title}${goal.summary ? ` — ${goal.summary}` : ''}`)
     }
     const ideas = this.ideaItems()
@@ -1738,9 +2741,10 @@ export default class NanomuseRooms extends Service {
     if (started.length) lines.push(`- ideas the person started before: ${started.map((i) => i.title).join('; ')}`)
     const dismissed = ideas.filter((i) => i.dismissed).slice(0, 8)
     if (dismissed.length) lines.push(`- ideas the person dismissed (do not repeat): ${dismissed.map((i) => i.title).join('; ')}`)
-    const liked = this.store.feed.posts.filter((p) => p.liked).slice(0, 8)
+    const readingPosts = this.store.feed.posts.filter((p) => !p.preparation)
+    const liked = readingPosts.filter((p) => p.liked).slice(0, 8)
     if (liked.length) lines.push(`- feed posts the person liked: ${liked.map((p) => p.title).join('; ')}`)
-    const recent = this.store.feed.posts.slice(0, 12)
+    const recent = readingPosts.slice(0, 12)
     if (recent.length) lines.push(`- posts already written (do not repeat them): ${recent.map((p) => p.title).join('; ')}`)
     lines.push(`- today: ${today(this.lang)}`)
     return lines.join('\n')
@@ -1776,6 +2780,7 @@ export default class NanomuseRooms extends Service {
     try {
       const raw = JSON.parse(await readFile(this.path, 'utf8')) as Partial<Store>
       return {
+        mailboxes: raw.mailboxes && typeof raw.mailboxes === 'object' ? raw.mailboxes : {},
         lang: typeof raw.lang === 'string' ? raw.lang : '',
         feed: { ...EMPTY.feed, ...(raw.feed ?? {}), posts: Array.isArray(raw.feed?.posts) ? raw.feed!.posts : [], routine: feedRoutine(raw.feed?.routine) },
         ideas: { ...EMPTY.ideas, items: [], marks: raw.ideas?.marks && typeof raw.ideas.marks === 'object' ? raw.ideas.marks : {} },
@@ -1785,6 +2790,7 @@ export default class NanomuseRooms extends Service {
         docs: { ...EMPTY.docs, ...(raw.docs && typeof raw.docs === 'object' ? raw.docs : {}) },
         activity: Array.isArray(raw.activity) ? raw.activity.filter((r) => r && typeof r === 'object' && Array.isArray(r.steps)) : [],
         introducedAt: typeof raw.introducedAt === 'number' ? raw.introducedAt : 0,
+        batches: Array.isArray(raw.batches) ? raw.batches.filter((id): id is string => typeof id === 'string').slice(0, BATCHES_KEEP) : [],
       }
     } catch {
       return structuredClone(EMPTY)
@@ -1792,17 +2798,25 @@ export default class NanomuseRooms extends Service {
   }
 
   /** Serialised atomic writes; every save reaches the browser. */
-  private save(): Promise<void> {
+  private save(propagateErrors = false, publishAfterWrite = false): Promise<void> {
+    const posts = this.store.feed.posts
+    if (posts.some(post => post.preparation)) {
+      const owner = this.ctx.nanomuseCloud.feedOwner
+      const sources = this.prepSources(Date.now(), posts)
+      this.store.feed.posts = posts.filter(post => !post.preparation || (post.preparation.owner !== owner && post.preparation.expiresAt > Date.now()) || this.prepVisible(post, sources))
+    }
     const snapshot = JSON.stringify(this.store, null, 2) + '\n'
-    this.writing = this.writing.then(async () => {
+    const writing = this.writing.then(async () => {
       const path = this.path
       await mkdir(join(dshHome(), 'nanomuse'), { recursive: true })
       const tmp = `${path}.${process.pid}.tmp`
       await writeFile(tmp, snapshot, { mode: 0o600 })
       await rename(tmp, path)
-    }).catch((error: unknown) => this.warn('save', error))
+    })
+    this.writing = writing.catch((error: unknown) => this.warn('save', error))
+    if (publishAfterWrite) return writing.then(() => this.broadcast())
     this.broadcast()
-    return this.writing
+    return propagateErrors ? writing : this.writing
   }
 
   private warn(what: string, error: unknown): void {
@@ -1836,8 +2850,17 @@ export default class NanomuseRooms extends Service {
       if (req.method === 'GET' && route === '/files') return send(res, 200, { home: homeDir(), library: this.libraryFolder(), downloads: await downloadsDir(), state: join(dshHome(), 'nanomuse') })
       if (req.method === 'GET' && route === '/library/file') return this.serveFile(res, url.searchParams.get('id') ?? '', url.searchParams.get('raw') === '1')
       if (req.method !== 'POST') return send(res, 404, { error: { code: 'not_found', message: `No ${req.method ?? ''} ${route}` } })
-      const body = await json(req)
+      // Imports need room for UTF-8 and JSON escaping, including a full batch of memory lines.
+      const body = await json(req, route === '/library/import' ? IMPORT_MAX_BYTES * 2 + 4096 : route === '/memory/import' ? 512 * 1024 : undefined)
       switch (route) {
+        case '/feed/public-watches':
+          return send(res, 200, await this.publicWatchSettings(body))
+        case '/feed/resource-connections':
+          return send(res, 200, this.resourceConnections())
+        case '/feed/resource-choices':
+        case '/feed/resource-watch':
+          return send(res, 200, await this.selectResource(String(body.scope ?? ''), String(body.connection ?? ''),
+            Number(body.generation), String(body.key ?? ''), route.endsWith('-watch')))
         case '/lang': {
           const lang = String(body.lang ?? '').trim().slice(0, 20)
           if (lang && lang !== this.store.lang) {
@@ -1846,6 +2869,8 @@ export default class NanomuseRooms extends Service {
           }
           return send(res, 204)
         }
+        case '/feed/prepare':
+          return send(res, 200, { status: await this.prepareFeed(true) })
         case '/feed/refresh':
           void this.refreshFeed().catch((error: unknown) => this.warn('feed', error))
           return send(res, 202, { started: true })
@@ -1854,8 +2879,13 @@ export default class NanomuseRooms extends Service {
           return send(res, 204)
         case '/feed/open':
           return send(res, 200, await this.ensureFeedRoutine())
+        case '/checkins/read': {
+          const msg = typeof body.sessionId === 'string' && body.sessionId ? this.checkInMessages(body.sessionId).find(m => m.id === body.id) : undefined
+          if (msg?.unread) { msg.unread = false; await this.save(true, true) }
+          return send(res, 204)
+        }
         case '/feed/routine':
-          return send(res, 200, await this.setFeedRoutine({ ...(typeof body.on === 'boolean' ? { on: body.on } : {}), ...(typeof body.time === 'string' ? { time: body.time } : {}) }))
+          return send(res, 200, await this.setFeedRoutine({ ...(typeof body.chatCheckIns === 'boolean' ? { chatCheckIns: body.chatCheckIns, checkInScope: String(body.checkInScope ?? '') } : {}), ...(typeof body.reading === 'boolean' ? { reading: body.reading } : {}), ...(typeof body.on === 'boolean' ? { on: body.on } : {}), ...(typeof body.time === 'string' ? { time: body.time } : {}) }))
         case '/feed/like':
           await this.likePost(String(body.id ?? ''), body.on !== false)
           return send(res, 204)
@@ -1876,14 +2906,14 @@ export default class NanomuseRooms extends Service {
           await this.dismissIdea(String(body.id ?? ''))
           return send(res, 204)
         case '/goals/create':
-          return send(res, 200, await this.createGoal({ title: typeof body.title === 'string' ? body.title : undefined, category: typeof body.category === 'string' ? body.category : undefined, text: String(body.text ?? '') }))
+          return send(res, 200, await this.createGoal({ title: typeof body.title === 'string' ? body.title : undefined, category: typeof body.category === 'string' ? body.category : undefined, text: String(body.text ?? ''), due: typeof body.due === 'string' ? body.due : undefined }))
         case '/goals/begin':
           return send(res, 200, await this.beginGoal(goalCategory(body.category), typeof body.seed === 'string' ? body.seed : undefined, typeof body.sessionId === 'string' ? body.sessionId : undefined))
         case '/goals/update':
           return send(res, 200, await this.updateGoal(String(body.id ?? ''), body as Parameters<NanomuseRooms['updateGoal']>[1]))
         case '/docs/write': {
           const doc = String(body.doc ?? '')
-          if (doc !== 'identity' && doc !== 'soul' && doc !== 'memory') return send(res, 400, { error: { code: 'bad_request', message: 'doc is identity, soul or memory' } })
+          if (doc !== 'identity' && doc !== 'soul' && doc !== 'user' && doc !== 'memory') return send(res, 400, { error: { code: 'bad_request', message: 'doc is identity, soul, user or memory' } })
           await this.writeDoc(doc, String(body.text ?? ''))
           return send(res, 200, this.docs()[doc])
         }
@@ -1932,6 +2962,10 @@ export default class NanomuseRooms extends Service {
           return send(res, 204)
         case '/library/create':
           return send(res, 200, { sessionId: await this.createArtifact(String(body.kind ?? 'document'), String(body.text ?? '')) })
+        case '/library/new':
+          return send(res, 200, { item: await this.newDocument(String(body.name ?? '')) })
+        case '/library/import':
+          return send(res, 200, { item: await this.importDocument(String(body.name ?? ''), String(body.text ?? '')) })
         case '/library/delete':
           await this.removeFromLibrary(String(body.id ?? ''))
           return send(res, 204)
@@ -2054,6 +3088,8 @@ function feedRoutine(raw: unknown): FeedRoutine {
   const r = raw as Record<string, unknown>
   return {
     on: typeof r.on === 'boolean' ? r.on : d.on,
+    // Missing preferences use the current default; a saved off choice stays off.
+    reading: typeof r.reading === 'boolean' ? r.reading : d.reading !== false,
     time: typeof r.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(r.time) ? r.time : d.time,
     ensuredAt: typeof r.ensuredAt === 'number' ? r.ensuredAt : 0,
   }
@@ -2141,7 +3177,7 @@ function categoryLabel(category: Category, zh: boolean): string {
   return labels[category][zh ? 1 : 0]
 }
 
-function ruleOf(r: ScheduleRecordLike): string {
+export function ruleOf(r: ScheduleRecordLike): string {
   const hhmm = (t: string | undefined) => (t ?? '').slice(0, 5)
   switch (r.kind) {
     case 'daily':
@@ -2155,10 +3191,6 @@ function ruleOf(r: ScheduleRecordLike): string {
     default:
       return r.scheduledAt
   }
-}
-
-function homeDir(): string {
-  return process.env.HOME ?? process.env.USERPROFILE ?? process.cwd()
 }
 
 /** `~/Downloads`, or what the desktop calls it (`~/下载` on a Chinese Linux: user-dirs.dirs). */
@@ -2189,10 +3221,21 @@ function titleKey(title: string): string {
   return title.toLowerCase().replace(/[\s\p{P}]+/gu, '')
 }
 
+/**
+ * One memory line's comparison key: lower case with whitespace folded, punctuation kept.
+ * Punctuation can carry meaning, such as a minus sign or a decimal point, so a correction
+ * and the value it corrects are two lines; every path that writes memory compares this way.
+ */
+function memoryKey(line: string): string {
+  return line.replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
 // ---- the agent's documents -------------------------------------------------------------------
 
+/** The day a memory line is stamped with is the day the person reads, at their wall clock. */
 function isoDay(at = Date.now()): string {
-  return new Date(at).toISOString().slice(0, 10)
+  const d = new Date(at)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
 /** IDENTITY.md as it reads before the person touches it: the name, the look, the voice. */
@@ -2279,6 +3322,43 @@ export function soulTemplate(name: string, zh: boolean): string {
       ].join('\n')
 }
 
+/** USER.md before the person or agent fills it in: compact user profile and standing preferences. */
+export function userTemplate(zh: boolean): string {
+  return zh
+    ? [
+        '# USER.md',
+        '',
+        '<!-- 关于你的长期背景与偏好（你和智能体共同维护）。不要在这里写密码或密钥。 -->',
+        '',
+        '## 基本信息',
+        '',
+        '- 称呼：',
+        '- 时区 / 常用语言：',
+        '- 正在做的事：',
+        '',
+        '## 协作与表达偏好',
+        '',
+        '- 偏好的回答风格、详略程度或输出格式：',
+        '',
+      ].join('\n')
+    : [
+        '# USER.md',
+        '',
+        '<!-- Durable background and preferences about you (maintained by you and the agent). Never write passwords or secrets here. -->',
+        '',
+        '## Basics',
+        '',
+        '- Call me:',
+        '- Timezone / languages:',
+        '- Current focus:',
+        '',
+        '## Working preferences',
+        '',
+        '- Preferred tone, detail level, or output habits:',
+        '',
+      ].join('\n')
+}
+
 /** MEMORY.md, rendered from the memory lines (one bullet each, dated); edits come back through applyMemoryDoc. */
 export function memoryDoc(memory: readonly MemoryItem[], zh: boolean): string {
   const head = zh
@@ -2305,63 +3385,6 @@ function stripDoc(text: string): string {
 }
 
 // ---- tool calls, in a line ---------------------------------------------------------------------
-
-function parseArgs(raw: string): Record<string, unknown> {
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {}
-  } catch {
-    return {}
-  }
-}
-
-/** The model's own words for a step, where the tool takes them: dsh's bash, pwsh and run_code
- * (`description`), the runtime's tools over MCP (`step`). Empty when it gave none. */
-export function ownWords(raw: string): string {
-  const args = parseArgs(raw)
-  for (const key of ['step', 'description']) {
-    const v = args[key]
-    if (typeof v === 'string' && v.trim()) return v.replace(/\s+/g, ' ').trim()
-  }
-  return ''
-}
-
-export function describeCall(name: string, raw: string): string {
-  const args = parseArgs(raw)
-  const s = (key: string) => (typeof args[key] === 'string' ? (args[key] as string).replace(/\s+/g, ' ').trim() : '')
-  const short = (v: string, n = 80) => (v.length > n ? `${v.slice(0, n - 1)}…` : v)
-  const base = name.replace(/^mcp__[^_]+(?:_[^_]+)*?__/, '')
-  const own = ownWords(raw)
-  if (own) return short(own)
-  switch (base) {
-    case 'bash':
-    case 'pwsh':
-      return short(s('command') || s('cmd'))
-    case 'read_file':
-    case 'write_file':
-    case 'edit_file':
-    case 'str_replace_editor':
-    case 'create_file':
-      return short(s('path') || s('file_path') || s('file'))
-    case 'web_search':
-      return short(s('query'))
-    case 'web_fetch':
-      return short(s('url'))
-    case 'glob':
-    case 'grep':
-      return short(s('pattern'))
-    case 'schedule_create':
-      return short(s('title') || s('prompt'))
-    case 'ask_user_question':
-      return short(String((args.questions as { question?: string }[] | undefined)?.[0]?.question ?? ''))
-    case 'present':
-      return short(String((args.files as { path?: string }[] | undefined)?.map((f) => f.path).join(', ') ?? ''))
-    default: {
-      const first = Object.values(args).find((v) => typeof v === 'string' && v.trim())
-      return short(typeof first === 'string' ? first : '')
-    }
-  }
-}
 
 function prettyArgs(raw: string): string {
   const args = parseArgs(raw)
@@ -2478,4 +3501,83 @@ export function zip(entries: ZipEntry[]): Buffer {
   end.writeUInt32LE(offset, 16)
   end.writeUInt16LE(0, 20)
   return Buffer.concat([...parts, ...central, end])
+}
+
+/**
+ * Write an export one entry at a time. At most one bounded source file and its
+ * compressed form are resident, rather than the complete export twice.
+ */
+export async function writeZipFile(path: string, entries: ExportSource[]): Promise<void> {
+  await rm(path, { force: true }).catch(() => undefined)
+  const file = await openFile(path, 'wx', 0o600)
+  const central: Buffer[] = []
+  let offset = 0
+  let written = 0
+  try {
+    for (const entry of entries) {
+      let data: Buffer
+      if (entry.data) {
+        data = entry.data
+      } else if (entry.path) {
+        // the file as it is now; one replaced by a link or grown since the scan is left out
+        const info = await lstat(entry.path).catch(() => null)
+        if (!info || info.isSymbolicLink() || !info.isFile() || info.size > EXPORT_MAX_FILE_BYTES) continue
+        data = await readFile(entry.path)
+      } else {
+        throw new Error(`export entry has no source: ${entry.name}`)
+      }
+      const name = Buffer.from(entry.name, 'utf8')
+      const packed = deflateRawSync(data)
+      const stored = packed.length < data.length
+      const body = stored ? packed : data
+      const method = stored ? 8 : 0
+      const crc = crc32(data)
+      const { time, date } = dosTime(entry.at)
+      const local = Buffer.alloc(30)
+      local.writeUInt32LE(0x04034b50, 0)
+      local.writeUInt16LE(20, 4)
+      local.writeUInt16LE(0x0800, 6)
+      local.writeUInt16LE(method, 8)
+      local.writeUInt16LE(time, 10)
+      local.writeUInt16LE(date, 12)
+      local.writeUInt32LE(crc, 14)
+      local.writeUInt32LE(body.length, 18)
+      local.writeUInt32LE(data.length, 22)
+      local.writeUInt16LE(name.length, 26)
+      const dir = Buffer.alloc(46)
+      dir.writeUInt32LE(0x02014b50, 0)
+      dir.writeUInt16LE(20, 4)
+      dir.writeUInt16LE(20, 6)
+      dir.writeUInt16LE(0x0800, 8)
+      dir.writeUInt16LE(method, 10)
+      dir.writeUInt16LE(time, 12)
+      dir.writeUInt16LE(date, 14)
+      dir.writeUInt32LE(crc, 16)
+      dir.writeUInt32LE(body.length, 20)
+      dir.writeUInt32LE(data.length, 24)
+      dir.writeUInt16LE(name.length, 28)
+      dir.writeUInt32LE(offset, 42)
+      await file.write(local)
+      await file.write(name)
+      await file.write(body)
+      central.push(dir, name)
+      offset += local.length + name.length + body.length
+      written += 1
+    }
+    const directory = Buffer.concat(central)
+    const end = Buffer.alloc(22)
+    end.writeUInt32LE(0x06054b50, 0)
+    end.writeUInt16LE(written, 8)
+    end.writeUInt16LE(written, 10)
+    end.writeUInt32LE(directory.length, 12)
+    end.writeUInt32LE(offset, 16)
+    await file.write(directory)
+    await file.write(end)
+    await file.sync()
+  } catch (error) {
+    await file.close()
+    await rm(path, { force: true }).catch(() => undefined)
+    throw error
+  }
+  await file.close()
 }

@@ -62,7 +62,8 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> MessageListViewController {
         let vc = MessageListViewController()
-        context.coordinator.attach(to: vc, vm: vm)
+        // nanoMuse: seed the UIKit snapshot from the persisted preference before restoration.
+        context.coordinator.attach(to: vc, vm: vm, showSteps: NanoMuseSteps.storedValue())
         // Drops are handled exclusively by the SwiftUI `.onDrop` on the chat
         // root view. Previously a UIDropInteraction here intercepted drops on
         // top of the collection view, which (a) suppressed SwiftUI's
@@ -360,7 +361,7 @@ private struct BridgedAssistantBlockV3: View {
                 .contextMenu {
                     Button {
                         let text = message.blocks
-                            .filter { if case .text = $0.kind { return true }; return false }
+                            .filter { if case .text = $0.kind { return NanoMuseSteps.hasVisibleText($0.content) }; return false } // nanoMuse: skip whitespace-only tool separators
                             .map(\.content).joined(separator: "\n\n")
                         UIPasteboard.general.string = text
                     } label: {
@@ -368,7 +369,7 @@ private struct BridgedAssistantBlockV3: View {
                     }
                     Button {
                         let text = message.blocks
-                            .filter { if case .text = $0.kind { return true }; return false }
+                            .filter { if case .text = $0.kind { return NanoMuseSteps.hasVisibleText($0.content) }; return false } // nanoMuse: skip whitespace-only tool separators
                             .map(\.content).joined(separator: "\n\n")
                         UIPasteboard.general.string = text
                     } label: {
@@ -518,7 +519,7 @@ private struct BridgedAssistantFooterV3: View {
                 .contextMenu {
                     Button {
                         let text = message.blocks
-                            .filter { if case .text = $0.kind { return true }; return false }
+                            .filter { if case .text = $0.kind { return NanoMuseSteps.hasVisibleText($0.content) }; return false } // nanoMuse: skip whitespace-only tool separators
                             .map(\.content).joined(separator: "\n\n")
                         UIPasteboard.general.string = text
                     } label: {
@@ -526,7 +527,7 @@ private struct BridgedAssistantFooterV3: View {
                     }
                     Button {
                         let text = message.blocks
-                            .filter { if case .text = $0.kind { return true }; return false }
+                            .filter { if case .text = $0.kind { return NanoMuseSteps.hasVisibleText($0.content) }; return false } // nanoMuse: skip whitespace-only tool separators
                             .map(\.content).joined(separator: "\n\n")
                         UIPasteboard.general.string = text
                     } label: {
@@ -579,40 +580,13 @@ private struct BridgedAssistantFooterV3: View {
 
     @ViewBuilder
     private func inlineError(_ error: String) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.red)
-                Text(error).font(.caption).foregroundStyle(.red).lineLimit(2)
-            }
-            .contentShape(Rectangle())
-            .contextMenu {
-                Button {
-                    UIPasteboard.general.string = error
-                } label: {
-                    Label(AppLocalized("Copy Error"), systemImage: "doc.on.doc")
-                }
-            }
-            Spacer()
-            if bridge.autoRetryAttempt > 0 {
-                Text("Retry in \(bridge.autoRetryCountdown)s (\(bridge.autoRetryAttempt)/\(AIChatViewModel.retryDelays.count))")
-                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(Color.secondary.opacity(0.12)).clipShape(Capsule())
-            } else if let onRetry = bridge.onRetry {
-                Button(action: onRetry) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise").font(.caption.weight(.semibold))
-                        Text(AppLocalized("Retry")).font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(ChatColors.primaryText)
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(ChatColors.primaryText.opacity(0.15)).clipShape(Capsule())
-                }
-            }
-        }
-        .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.red.opacity(0.12)).clipShape(RoundedRectangle(cornerRadius: 10))
+        // nanoMuse: tap banner or Details to view and copy the full error instead of 2-line truncation
+        NanoMuseInlineErrorBanner( // nanoMuse:
+            error: error, // nanoMuse:
+            autoRetryAttempt: bridge.autoRetryAttempt, // nanoMuse:
+            autoRetryCountdown: bridge.autoRetryCountdown, // nanoMuse:
+            onRetry: bridge.onRetry // nanoMuse:
+        ) // nanoMuse:
     }
 
     private var resumeBanner: some View {
@@ -980,12 +954,14 @@ extension CollectionViewMessageListV3 {
         private var dataSource: UICollectionViewDiffableDataSource<Section, MessageListItem>!
         private var subscriptions = Set<AnyCancellable>()
         private var contentSizeObservation: NSKeyValueObservation?
+        private var showSteps = NanoMuseSteps.defaultValue // nanoMuse: snapshot-level visibility.
 
         // MARK: - Setup
 
-        func attach(to vc: MessageListViewController, vm: AIChatViewModel) {
+        func attach(to vc: MessageListViewController, vm: AIChatViewModel, showSteps: Bool) {
             self.viewController = vc
             self.vm = vm
+            self.showSteps = showSteps // nanoMuse: apply the persisted value before the first snapshot.
             vc.loadViewIfNeeded()
             guard let collectionView = vc.collectionView else { return }
             collectionView.delegate = self
@@ -1647,6 +1623,15 @@ extension CollectionViewMessageListV3 {
 
         // MARK: - Bindings
 
+        // nanoMuse: `@AppStorage` belongs to the outer representable; UIKit's hosted cells do
+        // not reliably rebuild from that change. Rebuild the item set when its value changes.
+        func setStepVisibility(_ value: Bool) {
+            guard showSteps != value else { return }
+            showSteps = value
+            guard dataSource != nil, let messages = vm?.messages else { return }
+            applySnapshot(messages: messages, caller: "stepsPreference")
+        }
+
         /// [T-ios-scrollbtn-vm-split] Re-point the coordinator at a NEW view
         /// model instance when SwiftUI hands the (reused) representable a
         /// different AIChatViewModel for the same mounted chat view. All
@@ -1680,6 +1665,18 @@ extension CollectionViewMessageListV3 {
         }
 
         private func bindViewModel(_ vm: AIChatViewModel) {
+            // nanoMuse: UIKit-hosted cells do not inherit the settings view's @AppStorage
+            // observation. Watch the shared defaults and rebuild the item set at the source.
+            NotificationCenter.default.publisher(
+                for: UserDefaults.didChangeNotification,
+                object: UserDefaults.standard
+            )
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.setStepVisibility(NanoMuseSteps.storedValue())
+            }
+            .store(in: &subscriptions)
+
             // 1. Messages → snapshot
             //    Skip while isLoadingSession — binding 3 handles the post-load apply.
             //    This prevents a redundant apply when $messages and $isLoadingSession
@@ -1908,7 +1905,15 @@ extension CollectionViewMessageListV3 {
             )
             .removeDuplicates { a, b in a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.updateLastCellBridge() }
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.updateLastCellBridge()
+                // nanoMuse: running steps stay visible; remove them from the snapshot when the
+                // turn finishes instead of relying on a restored hosting cell to become empty.
+                if !self.showSteps, let messages = self.vm?.messages {
+                    self.applySnapshot(messages: messages, caller: "bind5-stepVisibility")
+                }
+            }
             .store(in: &subscriptions)
 
 
@@ -2591,7 +2596,15 @@ extension CollectionViewMessageListV3 {
                     }
                 case .assistant:
                     newItems.append(.assistantHeader(message.id))
-                    for block in message.blocks {
+                    // nanoMuse: restored UICollectionView cells used to be created for every
+                    // persisted tool block, bypassing the saved "Show steps" choice after a
+                    // reset/relaunch. Filter the snapshot itself; active turns still show all.
+                    let active = message.id == messages.last?.id && vm.isProcessing
+                    for block in NanoMuseSteps.visibleBlocks(
+                        message.blocks,
+                        active: active,
+                        showSteps: showSteps
+                    ) {
                         newItems.append(.assistantBlock(message.id, block.id))
                     }
                     // Only emit a footer cell when it will actually render
@@ -2831,7 +2844,9 @@ extension CollectionViewMessageListV3 {
                             // Use TextKit layout for accurate height pre-calculation.
                             // Results are cached by NSAttributedString identity to avoid
                             // redundant TextKit layout on repeated snapshots.
-                            if let attrStr = block.cachedAttributedString {
+                            if !NanoMuseSteps.hasVisibleText(block.content) { // nanoMuse: whitespace-only text blocks render EmptyView and occupy 0pt
+                                layout.setEstimatedHeight(0, at: i)
+                            } else if let attrStr = block.cachedAttributedString {
                                 let textWidth = max(cvWidth - 32, 100)
                                 let key = ObjectIdentifier(attrStr)
                                 let height: CGFloat
@@ -3690,6 +3705,9 @@ extension CollectionViewMessageListV3 {
                       let block = msg.blocks.first(where: { $0.id == blockId }) else { return 44 }
                 switch block.kind {
                 case .text:
+                    if !NanoMuseSteps.hasVisibleText(block.content) { // nanoMuse: whitespace-only text blocks render EmptyView
+                        return 0
+                    }
                     if let attrStr = block.cachedAttributedString {
                         let textWidth = max(width - 32, 100)
                         // [T-ios-longreply-boundingRect-watchdog] CTFramesetter instead

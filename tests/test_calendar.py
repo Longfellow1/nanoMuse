@@ -147,6 +147,35 @@ def test_make_ics_round_trips():
     assert all(len(line.encode()) <= 75 for line in make_ics("x" * 200, start, start).split("\r\n"))
 
 
+def test_a_long_chinese_line_folds_without_cutting_a_character():
+    """RFC 5545 §3.1: a content line is at most 75 octets and the rest continues on the next
+    one after a single space. Chinese is three octets a character, so the 74th octet is
+    almost never a character boundary: the fold has to step back rather than cut one in
+    half, and unfolding has to give the line back exactly as it was escaped."""
+    summary = "季度绩效沟通会: 目标回顾, 新目标与衡量方式; 请提前十分钟到场，带上本季度的项目进展"
+    location = "上海南京西路 1266 号 3 楼大会议室"
+    note = (
+        "第一行：把上季度的三个目标逐条过一遍。\n第二行：新的目标要能衡量。\n第三行：带上笔记本。"
+    )
+    start = datetime(2026, 10, 8, 15, 0, tzinfo=TZ)
+    text = make_ics(summary, start, start + timedelta(hours=1), location=location, description=note)
+
+    physical = text.split("\r\n")
+    assert all(len(line.encode()) <= 75 for line in physical), "no physical line is over 75 octets"
+    # the text ends in CRLF, and every continuation is one more physical line
+    folded = [line for line in physical if line.startswith(" ")]
+    assert len(folded) >= 2, "the long summary and the three-line note each continue"
+
+    # folding and unfolding compose: the logical lines come back byte for byte
+    lines = unfold(text)
+    assert len(lines) == len(physical) - 1 - len(folded)
+    escaped = summary.replace(";", "\\;").replace(",", "\\,")
+    assert next(line for line in lines if line.startswith("SUMMARY:")) == "SUMMARY:" + escaped
+
+    [ev] = parse_ics(text, TZ)
+    assert ev.summary == summary and ev.location == location and ev.description == note
+
+
 def settings_for(*urls: str, enabled: bool = True) -> CalendarSettings:
     return CalendarSettings(
         enabled=enabled,
@@ -290,3 +319,81 @@ async def test_calendar_tool(tmp_path: Path):
 
     off = Calendar(feeds=CalendarFeeds(settings_for(enabled=False), tz=TZ), workspace=ws)
     assert "no calendar is connected" in (await off.execute(action="agenda")).error
+
+
+def test_rdate_adds_the_dates_a_rule_does_not_make():
+    """RFC 5545 §3.8.5.2: RDATE names further occurrences of an event. A feed that dates a
+    series this way (Outlook and iCloud do, for one-off additions) used to lose all of
+    them: the reader kept DTSTART, unrolled RRULE and dropped EXDATE dates, and had no
+    place for a date on its own line."""
+    ics = (
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:physio\n"
+        "DTSTART;TZID=Asia/Shanghai:20261105T090000\n"
+        "DTEND;TZID=Asia/Shanghai:20261105T093000\n"
+        "RDATE;TZID=Asia/Shanghai:20261112T090000,20261119T090000\n"
+        "SUMMARY:Physio\nEND:VEVENT\nEND:VCALENDAR\n"
+    )
+    events = parse_ics(ics, TZ)
+    assert [rd.date() for rd in events[0].rdates] == [date(2026, 11, 12), date(2026, 11, 19)]
+    month = expand(events, datetime(2026, 11, 1, tzinfo=TZ), datetime(2026, 12, 1, tzinfo=TZ))
+    assert [o.start.date() for o in month] == [
+        date(2026, 11, 5),
+        date(2026, 11, 12),
+        date(2026, 11, 19),
+    ]
+    assert {o.end - o.start for o in month} == {timedelta(minutes=30)}
+
+
+def test_rdate_beside_a_rule_doubles_nothing_and_keeps_all_day_dates():
+    """An RDATE that lands on a date the rule already makes is one occurrence; an all-day
+    one is a whole day; a PERIOD one is skipped rather than added with the wrong length."""
+    ics = (
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:standup\n"
+        "DTSTART;TZID=Asia/Shanghai:20261102T093000\n"
+        "DTEND;TZID=Asia/Shanghai:20261102T100000\n"
+        "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20261201T000000Z\n"
+        "RDATE;TZID=Asia/Shanghai:20261107T140000,20261109T093000\n"
+        "SUMMARY:Standup\nEND:VEVENT\n"
+        "BEGIN:VEVENT\nUID:rent\nDTSTART;VALUE=DATE:20261101\n"
+        "RDATE;VALUE=DATE:20261115\n"
+        "RDATE;VALUE=PERIOD:20261120T000000/PT3H\n"
+        "SUMMARY:Rent\nEND:VEVENT\nEND:VCALENDAR\n"
+    )
+    events = parse_ics(ics, TZ)
+    month = expand(events, datetime(2026, 11, 1, tzinfo=TZ), datetime(2026, 12, 1, tzinfo=TZ))
+    standup = [
+        o.start.astimezone(TZ).strftime("%m-%d %H:%M") for o in month if o.summary == "Standup"
+    ]
+    assert standup == [
+        "11-02 09:30",
+        "11-07 14:00",
+        "11-09 09:30",
+        "11-16 09:30",
+        "11-23 09:30",
+        "11-30 09:30",
+    ]
+    rent = [o for o in month if o.summary == "Rent"]
+    assert [o.start.date() for o in rent] == [date(2026, 11, 1), date(2026, 11, 15)]
+    assert {o.end - o.start for o in rent} == {timedelta(days=1)}, "PERIOD is skipped"
+    assert all(o.all_day for o in rent)
+    assert any(o.rdates for o in events)
+
+
+def test_exdate_still_removes_an_rdate():
+    """An EXDATE on a date that RDATE added cancels it, as it cancels a rule's occurrence."""
+    head = (
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:standup\n"
+        "DTSTART;TZID=Asia/Shanghai:20261102T093000\n"
+        "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20261117T000000Z\n"
+        "RDATE;TZID=Asia/Shanghai:20261107T140000\n"
+    )
+    tail = "SUMMARY:Standup\nEND:VEVENT\nEND:VCALENDAR\n"
+    window = (datetime(2026, 11, 1, tzinfo=TZ), datetime(2026, 12, 1, tzinfo=TZ))
+
+    def days(text: str) -> list[str]:
+        found = expand(parse_ics(text, TZ), *window)
+        return [o.start.astimezone(TZ).strftime("%m-%d") for o in found]
+
+    assert days(head + tail) == ["11-02", "11-07", "11-09", "11-16"]
+    cancelled = head + "EXDATE;TZID=Asia/Shanghai:20261107T140000\n" + tail
+    assert days(cancelled) == ["11-02", "11-09", "11-16"]

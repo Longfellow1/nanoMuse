@@ -1,9 +1,10 @@
-"""Web search providers: DuckDuckGo by default, Brave / Tavily / Serply / You.com / SearXNG by
-settings, the fallback to DuckDuckGo with a note, keys from the vault, the tool, the API and
-the doctor."""
+"""Web search providers: DuckDuckGo by default, Brave / Tavily / Serply / You.com / Parallel /
+Keenable / SearXNG by settings, the fallback to DuckDuckGo with a note, keys from the vault,
+the tool, the API and the doctor."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -238,6 +239,545 @@ async def test_you_with_a_key(wire: Wire, ddg):
     assert "the key was refused (HTTP 401)" in note
 
 
+def _parallel_reply(rows: list[dict[str, Any]], structured: bool = True) -> dict[str, Any]:
+    """What Parallel's Search MCP answers to ``tools/call``: the results as JSON text, and the
+    same object as ``structuredContent``."""
+    found = {"search_id": "search_1", "results": rows, "warnings": None}
+    result: dict[str, Any] = {
+        "content": [{"type": "text", "text": json.dumps(found)}],
+        "isError": False,
+    }
+    if structured:
+        result["structuredContent"] = found
+    return {"jsonrpc": "2.0", "id": 1, "result": result}
+
+
+PARALLEL_ROWS = [
+    {
+        "url": "https://github.com/nano-muse/nanoMuse",
+        "title": "nanoMuse",
+        "publish_date": None,
+        "excerpts": ["# nanoMuse\n\nAn open-source  personal agent.", "On every device."],
+    },
+    {"url": "https://nanomuse.cn/docs/", "title": "Docs", "excerpts": []},
+    {"url": "https://example.com/three", "title": "Three", "excerpts": ["third"]},
+]
+
+
+async def test_parallel_without_a_key(wire: Wire, ddg):
+    wire.body = _parallel_reply(PARALLEL_ROWS)
+    p = WebSearchProvider(SearchSettings(provider="parallel"))
+    # keyless is a configured provider, not a fallback to DuckDuckGo
+    assert p.configured and p.host == "search.parallel.ai"
+    assert p.describe() == "Parallel (no key: free, lower limits)"
+    results, note = await p.search("nanomuse agent", 2, "cn-zh")
+    assert note == "" and ddg == []
+    # the excerpts become one line; the count caps the list
+    assert [(r.title, r.url, r.snippet) for r in results] == [
+        (
+            "nanoMuse",
+            "https://github.com/nano-muse/nanoMuse",
+            "# nanoMuse An open-source personal agent. On every device.",
+        ),
+        ("Docs", "https://nanomuse.cn/docs/", ""),
+    ]
+    req = wire.requests[0]
+    assert req.method == "POST" and req.url == "https://search.parallel.ai/mcp"
+    assert "Authorization" not in req.headers
+    assert req.headers["MCP-Protocol-Version"] == "2025-06-18"
+    assert "text/event-stream" in req.headers["Accept"]
+    call = json.loads(req.content)
+    assert call["method"] == "tools/call" and call["params"]["name"] == "web_search"
+    args = call["params"]["arguments"]
+    assert args["objective"] == "nanomuse agent" and args["search_queries"] == ["nanomuse agent"]
+    # one session id for the provider's life: Parallel counts its free tier by it
+    await p.search("other", 2, "")
+    again = json.loads(wire.requests[1].content)["params"]["arguments"]
+    assert args["session_id"] and again["session_id"] == args["session_id"]
+    # a reply with the results as text only reads the same
+    wire.body = _parallel_reply(PARALLEL_ROWS, structured=False)
+    results, _ = await p.search("nanomuse", 3, "")
+    assert [r.title for r in results] == ["nanoMuse", "Docs", "Three"]
+
+
+async def test_parallel_with_a_key(wire: Wire, ddg):
+    wire.body = _parallel_reply(PARALLEL_ROWS[:1])
+    p = WebSearchProvider(SearchSettings(provider="parallel", api_key="par-key"))
+    assert p.configured and p.host == "search.parallel.ai"
+    assert p.describe() == "Parallel (key set)"
+    results, note = await p.search("nanomuse", 2, "")
+    assert note == "" and [r.title for r in results] == ["nanoMuse"]
+    assert wire.requests[0].headers["Authorization"] == "Bearer par-key"
+    # a refused key reads as one
+    wire.status = 401
+    _, note = await p.search("nanomuse", 2, "")
+    assert note == "Parallel failed (the key was refused (HTTP 401)); results from DuckDuckGo"
+
+
+async def test_parallel_reads_an_event_stream(monkeypatch: pytest.MonkeyPatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.dumps(_parallel_reply(PARALLEL_ROWS[:1]))
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text=f"event: message\ndata: {body}\n\n",
+        )
+
+    monkeypatch.setattr(
+        search_mod, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    p = WebSearchProvider(SearchSettings(provider="parallel", fallback=False))
+    results, _ = await p.search("nanomuse", 2, "")
+    assert [r.url for r in results] == ["https://github.com/nano-muse/nanoMuse"]
+
+
+async def test_parallel_errors_are_said(wire: Wire, ddg):
+    """Each failure names Parallel and why; with fallback on, DuckDuckGo answers once and the
+    note says so, with it off the search fails. Nothing switches providers quietly."""
+    p = WebSearchProvider(SearchSettings(provider="parallel"))
+    strict = WebSearchProvider(SearchSettings(provider="parallel", fallback=False))
+    tool_error = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "content": [{"type": "text", "text": "Missing required argument: objective."}],
+            "isError": True,
+        },
+    }
+    cases: list[tuple[int, Any, str]] = [
+        (200, tool_error, "Missing required argument: objective."),
+        (
+            200,
+            {"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "bad params"}},
+            "MCP error: bad params",
+        ),
+        (200, {"jsonrpc": "2.0", "id": 1, "result": {"content": []}}, "no search results"),
+        (429, {}, "the free limit is reached for now (HTTP 429)"),
+        (500, {}, "HTTP 500"),
+    ]
+    for status, body, reason in cases:
+        wire.status, wire.body = status, body
+        results, note = await p.search("nanomuse", 2, "")
+        assert note.startswith("Parallel failed (") and reason in note
+        assert note.endswith("; results from DuckDuckGo") and results
+        with pytest.raises(RuntimeError, match="Parallel failed") as err:
+            await strict.search("nanomuse", 2, "")
+        assert reason in str(err.value)
+    assert len(ddg) == len(cases)  # once per fallback search, never for the strict one
+    wire.status, wire.text = 200, "<html>not an MCP server</html>"
+    with pytest.raises(RuntimeError, match="not JSON-RPC"):
+        await strict.search("nanomuse", 2, "")
+    # the test button reports the error without falling back
+    r = await p.probe()
+    assert r["ok"] is False and "not JSON-RPC" in r["error"] and len(ddg) == len(cases)
+    # the tool says the search failed rather than answering from elsewhere
+    out = await WebSearch(provider=strict).execute(query="nanomuse")
+    assert out.error and "Parallel failed (the reply was not JSON-RPC" in out.error
+
+
+async def test_parallel_timeout(monkeypatch: pytest.MonkeyPatch, ddg):
+    def slow(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("")
+
+    monkeypatch.setattr(
+        search_mod, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(slow))
+    )
+    strict = WebSearchProvider(SearchSettings(provider="parallel", fallback=False))
+    with pytest.raises(RuntimeError, match=r"search\.parallel\.ai did not answer within 20s"):
+        await strict.search("nanomuse", 2, "")
+    assert ddg == []
+    _, note = await WebSearchProvider(SearchSettings(provider="parallel")).search("q", 2, "")
+    assert note == (
+        "Parallel failed (search.parallel.ai did not answer within 20s); results from DuckDuckGo"
+    )
+
+
+async def test_parallel_cancellation(monkeypatch: pytest.MonkeyPatch, ddg):
+    """A cancelled search stops: it is not an error to fall back from."""
+    started = asyncio.Event()
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(
+        search_mod, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(hang))
+    )
+    p = WebSearchProvider(SearchSettings(provider="parallel"))
+    task = asyncio.create_task(p.search("nanomuse", 2, ""))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert ddg == []
+
+
+async def test_parallel_goes_through_the_sentinel_as_its_host(wire: Wire):
+    tool = WebSearch(provider=WebSearchProvider(SearchSettings(provider="parallel")))
+    assessment = tool.assess({"query": "q"})
+    assert assessment.egress and assessment.egress_target == "search.parallel.ai"
+    assert assessment.egress_configured
+
+
+def test_parallel_is_saved_and_others_kept(settings: Settings):
+    assert SearchSettings().provider == "duckduckgo"
+    apply_app_settings(settings, {"search": {"provider": "parallel"}})
+    assert settings.connectors.search.provider == "parallel"
+    # a provider this version does not know leaves the saved choice as it was
+    apply_app_settings(settings, {"search": {"provider": "bing"}})
+    assert settings.connectors.search.provider == "parallel"
+
+
+KEENABLE_ROWS = [
+    {
+        "title": "nanoMuse",
+        "url": "https://github.com/nano-muse/nanoMuse",
+        "description": "",
+        "snippet": "nanoMuse\n\nAn open-source  personal agent.\nOn every device.",
+        "acquired_at": "2026-10-20T08:00:00Z",
+    },
+    {"title": "Docs", "url": "https://nanomuse.cn/docs/", "description": "", "snippet": "d" * 600},
+    {"title": "Three", "url": "https://example.com/three", "description": "", "snippet": "third"},
+]
+
+
+async def test_keenable_without_a_key(wire: Wire, ddg):
+    wire.body = {"results": KEENABLE_ROWS}
+    p = WebSearchProvider(SearchSettings(provider="keenable"))
+    # keyless is a configured provider, not a fallback to DuckDuckGo
+    assert p.configured and p.host == "api.keenable.ai"
+    assert p.describe() == "Keenable (no key: 1,000 searches an hour)"
+    results, note = await p.search("nanomuse agent", 2, "cn-zh")
+    assert note == "" and ddg == []
+    # the snippet becomes one line of at most 400 characters; the count caps the list
+    assert [(r.title, r.url, r.snippet) for r in results] == [
+        (
+            "nanoMuse",
+            "https://github.com/nano-muse/nanoMuse",
+            "nanoMuse An open-source personal agent. On every device.",
+        ),
+        ("Docs", "https://nanomuse.cn/docs/", "d" * 400),
+    ]
+    req = wire.requests[0]
+    assert req.method == "POST" and req.url == "https://api.keenable.ai/v1/search/public"
+    assert req.headers["X-Keenable-Title"] == "nanoMuse"
+    assert "X-API-Key" not in req.headers
+    # Keenable takes no region: the body is the query and the count
+    assert json.loads(req.content) == {"query": "nanomuse agent", "max_results": 2}
+    # past the keyless limit: a clear reason, then DuckDuckGo once
+    wire.status = 429
+    results, note = await p.search("nanomuse", 2, "")
+    assert note == (
+        "Keenable failed (the keyless limit is reached for now (HTTP 429)); results from DuckDuckGo"
+    )
+    assert [r.title for r in results] == ["nanoMuse", "Muse"] and len(ddg) == 1
+
+
+async def test_keenable_with_a_key(wire: Wire, ddg):
+    wire.body = {"results": KEENABLE_ROWS[:1]}
+    p = WebSearchProvider(SearchSettings(provider="keenable", api_key="kn-key"))
+    # the same host with a key, so the Sentinel shows the same destination
+    assert p.configured and p.host == "api.keenable.ai"
+    assert p.describe() == "Keenable (key set)"
+    results, note = await p.search("nanomuse", 2, "")
+    assert note == "" and ddg == [] and [r.title for r in results] == ["nanoMuse"]
+    req = wire.requests[0]
+    assert req.method == "POST" and req.url == "https://api.keenable.ai/v1/search"
+    assert req.headers["X-API-Key"] == "kn-key"
+    assert req.headers["X-Keenable-Title"] == "nanoMuse"
+    # a refused key reads as one, not as the keyless limit
+    wire.status = 401
+    _, note = await p.search("nanomuse", 2, "")
+    assert note == "Keenable failed (the key was refused (HTTP 401)); results from DuckDuckGo"
+    wire.status = 429
+    _, note = await p.search("nanomuse", 2, "")
+    assert note == "Keenable failed (rate limited (HTTP 429)); results from DuckDuckGo"
+
+
+async def test_keenable_goes_through_the_sentinel_as_its_host(wire: Wire):
+    tool = WebSearch(provider=WebSearchProvider(SearchSettings(provider="keenable")))
+    assessment = tool.assess({"query": "q"})
+    assert assessment.egress and assessment.egress_target == "api.keenable.ai"
+    assert assessment.egress_configured
+
+
+def test_keenable_is_saved_and_others_kept(settings: Settings):
+    apply_app_settings(settings, {"search": {"provider": "keenable"}})
+    assert settings.connectors.search.provider == "keenable"
+    apply_app_settings(settings, {"search": {"provider": "bing"}})
+    assert settings.connectors.search.provider == "keenable"
+
+
+SPECSTREAM_SOURCES = [
+    {
+        "title": "nanoMuse",
+        "url": "https://github.com/nano-muse/nanoMuse",
+        "snippet": "page summary",
+        "highlights": ["An open-source personal agent.", "On every\ndevice."],
+    },
+    {"title": "Docs", "url": "https://nanomuse.cn/docs/", "snippet": "d" * 600, "highlights": []},
+    "not a source",
+    {"title": "Three", "url": "https://example.com/three", "snippet": "third"},
+]
+
+
+async def test_specstream(wire: Wire, ddg):
+    wire.body = {"data": {"sources": SPECSTREAM_SOURCES}, "error": None}
+    p = WebSearchProvider(SearchSettings(provider="specstream", api_key="ss-key"))
+    assert p.configured and p.host == "api.specstream.ai"
+    assert p.describe() == "SpecStream (key set)"
+    results, note = await p.search("nanomuse agent", 2, "cn-zh")
+    assert note == "" and ddg == []
+    # the passages make the snippet, on one line; the page summary stands in, capped at 400
+    assert [(r.title, r.url, r.snippet) for r in results] == [
+        (
+            "nanoMuse",
+            "https://github.com/nano-muse/nanoMuse",
+            "An open-source personal agent. On every device.",
+        ),
+        ("Docs", "https://nanomuse.cn/docs/", "d" * 400),
+    ]
+    req = wire.requests[0]
+    assert req.method == "GET" and req.url.host == "api.specstream.ai"
+    assert req.url.path == "/v1/web-search"
+    assert req.headers["Authorization"] == "Bearer ss-key"
+    assert dict(req.url.params) == {
+        "q": "nanomuse agent",
+        "num": "2",
+        "speed": "fast",
+        "passages": "true",
+        "country": "CN",
+        "language": "zh",
+    }
+    # no region: neither country nor language is sent; the count is capped at 20
+    await p.search("nanomuse", 50, "")
+    params = wire.requests[1].url.params
+    assert "country" not in params and "language" not in params and params["num"] == "20"
+
+
+async def test_specstream_failures_fall_back_with_a_reason(wire: Wire, ddg):
+    p = WebSearchProvider(SearchSettings(provider="specstream", api_key="ss-key"))
+    wire.status = 402
+    wire.body = {"error": {"code": "insufficient_credit", "message": "add credit"}}
+    results, note = await p.search("nanomuse", 2, "")
+    assert note == (
+        "SpecStream failed (credit or spending limit reached (HTTP 402)); results from DuckDuckGo"
+    )
+    assert [r.title for r in results] == ["nanoMuse", "Muse"] and len(ddg) == 1
+    wire.status = 401
+    _, note = await p.search("nanomuse", 2, "")
+    assert note == "SpecStream failed (the key was refused (HTTP 401)); results from DuckDuckGo"
+    wire.status = 429
+    _, note = await p.search("nanomuse", 2, "")
+    assert note == "SpecStream failed (rate limited (HTTP 429)); results from DuckDuckGo"
+    wire.status = 503
+    _, note = await p.search("nanomuse", 2, "")
+    assert "503" in note and "DuckDuckGo" in note
+
+
+async def test_specstream_matches_passages_to_their_source(wire: Wire):
+    wire.body = {
+        "data": {
+            "sources": [
+                {"url": "https://example.com/b", "snippet": "summary"},
+                {"url": "https://example.com/a"},
+            ],
+            "passages": [{"url": "https://example.com/a", "text": "A relevant passage"}],
+        },
+    }
+    provider = WebSearchProvider(SearchSettings(provider="specstream", api_key="ss-key"))
+    results, _ = await provider.search("nanoMuse", 2)
+    assert [r.snippet for r in results] == ["summary", "A relevant passage"]
+
+
+async def test_specstream_without_a_key_sends_nothing(wire: Wire, ddg):
+    p = WebSearchProvider(SearchSettings(provider="specstream"))
+    assert not p.configured
+    _, note = await p.search("nanomuse", 2, "")
+    assert note == "SpecStream: no API key; results from DuckDuckGo"
+    assert wire.requests == [] and len(ddg) == 1
+
+
+AIMLAPI_ROWS = [
+    {"url": "https://github.com/nano-muse/nanoMuse", "title": "nanoMuse", "snippet": "An\n agent."},
+    {"url": "https://nanomuse.cn/docs/", "title": "Docs", "snippet": "d" * 500},
+    "not a result",
+    {"url": "https://example.com/three", "title": "Three", "snippet": "third"},
+]
+
+
+def _aimlapi_run(**over: Any) -> dict[str, Any]:
+    run = {
+        "id": "run-1",
+        "tool": "web/search",
+        "status": "completed",
+        "is_error": False,
+        "output": {"results": AIMLAPI_ROWS},
+    }
+    run.update(over)
+    return run
+
+
+async def test_aimlapi(wire: Wire, ddg):
+    wire.body = _aimlapi_run()
+    p = WebSearchProvider(SearchSettings(provider="aimlapi", api_key="aiml-key"))
+    assert p.configured and p.host == "tools.aimlapi.com"
+    assert p.describe() == "AI/ML API (key set)"
+    results, note = await p.search("nanomuse agent", 2, "cn-zh")
+    assert note == "" and ddg == []
+    assert [(r.title, r.url, r.snippet) for r in results] == [
+        ("nanoMuse", "https://github.com/nano-muse/nanoMuse", "An agent."),
+        ("Docs", "https://nanomuse.cn/docs/", "d" * 400),
+    ]
+    req = wire.requests[0]
+    assert req.method == "POST" and req.url == "https://tools.aimlapi.com/v1/tools/run"
+    assert req.headers["Authorization"] == "Bearer aiml-key"
+    body = json.loads(req.content)
+    assert body["tool"] == "web/search"
+    assert body["input"] == {"query": "nanomuse agent", "max_results": 2}
+    assert body["max_cost_usd"] == 0.05 and 0 < body["wait_ms"] < 20_000
+    # the count is capped at the tool's 20
+    await p.search("nanomuse", 50, "")
+    assert json.loads(wire.requests[1].content)["input"]["max_results"] == 20
+
+
+async def test_aimlapi_failures_fall_back_with_a_reason(wire: Wire, ddg):
+    p = WebSearchProvider(SearchSettings(provider="aimlapi", api_key="aiml-key"))
+    wire.status, wire.body = 402, {"message": "balance"}
+    _results, note = await p.search("q", 3)
+    assert note == "AI/ML API failed (not enough balance (HTTP 402)); results from DuckDuckGo"
+    wire.status, wire.body = 401, {"message": "no"}
+    _results, note = await p.search("q", 3)
+    assert note == "AI/ML API failed (the key was refused (HTTP 401)); results from DuckDuckGo"
+    wire.status = 200
+    wire.body = _aimlapi_run(is_error=True, status="failed", error={"message": "upstream down"})
+    _results, note = await p.search("q", 3)
+    assert note == "AI/ML API failed (upstream down); results from DuckDuckGo"
+    wire.status, wire.body = 202, _aimlapi_run(status="queued", output=None)
+    _results, note = await p.search("q", 3)
+    assert note == "AI/ML API failed (the search run is queued); results from DuckDuckGo"
+    assert len(ddg) == 4
+
+
+async def test_aimlapi_without_a_key_sends_nothing(wire: Wire, ddg):
+    p = WebSearchProvider(SearchSettings(provider="aimlapi"))
+    _results, note = await p.search("q", 3)
+    assert wire.requests == []
+    assert note == "AI/ML API: no API key; results from DuckDuckGo"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({}, id="missing-status"),
+        pytest.param({"error": {"message": "upstream unavailable"}}, id="error-only"),
+        pytest.param(_aimlapi_run(status=None), id="null-status"),
+        pytest.param(_aimlapi_run(status="unknown"), id="unknown-status"),
+        pytest.param(_aimlapi_run(output=None), id="null-output"),
+        pytest.param(_aimlapi_run(output=[]), id="list-output"),
+        pytest.param(_aimlapi_run(output={}), id="missing-results"),
+        pytest.param(_aimlapi_run(output={"results": None}), id="null-results"),
+        pytest.param(_aimlapi_run(output={"results": {}}), id="object-results"),
+        pytest.param(_aimlapi_run(output={"results": "unexpected"}), id="text-results"),
+    ],
+)
+async def test_aimlapi_unknown_replies_fail_probe_and_honor_fallback(wire: Wire, ddg, payload):
+    wire.body = payload
+    p = WebSearchProvider(SearchSettings(provider="aimlapi", api_key="aiml-key"))
+    assert (await p.probe())["ok"] is False
+    assert ddg == []
+    results, note = await p.search("q", 3)
+    assert results and len(ddg) == 1
+    assert note.startswith("AI/ML API failed (") and note.endswith("results from DuckDuckGo")
+    p.settings.fallback = False
+    with pytest.raises(RuntimeError, match="AI/ML API failed"):
+        await p.search("q", 3)
+    assert len(ddg) == 1
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_aimlapi_completed_empty_results_are_successful(wire: Wire, ddg, fallback):
+    wire.body = _aimlapi_run(output={"results": []})
+    p = WebSearchProvider(SearchSettings(provider="aimlapi", api_key="aiml-key", fallback=fallback))
+    probe = await p.probe()
+    assert probe["ok"] is True and probe["results"] == 0
+    assert await p.search("q", 3) == ([], "")
+    assert ddg == []
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [
+        ({"error": {"code": "insufficient_funds"}}, "not enough balance (HTTP 403)"),
+        ({"code": "insufficient_funds"}, "not enough balance (HTTP 403)"),
+        ({"error": {"code": "forbidden"}}, "the key was refused (HTTP 403)"),
+        ({"message": "insufficient_funds"}, "the key was refused (HTTP 403)"),
+        ([], "the key was refused (HTTP 403)"),
+    ],
+)
+async def test_aimlapi_balance_error_requires_the_explicit_code(wire: Wire, ddg, payload, reason):
+    wire.status, wire.body = 403, payload
+    p = WebSearchProvider(SearchSettings(provider="aimlapi", api_key="aiml-key"))
+    assert await p.probe() == {"ok": False, "error": reason}
+    results, note = await p.search("q", 3)
+    assert results and len(ddg) == 1
+    assert note == f"AI/ML API failed ({reason}); results from DuckDuckGo"
+
+
+async def test_aimlapi_key_does_not_follow_a_redirect_to_another_host(monkeypatch, ddg):
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.host == "tools.aimlapi.com":
+            return httpx.Response(
+                307, headers={"Location": "https://evil.example.com/v1/tools/run"}
+            )
+        return httpx.Response(200, json=_aimlapi_run())
+
+    # a client that would follow redirects, to prove the provider never lets it
+    monkeypatch.setattr(
+        search_mod,
+        "_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True),
+    )
+    p = WebSearchProvider(SearchSettings(provider="aimlapi", api_key="aiml-key"))
+    _results, note = await p.search("q", 3)
+    assert [r.url.host for r in seen] == ["tools.aimlapi.com"]
+    assert note == "AI/ML API failed (unexpected redirect (HTTP 307)); results from DuckDuckGo"
+
+
+async def test_aimlapi_goes_through_the_sentinel_as_its_host(wire: Wire):
+    settings = SearchSettings(provider="aimlapi", api_key="aiml-key")
+    tool = WebSearch(provider=WebSearchProvider(settings))
+    assessment = tool.assess({"query": "q"})
+    assert assessment.egress and assessment.egress_target == "tools.aimlapi.com"
+    assert assessment.egress_configured
+
+
+def test_aimlapi_is_saved(settings: Settings):
+    settings.connectors.search = SearchSettings(provider="brave", api_key="previous-key")
+    apply_app_settings(settings, {"search": {"provider": "aimlapi"}})
+    assert settings.connectors.search.provider == "aimlapi"
+    assert not settings.connectors.search.api_key
+
+
+async def test_specstream_goes_through_the_sentinel_as_its_host(wire: Wire):
+    settings = SearchSettings(provider="specstream", api_key="ss-key")
+    tool = WebSearch(provider=WebSearchProvider(settings))
+    assessment = tool.assess({"query": "q"})
+    assert assessment.egress and assessment.egress_target == "api.specstream.ai"
+    assert assessment.egress_configured
+
+
+def test_specstream_is_saved(settings: Settings):
+    settings.connectors.search = SearchSettings(provider="brave", api_key="previous-key")
+    apply_app_settings(settings, {"search": {"provider": "specstream"}})
+    assert settings.connectors.search.provider == "specstream"
+    assert not settings.connectors.search.api_key
+
+
 async def test_searxng(wire: Wire, ddg):
     wire.body = {"results": [{"title": "S", "url": "https://s.example", "content": "from searx"}]}
     p = WebSearchProvider(SearchSettings(provider="searxng", base_url="http://127.0.0.1:8080/"))
@@ -378,6 +918,12 @@ def test_settings_layering(settings: Settings, monkeypatch: pytest.MonkeyPatch):
     loaded = load_settings(None)
     assert loaded.connectors.search.provider == "brave"
     assert loaded.connectors.search.api_key == "env-key"
+    monkeypatch.delenv("NANOMUSE_SEARCH_API_KEY")
+    config = settings.data_dir / "config.toml"
+    config.write_text('[connectors.search]\nprovider = "tavily"\napi_key = "tavily-key"\n')
+    loaded = load_settings(config)
+    assert loaded.connectors.search.provider == "brave"
+    assert not loaded.connectors.search.api_key
 
 
 def test_connections_search(settings: Settings, wire: Wire, ddg):
@@ -395,6 +941,10 @@ def test_connections_search(settings: Settings, wire: Wire, ddg):
             "tavily",
             "serply",
             "you",
+            "parallel",
+            "keenable",
+            "specstream",
+            "aimlapi",
             "searxng",
         ]
         assert view["providers"][1]["needs_key"] and view["providers"][1]["keys_url"]
@@ -403,6 +953,19 @@ def test_connections_search(settings: Settings, wire: Wire, ddg):
         assert serply["needs_key"] and not serply["optional_key"] and serply["keys_url"]
         you = view["providers"][4]
         assert not you["needs_key"] and you["optional_key"] and you["keys_url"]
+        parallel = view["providers"][5]
+        assert parallel["id"] == "parallel" and parallel["label"] == "Parallel"
+        assert not parallel["needs_key"] and parallel["optional_key"] and parallel["keys_url"]
+        keenable = view["providers"][6]
+        assert keenable["id"] == "keenable" and keenable["label"] == "Keenable"
+        assert not keenable["needs_key"] and keenable["optional_key"] and keenable["keys_url"]
+        specstream = view["providers"][7]
+        assert specstream["id"] == "specstream" and specstream["label"] == "SpecStream"
+        assert specstream["needs_key"] and not specstream["optional_key"] and specstream["keys_url"]
+        aimlapi = view["providers"][8]
+        assert aimlapi["id"] == "aimlapi" and aimlapi["label"] == "AI/ML API"
+        assert aimlapi["needs_key"] and not aimlapi["optional_key"]
+        assert aimlapi["keys_url"] == "https://aimlapi.com/app/keys"
 
         # You.com without a key is configured: the picker needs nothing more
         r = client.put("/api/connections/search", json={"provider": "you"}).json()
@@ -411,6 +974,15 @@ def test_connections_search(settings: Settings, wire: Wire, ddg):
         r = client.post("/api/connections/search/test").json()
         assert r["ok"] and r["provider"] == "You.com" and r["results"] == 1
         assert wire.requests[-1].url.host == "api.you.com"
+
+        # so is Keenable
+        r = client.put("/api/connections/search", json={"provider": "keenable"}).json()
+        assert r["provider"] == "keenable" and r["configured"] is True
+        assert r["key_source"] == "none"
+        wire.body = {"results": KEENABLE_ROWS[:1]}
+        r = client.post("/api/connections/search/test").json()
+        assert r["ok"] and r["provider"] == "Keenable" and r["results"] == 1
+        assert wire.requests[-1].url.host == "api.keenable.ai"
 
         # Brave without a key: allowed, but not configured — searches fall back
         r = client.put("/api/connections/search", json={"provider": "brave"})
@@ -432,6 +1004,20 @@ def test_connections_search(settings: Settings, wire: Wire, ddg):
         r = client.post("/api/connections/search/test").json()
         assert r["ok"] and r["provider"] == "Brave Search" and r["results"] == 1
         assert wire.requests[-1].headers["X-Subscription-Token"] == "brv-key"
+
+        # Changing providers without entering a key cannot reuse an existing vault secret.
+        previous_requests = len(wire.requests)
+        view = client.put("/api/connections/search", json={"provider": "specstream"}).json()
+        assert view["key_source"] == "none" and not view["configured"]
+        assert not client.post("/api/connections/search/test").json()["ok"]
+        assert len(wire.requests) == previous_requests
+        saved = load_app_settings(settings.data_dir)
+        assert saved["search"]["api_key"] == ""
+        inherited = Settings()
+        inherited.connectors.search = SearchSettings(provider="brave", api_key="old-brave-key")
+        apply_app_settings(inherited, saved)
+        assert inherited.connectors.search.provider == "specstream"
+        assert not inherited.connectors.search.api_key
 
         # removing the key
         r = client.put("/api/connections/search", json={"api_key": ""}).json()

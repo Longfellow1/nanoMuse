@@ -107,10 +107,16 @@ class HubClient(
     private val onState: (connected: Boolean, detail: String) -> Unit,
     /** the account's name and look changed on the relay: the frame, with its rev */
     private val onProfile: (JSONObject) -> Unit = {},
+    /** the account's living documents (SOUL/USER/MEMORY) changed on the relay */
+    private val onDocs: (JSONObject) -> Unit = {},
+    /** the account's synced own-key API providers changed on the relay */
+    private val onProviders: (JSONObject) -> Unit = {},
     /** another device pushed conversations: `{"type": "sync", "what", "cursor", "from"}` (contract C7) */
     private val onSync: (JSONObject) -> Unit = {},
     /** a turn started or ended on another device: `{"type": "working", "cid", "from", "device_name", "working", "at"}` (contract C9) */
     private val onWorking: (JSONObject) -> Unit = {},
+    /** an event with no call behind it (relay 0.31): a computer's own approval card, or the word that it was answered */
+    private val onPush: (JSONObject) -> Unit = {},
 ) {
     private class Pending(val onEvent: ((JSONObject) -> Unit)?) {
         val done = CountDownLatch(1)
@@ -136,6 +142,7 @@ class HubClient(
         private set
     private var retry: ScheduledFuture<*>? = null
     private var delayMs = 1000L
+    @Volatile private var frameLimit = MAX_FRAME
     private val stopSentinel = Any()
 
     fun start() {
@@ -189,6 +196,14 @@ class HubClient(
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            // a frame past the limit (the relay's own, or this phone's ceiling when the relay
+            // named a larger one) is not parsed: a relay of someone else's cannot make the
+            // phone build a JSON tree of tens of megabytes
+            if (text.length > frameLimit) {
+                AppLogger.warning(TAG, "a frame of ${text.length} characters is past the limit; closing")
+                runCatching { webSocket.close(1009, "too_large") }
+                return
+            }
             val frame = runCatching { JSONObject(text) }.getOrNull() ?: return
             onFrame(frame)
         }
@@ -241,6 +256,8 @@ class HubClient(
             "welcome" -> {
                 delayMs = 1000L
                 connected = true
+                // the relay's frame limit, within this phone's own ceiling
+                frameLimit = frame.optJSONObject("server")?.optInt("frame_limit", 0)?.takeIf { it > 0 }?.coerceAtMost(MAX_FRAME) ?: MAX_FRAME
                 devices = parseDevices(frame.optJSONArray("devices"))
                 onState(true, frame.optString("device_id"))
                 onDevices(devices)
@@ -250,6 +267,8 @@ class HubClient(
                 onDevices(devices)
             }
             "profile" -> runCatching { onProfile(frame) }
+            "docs" -> runCatching { onDocs(frame) }
+            "providers" -> runCatching { onProviders(frame) }
             "sync" -> runCatching { onSync(frame) }
             "working" -> runCatching { onWorking(frame) }
             "call" -> {
@@ -272,6 +291,7 @@ class HubClient(
             }
             "result", "event", "error" -> {
                 val id = frame.optString("id")
+                if (frame.optString("type") == "event" && id.isBlank()) { runCatching { onPush(frame) }; return }
                 val p = pending[id]
                 if (p == null) {
                     if (frame.optString("type") == "error" && id.isBlank()) AppLogger.warning(TAG, "hub error: ${frame.optString("code")} ${frame.optString("message")}")
@@ -307,6 +327,25 @@ class HubClient(
     /** Ask device [to] to carry out [action]; blocks up to [timeoutMs]. Returns the result body or throws [HubException]. */
     fun call(to: String, action: String, args: JSONObject, timeoutMs: Long, onEvent: ((JSONObject) -> Unit)? = null): JSONObject {
         val id = UUID.randomUUID().toString().replace("-", "").take(16)
+        try {
+            return callWithId(id, to, action, args, timeoutMs, onEvent)
+        } catch (error: Exception) {
+            if (action == "task" && !args.has("turn_id") && (error is InterruptedException ||
+                    error is HubException && error.code == "timeout")) {
+                // The caller owns this id. A late cleanup must never stop a different task.
+                val interrupted = Thread.interrupted() || error is InterruptedException
+                try {
+                    runCatching { call(to, "stop", JSONObject().put("call", id), TASK_STOP_TIMEOUT_MS) }
+                } finally {
+                    if (interrupted) Thread.currentThread().interrupt()
+                }
+            }
+            throw error
+        }
+    }
+
+    /** A caller-owned id lets Stop name this exact task without affecting another chat. */
+    fun callWithId(id: String, to: String, action: String, args: JSONObject, timeoutMs: Long, onEvent: ((JSONObject) -> Unit)? = null): JSONObject {
         val p = Pending(onEvent)
         pending[id] = p
         var pump: Thread? = null
@@ -350,11 +389,16 @@ class HubClient(
 
     companion object {
         private const val TAG = "HubClient"
+        /** Match the relay and desktop/runtime task deadline. */
+        const val TASK_TIMEOUT_MS = 15 * 60_000L
+        const val TASK_STOP_TIMEOUT_MS = 15_000L
         /** After 4003 without a reason (replaced by a newer connection): what the desktop waits too. */
         private const val REPLACED_RETRY_MS = 30_000L
         /** After 4003 `hub_paused` (the operator paused the hub): what the desktop and the iPhone wait too. */
         private const val HUB_PAUSED_RETRY_MS = 120_000L
         /** After the relay refused the key at the handshake: what the runtime waits too. */
         private const val REFUSED_RETRY_MS = 60_000L
+        /** The largest frame taken from the relay, in characters: the relay's default (docs/hub.md). */
+        const val MAX_FRAME = 16 * 1024 * 1024
     }
 }

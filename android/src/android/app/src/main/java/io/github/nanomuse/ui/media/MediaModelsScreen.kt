@@ -26,6 +26,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -221,10 +222,15 @@ fun MediaModelsScreen(
                     },
                 )
             }
-            if (videoInst != null) {
+            val studio = MediaModels.videoEndpoint(context)?.studioUrl
+            if (studio != null) {
+                val uriHandler = LocalUriHandler.current
+                SettingsRow(title = videoModel, subtitle = studio, onClick = { uriHandler.openUri(studio) })
+            } else if (videoInst != null) {
                 ModelList(
                     header = stringResource(R.string.nm_media_models_on, videoInst.label),
-                    models = videoModels.orEmpty(),
+                    // the key's answer plus the entries the person listed on the provider (#508)
+                    models = MediaModels.videoChoices(context, videoInst, videoModels),
                     recommended = MediaModels.DEFAULT_VIDEO_MODEL,
                     selected = videoModel,
                     checking = videoChecking,

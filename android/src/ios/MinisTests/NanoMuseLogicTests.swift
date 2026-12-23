@@ -8,6 +8,97 @@ import XCTest
 @MainActor
 final class NanoMuseLogicTests: XCTestCase {
 
+    // MARK: - Step visibility
+
+    func testHiddenStepsStayOffWhenMainChatIsReset() {
+        let suite = "NanoMuseLogicTests.steps.reset.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: NanoMuseSteps.key)
+        defaults.set("old-main-session", forKey: NanoMuseMainChat.key)
+
+        // NanoMuseMainChat.startFresh removes only its session pointer.
+        defaults.removeObject(forKey: NanoMuseMainChat.key)
+
+        let blocks = [
+            AssistantBlock(kind: .shellTool(command: "true"), content: "done"),
+            AssistantBlock(kind: .text, content: "Finished"),
+        ]
+        let visible = NanoMuseSteps.visibleBlocks(
+            blocks,
+            active: false,
+            showSteps: NanoMuseSteps.storedValue(in: defaults)
+        )
+        XCTAssertEqual(visible.map(\.kind), [.text])
+    }
+
+    func testHiddenStepsStayOffWhenFinishedChatIsRestoredAfterRelaunch() {
+        let suite = "NanoMuseLogicTests.steps.relaunch.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: NanoMuseSteps.key)
+
+        // A new defaults reader models a new process restoring persisted chat blocks.
+        let relaunchedDefaults = UserDefaults(suiteName: suite)!
+        let blocks = [
+            AssistantBlock(kind: .browserTool(action: "navigate"), content: "done"),
+            AssistantBlock(kind: .text, content: "Finished"),
+        ]
+        XCTAssertEqual(
+            NanoMuseSteps.visibleBlocks(
+                blocks,
+                active: false,
+                showSteps: NanoMuseSteps.storedValue(in: relaunchedDefaults)
+            ).map(\.kind),
+            [.text]
+        )
+        XCTAssertEqual(
+            NanoMuseSteps.visibleBlocks(
+                blocks,
+                active: true,
+                showSteps: NanoMuseSteps.storedValue(in: relaunchedDefaults)
+            ).map(\.kind),
+            blocks.map(\.kind),
+            "the currently running turn still shows its steps"
+        )
+    }
+
+    func testBlankTextSeparatorsBetweenToolStepsAreSkipped() {
+        XCTAssertFalse(NanoMuseSteps.hasVisibleText(""))
+        XCTAssertFalse(NanoMuseSteps.hasVisibleText(" \n\t\r\n "))
+        XCTAssertTrue(NanoMuseSteps.hasVisibleText(" \nHello"))
+
+        let finishedBlocks = [
+            AssistantBlock(kind: .text, content: "\n"),
+            AssistantBlock(kind: .shellTool(command: "ls"), content: "ok"),
+            AssistantBlock(kind: .text, content: "  \n\n  "),
+            AssistantBlock(kind: .shellTool(command: "pwd"), content: "/"),
+            AssistantBlock(kind: .text, content: "All done."),
+            AssistantBlock(kind: .text, content: "\n"),
+        ]
+        XCTAssertEqual(
+            NanoMuseSteps.visibleBlocks(finishedBlocks, active: false, showSteps: true).map(\.content),
+            ["ok", "/", "All done."],
+            "finished chats with steps visible drop blank whitespace-only text separators"
+        )
+        XCTAssertEqual(
+            NanoMuseSteps.visibleBlocks(finishedBlocks, active: false, showSteps: false).map(\.content),
+            ["All done."],
+            "finished chats with steps hidden keep only visible text replies"
+        )
+
+        let activeWithStreamingTail = [
+            AssistantBlock(kind: .text, content: "\n"),
+            AssistantBlock(kind: .shellTool(command: "ls"), content: "ok"),
+            AssistantBlock(kind: .text, content: ""),
+        ]
+        XCTAssertEqual(
+            NanoMuseSteps.visibleBlocks(activeWithStreamingTail, active: true, showSteps: true).map(\.kind),
+            [.shellTool(command: "ls"), .text],
+            "an active turn drops finalized blank separators while keeping its trailing streaming text slot"
+        )
+    }
+
     // MARK: - Fences
 
     func testFencesFindTheLastBlockAndStripIt() {
@@ -227,7 +318,19 @@ final class NanoMuseLogicTests: XCTestCase {
 
     // MARK: - Models (contract C4)
 
-    func testRecommendedChatPrefersTheMarkedModelThenTheDefault() {
+    func testRecommendedChatPrefersTheRelaysLaneThenFallsBackForOldMenus() {
+        let current: [[String: Any]] = [
+            [
+                "id": "Qwen/Qwen3.6-27B-FP8",
+                "nanomuse": [
+                    "for": ["chat", "gui"],
+                    "recommended": true,
+                    "recommended_for": ["chat", "gui"],
+                ],
+            ],
+        ]
+        XCTAssertEqual(NanoMuseModelMenu.recommendedChat(current)?["id"] as? String, NanoMuseModelMenu.defaultChatModel)
+        XCTAssertEqual(NanoMuseModelMenu.guiModel(current), NanoMuseModelMenu.defaultGuiModel)
         let marked: [[String: Any]] = [
             ["id": "qwen3.8-flash", "for": ["chat"]],
             ["id": "qwen3.8-27b", "for": ["chat", "gui"], "nanomuse": ["recommended": true]],
@@ -237,7 +340,7 @@ final class NanoMuseLogicTests: XCTestCase {
             ["id": "qwen3.8-27b", "for": ["gui"]],
             ["id": "deepseek-v4.1-flash", "for": ["chat"]],
         ]
-        XCTAssertEqual(NanoMuseModelMenu.recommendedChat(plain)?["id"] as? String, NanoMuseModelMenu.defaultChatModel)
+        XCTAssertEqual(NanoMuseModelMenu.recommendedChat(plain)?["id"] as? String, "deepseek-v4.1-flash")
         let drawsOnly: [[String: Any]] = [["id": "qwen3.8-27b", "for": ["gui"]]]
         XCTAssertNil(NanoMuseModelMenu.recommendedChat(drawsOnly))
         XCTAssertEqual(NanoMuseModelMenu.guiModel(plain), "qwen3.8-27b")
@@ -250,6 +353,21 @@ final class NanoMuseLogicTests: XCTestCase {
         XCTAssertEqual(NanoMuseModelMenu.recommendedChat(relay)?["id"] as? String, "deepseek-v4.1-flash")
         XCTAssertEqual(NanoMuseModelMenu.guiModel(relay), "qwen3.8-27b")
         XCTAssertEqual(NanoMuseModelMenu.lanes(relay[0]), ["gui", "chat"])
+    }
+
+    func testHostedMediaRequiresTheCurrentModelAndSelfHostedRelaysMayAdvertiseOtherModels() {
+        XCTAssertEqual(NanoMuseModelMenu.defaultChatModel, "deepseek-v4.1-flash-1017")
+        XCTAssertEqual(NanoMuseModelMenu.defaultGuiModel, "qwen3.5-397b-a17b")
+        XCTAssertTrue(NanoMuseRelayMenu.allows(.image, at: NanoMuseCloud.defaultBase, model: "musesteamer-air-image"))
+        XCTAssertTrue(NanoMuseRelayMenu.allows(.video, at: NanoMuseCloud.defaultBase, model: "ernie-wizshot-me"))
+        XCTAssertFalse(NanoMuseRelayMenu.allows(.video, at: NanoMuseCloud.defaultBase, model: "wan2.2-i2v-flash"))
+        XCTAssertFalse(NanoMuseRelayMenu.allows(.image, at: NanoMuseCloud.defaultBase, model: "ernie-wizshot-me"))
+        XCTAssertFalse(NanoMuseRelayMenu.allows(.image, at: "https://cloud.nanomuse.cn/"))
+        XCTAssertFalse(NanoMuseRelayMenu.allows(.video, at: NanoMuseCloud.defaultBase))
+        XCTAssertTrue(NanoMuseRelayMenu.allows(.image, at: "https://relay.example/v1"))
+        XCTAssertTrue(NanoMuseRelayMenu.allows(.video, at: "https://relay.example"))
+        XCTAssertTrue(NanoMuseRelayMenu.allows(.chat, at: NanoMuseCloud.defaultBase))
+        XCTAssertTrue(NanoMuseRelayMenu.allows(.hands, at: NanoMuseCloud.defaultBase))
     }
 
     func testDeepSeekVisionRule() {
@@ -481,6 +599,28 @@ final class NanoMuseLogicTests: XCTestCase {
         XCTAssertEqual(NanoMuseVideoGen.model(for: "wan2.6-t2v", fromImage: true), "wan2.6-i2v")
         XCTAssertEqual(NanoMuseVideoGen.model(for: "wan2.6-i2v", fromImage: false), "wan2.6-t2v")
         XCTAssertEqual(NanoMuseVideoGen.model(for: "MiniMax/MiniMax-H3", fromImage: false), "MiniMax/MiniMax-H3")
+        XCTAssertEqual(NanoMuseVideoGen.model(for: "wan2.7-t2v-2026-06-12", fromImage: true), "wan2.7-i2v", "the dated snapshots differ between the two jobs")
+        XCTAssertEqual(NanoMuseVideoGen.model(for: "wan2.7-i2v-2026-04-25", fromImage: true), "wan2.7-i2v-2026-04-25")
+        XCTAssertEqual(NanoMuseVideoGen.model(for: "wan2.7-i2v", fromImage: false), "wan2.7-t2v")
+        XCTAssertTrue(NanoMuseVideoGen.knownDashScopeModels.contains("wan2.7-i2v") && NanoMuseVideoGen.knownDashScopeModels.contains("wan2.7-t2v"))
+
+        let wan27 = NanoMuseVideoGen.imageToVideoBody(model: "wan2.7-i2v", ossURL: "oss://x/y.png", prompt: "p", seconds: 4)
+        let media = ((wan27["input"] as? [String: Any])?["media"] as? [[String: Any]])?.first
+        XCTAssertEqual(media?["type"] as? String, "first_frame")
+        XCTAssertEqual(media?["url"] as? String, "oss://x/y.png")
+        XCTAssertNil((wan27["input"] as? [String: Any])?["img_url"])
+        XCTAssertEqual((wan27["parameters"] as? [String: Any])?["resolution"] as? String, "720P")
+        XCTAssertEqual((wan27["parameters"] as? [String: Any])?["duration"] as? Int, 4)
+        let wan22 = NanoMuseVideoGen.imageToVideoBody(model: "wan2.2-i2v-flash", ossURL: "oss://x/y.png", prompt: "p", seconds: 4)
+        XCTAssertEqual((wan22["input"] as? [String: Any])?["img_url"] as? String, "oss://x/y.png")
+        XCTAssertEqual((wan22["parameters"] as? [String: Any])?["resolution"] as? String, "480P")
+        XCTAssertNil((wan22["parameters"] as? [String: Any])?["duration"])
+        let t2v27 = NanoMuseVideoGen.textToVideoBody(model: "wan2.7-t2v", prompt: "p", seconds: 4, ratio: "21:9")
+        XCTAssertEqual((t2v27["parameters"] as? [String: Any])?["ratio"] as? String, "16:9")
+        XCTAssertEqual((t2v27["parameters"] as? [String: Any])?["resolution"] as? String, "720P")
+        XCTAssertNil((t2v27["parameters"] as? [String: Any])?["size"])
+        let t2v22 = NanoMuseVideoGen.textToVideoBody(model: "wan2.2-t2v-plus", prompt: "p", seconds: 4, ratio: "16:9")
+        XCTAssertEqual((t2v22["parameters"] as? [String: Any])?["size"] as? String, "1280*720")
 
         XCTAssertEqual(NanoMuseVideoGen.wanResolution("wan2.2-i2v-flash"), "480P")
         XCTAssertEqual(NanoMuseVideoGen.wanResolution("wan2.6-i2v"), "720P")
@@ -690,5 +830,79 @@ final class NanoMuseLogicTests: XCTestCase {
         // GitHub's release object.
         XCTAssertEqual(NanoMuseUpdateCheck.parseGitHubLatest(["tag_name": "v1.0.0", "html_url": "https://example.invalid/tag"]), NanoMuseUpdateCheck.Found(version: "v1.0.0", page: "https://example.invalid/tag"))
         XCTAssertNil(NanoMuseUpdateCheck.parseGitHubLatest(["message": "Not Found"]))
+    }
+
+    // MARK: - Voice preferences
+
+    func testVoiceInputButtonDefaultsOffAndStaysVisibleWhileActive() {
+        let suite = "NanoMuseLogicTests.voice.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertFalse(NanoMuseVoicePrefs.defaultShowVoiceInput)
+        XCTAssertFalse(NanoMuseVoicePrefs.storedShowVoiceInput(in: defaults))
+        XCTAssertFalse(NanoMuseVoicePrefs.shouldShowComposerMic(showButton: false, isVoiceActive: false))
+        XCTAssertTrue(NanoMuseVoicePrefs.shouldShowComposerMic(showButton: false, isVoiceActive: true))
+        XCTAssertTrue(NanoMuseVoicePrefs.shouldShowComposerMic(showButton: true, isVoiceActive: false))
+
+        defaults.set(true, forKey: NanoMuseVoicePrefs.showVoiceInputKey)
+        XCTAssertTrue(NanoMuseVoicePrefs.storedShowVoiceInput(in: defaults))
+    }
+
+    // MARK: - Custom API provider sync
+
+    func testProviderSyncLoopbackAndCanonicalIdsMatchAcrossPlatforms() {
+        XCTAssertTrue(NanoMuseProviderSync.isLoopbackURL("http://localhost:11434/v1"))
+        XCTAssertTrue(NanoMuseProviderSync.isLoopbackURL("http://127.0.0.1:8080/v1"))
+        XCTAssertTrue(NanoMuseProviderSync.isLoopbackURL("http://127.0.1.1:8000/v1"))
+        XCTAssertTrue(NanoMuseProviderSync.isLoopbackURL("http://[::1]:11434/v1"))
+        XCTAssertTrue(NanoMuseProviderSync.isLoopbackURL("http://0.0.0.0:11434/v1"))
+        XCTAssertTrue(NanoMuseProviderSync.isLoopbackURL("http://ollama.localhost:11434/v1"))
+        XCTAssertTrue(NanoMuseProviderSync.isLoopbackURL(""))
+        XCTAssertFalse(NanoMuseProviderSync.isLoopbackURL("https://api.openai.com/v1"))
+        XCTAssertFalse(NanoMuseProviderSync.isLoopbackURL("https://relay.example.com/v1"))
+        XCTAssertFalse(NanoMuseProviderSync.isLoopbackURL("http://192.168.1.20:11434/v1"))
+
+        XCTAssertEqual(
+            NanoMuseProviderSync.canonicalSyncId(
+                provider: "bailian",
+                protocolName: "openai",
+                baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                officialURLs: ["https://dashscope.aliyuncs.com/compatible-mode/v1"]
+            ),
+            "bailian"
+        )
+        XCTAssertEqual(
+            NanoMuseProviderSync.canonicalSyncId(
+                provider: "gemini",
+                protocolName: "gemini",
+                baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+                officialURLs: ["https://generativelanguage.googleapis.com/v1beta"]
+            ),
+            "gemini"
+        )
+        let a = NanoMuseProviderSync.canonicalSyncId(provider: "custom", protocolName: "openai", baseURL: "https://relay.example.com/v1")
+        let b = NanoMuseProviderSync.canonicalSyncId(provider: "custom", protocolName: "openai", baseURL: "https://RELAY.EXAMPLE.COM")
+        XCTAssertEqual(a, b)
+        XCTAssertTrue(a.hasPrefix("custom-"))
+        XCTAssertEqual(a.count, 19)
+
+        let mapped = NanoMuseProviderSync.resolveTargetMapping(
+            providerSlug: "openrouter",
+            protocolName: "openai",
+            baseURL: "https://openrouter.ai/api/v1",
+            appendV1: true
+        )
+        XCTAssertEqual(mapped.providerType, .openRouter)
+        XCTAssertNil(mapped.customBaseURL)
+
+        let responses = NanoMuseProviderSync.resolveTargetMapping(
+            providerSlug: "custom",
+            protocolName: "openai-responses",
+            baseURL: "https://relay.example.com/v1",
+            appendV1: true
+        )
+        XCTAssertEqual(responses.providerType, .openAIResponses)
+        XCTAssertEqual(responses.customBaseURL, "https://relay.example.com/v1")
     }
 }

@@ -153,7 +153,6 @@ async def test_a_refused_refresh_clears_the_store(tmp_path: Path):
     assert not auth.signed_in()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the lock is fcntl's")
 @pytest.mark.asyncio
 async def test_the_loop_keeps_turning_while_another_process_holds_the_lock(tmp_path: Path):
     """A sibling process refreshing the token holds ``chatgpt.lock``; the wait for it must
@@ -193,12 +192,47 @@ async def test_the_loop_keeps_turning_while_another_process_holds_the_lock(tmp_p
         beat = asyncio.create_task(ticker())
         refresh = asyncio.create_task(auth.token())
         await asyncio.sleep(0.3)
-        assert not refresh.done() and ticks >= 10, "the wait for the lock blocked the loop"
+        # the ticker beats every 10 ms; a loaded runner stretches a beat far past that,
+        # so the count itself is not the point — only that beats keep coming at all
+        # while the refresh waits for the lock. A blocked loop delivers none.
+        assert not refresh.done(), "the refresh finished without the lock"
+        before = ticks
+        await asyncio.sleep(0.3)
+        assert not refresh.done() and ticks > before, "the wait for the lock blocked the loop"
         release.set()
         fresh = await asyncio.wait_for(refresh, 5)
         beat.cancel()
     # the other process's token is taken as it is: no second refresh over the wire
     assert fresh.access == token(nonce="theirs").access and calls == 0
+
+
+def test_a_second_handle_waits_for_the_lock_and_takes_it_after(tmp_path: Path):
+    """The lock is exclusive across handles on both platforms, which is the whole point: on
+    Windows the same file opened twice is two holders, as it is on POSIX."""
+    import threading
+
+    store = TokenStore.in_dir(tmp_path)
+    held = threading.Event()
+    release = threading.Event()
+    took_it = threading.Event()
+
+    def holder() -> None:
+        with store.lock():
+            held.set()
+            release.wait(5)
+
+    def waiter() -> None:
+        held.wait(5)
+        with store.lock():
+            took_it.set()
+
+    threading.Thread(target=holder, daemon=True).start()
+    threading.Thread(target=waiter, daemon=True).start()
+    assert held.wait(5)
+    time.sleep(0.3)
+    assert not took_it.is_set(), "the second handle took a lock somebody was holding"
+    release.set()
+    assert took_it.wait(5), "the second handle never got the lock after it was released"
 
 
 # ----------------------------------------------------------------------------- translation
@@ -303,6 +337,52 @@ def test_chat_completions_to_the_codex_responses_body():
     assert "tools" not in out2 and out2["model"] == "gpt-5.6-sol"
 
 
+def test_to_codex_dedupes_call_ids_and_keeps_outputs_paired():
+    def call(call_id: str) -> dict[str, Any]:
+        return {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": "echo", "arguments": "{}"},
+        }
+
+    long_id = "x" * 70
+    out = to_codex(
+        {
+            "messages": [
+                {
+                    "role": "assistant",
+                    "tool_calls": [call("call_same"), call("call_same"), call("call_same-2")],
+                },
+                {"role": "tool", "tool_call_id": "call_same", "content": "first"},
+                {"role": "tool", "tool_call_id": "call_same", "content": "second"},
+                {"role": "tool", "tool_call_id": "call_same-2", "content": "natural suffix"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [call("call_same"), call(long_id), call(long_id)],
+                },
+                {"role": "tool", "tool_call_id": "call_same", "content": "third"},
+                {"role": "tool", "tool_call_id": long_id, "content": "long first"},
+                {"role": "tool", "tool_call_id": long_id, "content": "long second"},
+            ]
+        }
+    )
+
+    items = out["input"]
+    calls = [item["call_id"] for item in items if item.get("type") == "function_call"]
+    outputs = [item["call_id"] for item in items if item.get("type") == "function_call_output"]
+    assert calls == [
+        "call_same",
+        "call_same-2",
+        "call_same-2-2",
+        "call_same-3",
+        "x" * 64,
+        f"{'x' * 62}-2",
+    ]
+    assert outputs == calls
+    assert len(calls) == len(set(calls))
+    assert all(len(call_id) <= 64 for call_id in calls)
+
+
 @pytest.mark.asyncio
 async def test_the_responses_stream_becomes_chat_completions_chunks():
     events = [
@@ -357,6 +437,94 @@ async def test_the_responses_stream_becomes_chat_completions_chunks():
     assert done["choices"][0]["finish_reason"] == "tool_calls"
 
 
+@pytest.mark.asyncio
+async def test_responses_stream_maps_function_call_arguments_by_item_id_and_done():
+    """OpenAI Responses SSE sends `item_id` + `output_index` (no `call_id`) on argument deltas,
+    and some streams only provide full arguments on `.done`."""
+    events = [
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "id": "fc_001",
+                "type": "function_call",
+                "call_id": "call_skill_1",
+                "name": "skill",
+                "arguments": "",
+            },
+        },
+        {
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_001",
+            "output_index": 0,
+            "delta": '{"name":',
+        },
+        {
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_001",
+            "output_index": 0,
+            "delta": '"nanomuse-desktop"}',
+        },
+        {
+            "type": "response.function_call_arguments.done",
+            "item_id": "fc_001",
+            "output_index": 0,
+            "arguments": '{"name":"nanomuse-desktop"}',
+        },
+        {
+            "type": "response.output_item.added",
+            "output_index": 1,
+            "item": {
+                "id": "fc_002",
+                "type": "function_call",
+                "call_id": "call_skill_2",
+                "name": "skill",
+                "arguments": "",
+            },
+        },
+        {
+            "type": "response.output_item.done",
+            "output_index": 1,
+            "item": {
+                "id": "fc_002",
+                "type": "function_call",
+                "call_id": "call_skill_2",
+                "name": "skill",
+                "arguments": '{"name":"skill-creator"}',
+            },
+        },
+        {
+            "type": "response.completed",
+            "response": {"usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20}},
+        },
+    ]
+
+    async def lines():
+        for line in sse(events).decode().split("\n"):
+            yield line
+
+    state = StreamState(model="gpt-6.2-sol")
+    chunks: list[dict[str, Any]] = []
+    async for event in sse_events(lines()):
+        chunks.extend(state.feed(event))
+
+    streamed_args: dict[int, str] = {}
+    for chunk in chunks:
+        for tc in chunk["choices"][0]["delta"].get("tool_calls") or []:
+            idx = tc["index"]
+            streamed_args[idx] = streamed_args.get(idx, "") + tc["function"].get("arguments", "")
+
+    assert streamed_args == {
+        0: '{"name":"nanomuse-desktop"}',
+        1: '{"name":"skill-creator"}',
+    }
+    done = state.completion()
+    assert [c["function"]["arguments"] for c in done["choices"][0]["message"]["tool_calls"]] == [
+        '{"name":"nanomuse-desktop"}',
+        '{"name":"skill-creator"}',
+    ]
+
+
 def test_a_cut_off_answer_and_an_upstream_failure():
     state = StreamState(model="m")
     state.feed({"type": "response.output_text.delta", "delta": "half"})
@@ -407,7 +575,7 @@ async def test_a_401_refreshes_the_token_once_and_retries(tmp_path: Path):
         client = CodexClient(
             Auth(store, http=http, token_url=TOKEN_URL), http=http, url=RESPONSES_URL
         )
-        llm = CodexLLM(LLMSettings(provider="chatgpt"), client=client)
+        llm = CodexLLM(LLMSettings(provider="chatgpt", max_retries=0), client=client)
         reply = await llm.ask([Message.system("You are a test."), Message.user("Say OK")])
     assert reply.content == "OK" and reply.finish_reason == "stop"
     assert reply.usage["prompt_tokens"] == 1
@@ -430,7 +598,7 @@ async def test_a_second_401_is_an_error_and_keeps_the_store(tmp_path: Path):
         client = CodexClient(
             Auth(store, http=http, token_url=TOKEN_URL), http=http, url=RESPONSES_URL
         )
-        llm = CodexLLM(LLMSettings(provider="chatgpt"), client=client)
+        llm = CodexLLM(LLMSettings(provider="chatgpt", max_retries=0), client=client)
         with pytest.raises(RuntimeError, match="ChatGPT: The ChatGPT sign-in is no longer valid"):
             await llm.ask([Message.user("hi")])
     assert store.load() is not None
@@ -542,7 +710,7 @@ async def test_an_unreachable_host_is_one_sentence_and_the_headers_carry_the_win
         client = CodexClient(
             Auth(store, http=http, token_url=TOKEN_URL), http=http, url=RESPONSES_URL
         )
-        llm = CodexLLM(LLMSettings(provider="chatgpt"), client=client)
+        llm = CodexLLM(LLMSettings(provider="chatgpt", max_retries=0), client=client)
         with pytest.raises(RuntimeError) as info:
             await llm.ask([Message.user("hi")])
         assert "chatgpt.com cannot be reached from this network" in str(info.value)
@@ -638,6 +806,47 @@ def test_the_cli_usage_refuses_when_signed_out(cli_home: Path):
     out = CliRunner().invoke(app, ["chatgpt", "usage", "--json"])
     assert out.exit_code == 1
     assert json.loads(out.stdout.strip())["code"] == "not_signed_in"
+
+
+def test_the_cli_proxy_emits_ready_with_models(cli_home: Path, monkeypatch: pytest.MonkeyPatch):
+    import uvicorn
+
+    from nanomuse import chatgpt_cli
+    from nanomuse.cli import app
+    from nanomuse.llm.chatgpt_proxy import ModelList
+
+    TokenStore.in_dir(cli_home).save(token())
+
+    async def models(_self: ModelList) -> list[str]:
+        return ["test-model"]
+
+    server: uvicorn.Server
+    server_type = uvicorn.Server
+    original_emit = chatgpt_cli._emit
+
+    def make_server(config: uvicorn.Config) -> uvicorn.Server:
+        nonlocal server
+        server = server_type(config)
+        return server
+
+    def emit(as_json: bool, event: dict[str, Any], *args: Any) -> None:
+        original_emit(as_json, event, *args)
+        if event.get("event") == "ready":
+            # Let the real server shut down after the startup event reaches stdout.
+            server.should_exit = True
+
+    monkeypatch.setattr(ModelList, "ids", models)
+    monkeypatch.setattr(uvicorn, "Server", make_server)
+    monkeypatch.setattr(chatgpt_cli, "_emit", emit)
+    result = CliRunner().invoke(app, ["chatgpt", "proxy", "--json"])
+    assert result.exit_code == 0, result.exception
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [event["event"] for event in events] == ["ready", "exit"]
+    ready = events[0]
+    assert ready["models"] == ["test-model"]
+    assert ready["label"] == "ChatGPT Plus"
+    assert ready["url"].startswith("http://127.0.0.1:") and ready["url"].endswith("/v1")
+    assert ready["token"]
 
 
 # ----------------------------------------------------------------------------- the CLI

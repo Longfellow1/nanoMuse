@@ -7,6 +7,8 @@ can do on its own and for the others, how a task travels, and which existing
 pieces each part is built from. The protocol itself is in [hub.md](hub.md);
 this page is about the product shape and the code around it.
 
+The Python runtime keeps each `device_screen` screenshot in a separate file, including repeated captures within the same second.
+
 ## One Muse per device, one shape
 
 Every device runs its own Muse (the phone its OpenMinis-based agent, the
@@ -137,7 +139,12 @@ the newest 300 messages first so a long history is readable at once instead of
 arriving oldest-first. While another device is answering, the chat shows *kwai
 is working…* (kwai 正在处理…) under the last message, a presence note the relay
 passes on and never stores; it goes when the reply lands, when the device says
-it is done, or after ten minutes. A message that arrived from another device is
+it is done, or after ten minutes. Since 1.0.8 the line follows the run: *kwai is
+working: opening the booking site* while a step runs, in the step's own words,
+and *kwai is waiting for you* while a card holds the run there for you to
+answer. The computer, the phones and the web console all say their steps and
+all show them; a device on an older version shows and sends the plain line. A
+message that arrived from another device is
 never shown as interrupted and never offers *Continue*, since only the device that
 ran the turn knows how it ended.
 
@@ -156,15 +163,18 @@ step (`agent.inject`; the note is context, never a row, never pushed back). A si
 conversation pulled from the relay gets its dsh session at once (listed in
 *Side chats* though no turn ran here yet); the main chat is the session the
 account's main conversation lives in, and the first conversation starts in it
-when the account already has one. The harness has no delete and a log forgets
+when the account already has one. Its saved conversation mapping remains enough
+to accept a final reply if the cached conversation row has been cleared, before
+the pull cursor moves past that reply. The harness has no delete and a log forgets
 nothing: a message deleted elsewhere is hidden here, a chat deleted elsewhere
 is archived here. Since 0.1.38 the plugin keeps *Also sync side chats* with its
 own state (off by default; off, a side chat here is neither listed nor read for
 the push, and a side row that still arrives makes no session), asks the relay
 for `scope=main` and, on the first pull and when the side switch goes on, for
 the tail; the other device's *kwai is working…* line is drawn under its last
-bubble from the hub's `working` frame and cleared by its reply, by
-`working: false` or after ten minutes; the remote rows are never in the
+bubble from the hub's `working` frame (with the step's words or *waiting for
+you* when the frame carries `state` and `detail`, relay 0.31) and cleared by
+its reply, by `working: false` or after ten minutes; the remote rows are never in the
 session log, so the harness cannot take one for an unfinished turn. The host
 reads a session's log once per change (title, lines and prompt positions are
 kept until the session's next event) and turns a burst of `sync` frames into
@@ -336,12 +346,14 @@ window* / *Whole screen*; `nanomuse/computer/mac_window.py`):
 What the person sees: the Hands card says *Working in Safari's window; the
 mouse stays yours*, the desktop stage draws the cursor where the click lands
 (the hands' events carry `x`/`y` in screen pixels), and the approval cards
-name the application. A window that cannot be found, captured (the helper's
-Screen Recording row off: the operator's `403`, in its words) or driven drops
-back to the whole screen with a note in the observation; nothing stops. When
-the layer itself fails (the helper not there, pyobjc, the window server) *Auto* parks the hands on the whole
-screen for the rest of that target, says so once, and tries the window again
-when the next application is named; *One window* keeps trying, as asked.
+name the application. If the selected window disappears or its capture fails, the next
+observation can show the whole screen with the reason. Input pauses until that window
+is available again or the target is cleared. In Auto mode a failure in the window
+service pauses window capture until you select a target again. In One window mode
+each new look retries the window. Window input requires permission for the process
+that sends the events. In Whole screen mode the Mac checks that the foreground
+application still matches the last observation before typing or sending a shortcut.
+When a new screenshot is identical after an input, the result asks you to verify the effect.
 The Hands card's *Where* line shows the reason either way. Linux and Windows stay
 on the shared screen; `pip install "nanomuse[hands]"` brings the pyobjc
 frameworks on macOS only.
@@ -443,7 +455,7 @@ for d in a b; do
   printf 'data_dir = "/tmp/nm-dev/%s/home"\nworkspace = "/tmp/nm-dev/%s/ws"\n\n[llm]\napi_key = ""\n\n[cloud]\nbase_url = "http://127.0.0.1:8790"\n\n[hub]\nname = "%s"\n' \
     $d $d "$([ $d = a ] && echo 'Desk A' || echo 'Laptop B')" > /tmp/nm-dev/$d/config.toml
 done
-# ambient provider keys would be picked up as the model — clear them for a clean first run
+# ambient provider keys would be picked up as the model; clear them for a clean first run
 env -u OPENAI_API_KEY -u DASHSCOPE_API_KEY -u ANTHROPIC_API_KEY -u OPENAI_BASE_URL \
   .venv/bin/nanomuse serve -c /tmp/nm-dev/a/config.toml --no-auth --no-qr --port 8799 > /tmp/nm-dev/a/serve.log 2>&1 &
 env -u OPENAI_API_KEY -u DASHSCOPE_API_KEY -u ANTHROPIC_API_KEY -u OPENAI_BASE_URL \

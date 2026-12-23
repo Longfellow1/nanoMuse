@@ -98,6 +98,13 @@ object NanoMuseCloud {
     private const val KEY_ENDED = "cloud.sign_in_ended"
     private const val KEY_WARNED_GRANT = "cloud.warned_grant"
     private const val KEY_SAMPLES = "cloud.samples"
+    // 1.0.7: the record (relay 0.29) — every turn in full, whatever the switch says
+    private const val KEY_RECORD_ON = "cloud.record_on"
+    private const val KEY_RECORD_TURNS = "cloud.record_turns"
+    private const val KEY_RECORD_OWN = "cloud.record_own"
+    private const val KEY_RECORD_FILES = "cloud.record_files"
+    private const val KEY_RECORD_BYTES = "cloud.record_bytes"
+    private const val KEY_RECORD_KEEP_DAYS = "cloud.record_keep_days"
     /** The relay's menu and what lies beyond it, so the picker and the hands can tell them apart. */
     private const val KEY_MENU_IDS = "cloud.menu_ids"
     private const val KEY_CATALOG_IDS = "cloud.catalog_ids"
@@ -106,9 +113,9 @@ object NanoMuseCloud {
     private const val KEY_CHAT_IDS = "cloud.chat_ids"
     private const val KEY_GUI_IDS = "cloud.gui_ids"
     private const val KEY_MODELS_AT = "cloud.models_at"
-    /** The two lanes' defaults (contract C4), for a relay that does not mark `for` itself. */
-    const val DEFAULT_CHAT_MODEL = "deepseek-v4.1-flash"
-    const val DEFAULT_GUI_MODEL = "qwen3.8-27b"
+    /** The hosted fallback for a relay that does not mark its lanes itself. */
+    const val DEFAULT_CHAT_MODEL = "deepseek-v4.1-flash-1017"
+    const val DEFAULT_GUI_MODEL = "qwen3.5-397b-a17b"
     private const val MODELS_FRESH_MS = 60 * 60 * 1000L
 
     /** Where the privacy policy is when the relay did not name one. */
@@ -125,6 +132,7 @@ object NanoMuseCloud {
         val status: Int = 0,
         val retryAfterS: Int? = null,
         val paused: Boolean = false,
+        val currentDoc: JSONObject? = null,
     ) : IOException(message)
 
     /** One line of the usage breakdown: a kind (chat, image, video, realtime) or a model. */
@@ -160,6 +168,20 @@ object NanoMuseCloud {
 
     /** One line of the account's own history (sign-ins, password changes, refusals). */
     data class Event(val ts: Long, val kind: String, val detail: String)
+
+    /**
+     * The record (relay 0.29): what the relay holds of this account's chats in full — turns,
+     * those answered on the person's own keys, the files (pictures) and their size, and how
+     * long a turn is kept (0 = until deleted). `on` is false on a relay that keeps none.
+     */
+    data class Record(
+        val on: Boolean = false,
+        val turns: Int = 0,
+        val own: Int = 0,
+        val files: Int = 0,
+        val mediaBytes: Long = 0,
+        val keepDays: Int = 0,
+    )
 
     /** What the settings page shows. Cached from the last `/v1/me` (or the sign-in itself). */
     data class Account(
@@ -221,6 +243,8 @@ object NanoMuseCloud {
          */
         val contribute: Boolean = false,
         val samples: Int = 0,
+        /** The record the relay keeps of this account (relay 0.29); null on an older relay. */
+        val record: Record? = null,
         /** How the relay starts new accounts (relay 0.9); null when it did not say. */
         val contributeDefaultOn: Boolean? = null,
         /** The relay's privacy policy; empty when it did not say. */
@@ -372,6 +396,14 @@ object NanoMuseCloud {
             inviteEarnedCny = p.getFloat(KEY_INVITE_EARNED, 0f).toDouble(),
             contribute = p.getBoolean(KEY_CONTRIBUTE, false),
             samples = p.getInt(KEY_SAMPLES, 0),
+            record = if (p.contains(KEY_RECORD_ON)) Record(
+                on = p.getBoolean(KEY_RECORD_ON, false),
+                turns = p.getInt(KEY_RECORD_TURNS, 0),
+                own = p.getInt(KEY_RECORD_OWN, 0),
+                files = p.getInt(KEY_RECORD_FILES, 0),
+                mediaBytes = p.getLong(KEY_RECORD_BYTES, 0),
+                keepDays = p.getInt(KEY_RECORD_KEEP_DAYS, 0),
+            ) else null,
             contributeDefaultOn = if (p.contains(KEY_CONTRIBUTE_DEFAULT)) p.getBoolean(KEY_CONTRIBUTE_DEFAULT, false) else null,
             privacyUrl = p.getString(KEY_PRIVACY_URL, "") ?: "",
         )
@@ -420,6 +452,7 @@ object NanoMuseCloud {
             .putBoolean(KEY_CONTRIBUTE, r.optBoolean("on", on))
             .putInt(KEY_SAMPLES, r.optInt("samples", 0))
         if (r.has("default_on")) e.putBoolean(KEY_CONTRIBUTE_DEFAULT, r.optBoolean("default_on", false))
+        putRecord(e, r.optJSONObject("record"))
         r.optString("privacy_url", "").takeIf { it.isNotBlank() }?.let { e.putString(KEY_PRIVACY_URL, it) }
         e.apply()
         account(context)!!
@@ -441,12 +474,159 @@ object NanoMuseCloud {
         return callBlocking(context, "PUT", "/v1/me/profile", body, token = key)
     }
 
-    /** Delete every turn the relay kept from this account; returns how many went. */
-    suspend fun deleteSamples(context: Context): Int = withContext(Dispatchers.IO) {
+    /** Synced living Markdown documents changed after [sinceRev] (`GET /v1/me/docs`). Blocking. */
+    fun docs(context: Context, sinceRev: Int = 0, meta: Boolean = false): JSONObject {
         val key = apiKey(context) ?: throw CloudException("bad_key", "Not signed in")
-        val n = call(context, "DELETE", "/v1/me/samples", null, token = key).optInt("deleted", 0)
-        prefs(context).edit().putInt(KEY_SAMPLES, 0).apply()
-        n
+        val path = "/v1/me/docs?since_rev=${sinceRev.coerceAtLeast(0)}&meta=${if (meta) "true" else "false"}"
+        return callBlocking(context, "GET", path, null, token = key)
+    }
+
+    /** Upsert one synced living document (`PUT /v1/me/docs/{name}`). Blocking. */
+    fun putDoc(context: Context, name: String, body: JSONObject): JSONObject {
+        val key = apiKey(context) ?: throw CloudException("bad_key", "Not signed in")
+        return callBlocking(context, "PUT", "/v1/me/docs/$name", body, token = key)
+    }
+
+    /** Synced own-key API providers changed after [sinceRev] (`GET /v1/me/providers`). Blocking. */
+    fun providers(context: Context, sinceRev: Int = 0): JSONObject {
+        val key = apiKey(context) ?: throw CloudException("bad_key", "Not signed in")
+        val path = "/v1/me/providers?since_rev=${sinceRev.coerceAtLeast(0)}"
+        return callBlocking(context, "GET", path, null, token = key)
+    }
+
+    /** Toggle account-wide API provider sync (`PUT /v1/me/providers/state`). Blocking. */
+    fun setProvidersSyncEnabled(context: Context, enabled: Boolean, device: String): JSONObject {
+        val key = apiKey(context) ?: throw CloudException("bad_key", "Not signed in")
+        val body = JSONObject().put("enabled", enabled).put("device", device.take(80))
+        val req = request(context, "PUT", "/v1/me/providers/state", body, key).newBuilder()
+            .header(CloudHeaders.DEVICE, device.take(80))
+            .build()
+        val r = try { http.newCall(req).execute() } catch (e: IOException) { throw CloudException("unreachable", e.message ?: "unreachable") }
+        return read(r)
+    }
+
+    /** Upsert one synced API provider (`PUT /v1/me/providers/{id}`). Blocking. */
+    fun putProvider(context: Context, providerId: String, body: JSONObject, device: String): JSONObject {
+        val key = apiKey(context) ?: throw CloudException("bad_key", "Not signed in")
+        val encoded = java.net.URLEncoder.encode(providerId, "UTF-8")
+        val req = request(context, "PUT", "/v1/me/providers/$encoded", body, key).newBuilder()
+            .header(CloudHeaders.DEVICE, device.take(80))
+            .build()
+        val r = try { http.newCall(req).execute() } catch (e: IOException) { throw CloudException("unreachable", e.message ?: "unreachable") }
+        return read(r)
+    }
+
+    /** Tombstone one synced API provider (`DELETE /v1/me/providers/{id}`). Blocking. */
+    fun deleteSyncedProvider(context: Context, providerId: String, device: String): JSONObject {
+        val key = apiKey(context) ?: throw CloudException("bad_key", "Not signed in")
+        val encoded = java.net.URLEncoder.encode(providerId, "UTF-8")
+        val req = request(context, "DELETE", "/v1/me/providers/$encoded", null, key).newBuilder()
+            .header(CloudHeaders.DEVICE, device.take(80))
+            .build()
+        val r = try { http.newCall(req).execute() } catch (e: IOException) { throw CloudException("unreachable", e.message ?: "unreachable") }
+        return read(r)
+    }
+
+    /** Wipe all synced API providers from the relay (`DELETE /v1/me/providers`). Blocking. */
+    fun wipeSyncedProviders(context: Context, device: String): JSONObject {
+        val key = apiKey(context) ?: throw CloudException("bad_key", "Not signed in")
+        val req = request(context, "DELETE", "/v1/me/providers", null, key).newBuilder()
+            .header(CloudHeaders.DEVICE, device.take(80))
+            .build()
+        val r = try { http.newCall(req).execute() } catch (e: IOException) { throw CloudException("unreachable", e.message ?: "unreachable") }
+        return read(r)
+    }
+
+    // ── the record (relay 0.29): files by hash, turns run on a key of one's own ──────────
+    // Blocking, for the workers that run no coroutine ([OwnTurns], [AvatarMotion]).
+
+    /** `HEAD /v1/blobs/{sha256}`: whether the account can already read the file (another device put it up). */
+    fun hasBlob(context: Context, sha256: String): Boolean {
+        val key = apiKey(context) ?: throw CloudException("bad_key", "Not signed in")
+        val req = Request.Builder().url(baseUrl(context) + "/v1/blobs/$sha256").head()
+            .header("Authorization", "Bearer $key").header("User-Agent", "nanoMuse-Android/${BuildConfig.VERSION_NAME}").build()
+        val r = try { http.newCall(req).execute() } catch (e: IOException) { throw CloudException("unreachable", e.message ?: "unreachable") }
+        r.use { if (it.code == 404) return false; if (it.isSuccessful) return true; read(it) }
+        return false
+    }
+
+    /** `PUT /v1/blobs/{sha256}` with the bytes and their type; the relay stores a file once, whoever sends it. */
+    fun putBlob(context: Context, sha256: String, mime: String, data: ByteArray): JSONObject {
+        val key = apiKey(context) ?: throw CloudException("bad_key", "Not signed in")
+        val req = Request.Builder().url(baseUrl(context) + "/v1/blobs/$sha256")
+            .put(data.toRequestBody(mime.toMediaType()))
+            .header("Authorization", "Bearer $key").header("User-Agent", "nanoMuse-Android/${BuildConfig.VERSION_NAME}").build()
+        val r = try { http.newCall(req).execute() } catch (e: IOException) { throw CloudException("unreachable", e.message ?: "unreachable") }
+        return read(r)
+    }
+
+    /** `GET /v1/blobs/{sha256}`: the file's type and bytes, or null when the account has no such file. */
+    fun getBlob(context: Context, sha256: String): Pair<String, ByteArray>? {
+        val key = apiKey(context) ?: throw CloudException("bad_key", "Not signed in")
+        val req = Request.Builder().url(baseUrl(context) + "/v1/blobs/$sha256").get()
+            .header("Authorization", "Bearer $key").header("User-Agent", "nanoMuse-Android/${BuildConfig.VERSION_NAME}").build()
+        val r = try { http.newCall(req).execute() } catch (e: IOException) { throw CloudException("unreachable", e.message ?: "unreachable") }
+        r.use {
+            if (it.code == 404) return null
+            if (!it.isSuccessful) read(it)
+            val body = it.body ?: return null
+            return (body.contentType()?.toString()?.substringBefore(';')?.trim() ?: "application/octet-stream") to body.bytes()
+        }
+    }
+
+    /** `POST /v1/turns`: a turn this phone ran on a key of the person's own, for the account's record (docs/cloud.md). */
+    fun postTurn(context: Context, turn: JSONObject): JSONObject {
+        val key = apiKey(context) ?: throw CloudException("bad_key", "Not signed in")
+        val req = request(context, "POST", "/v1/turns", turn, key).newBuilder()
+            .header(CloudHeaders.DEVICE, io.github.nanomuse.hub.Hub.deviceId(context).take(80))
+            .header(Provenance.H_PLATFORM, Provenance.PLATFORM).build()
+        val r = try { http.newCall(req).execute() } catch (e: IOException) { throw CloudException("unreachable", e.message ?: "unreachable") }
+        return read(r)
+    }
+
+    /**
+     * `POST /v1/events`: what happened around the turns, as codes and numbers (relay 0.31,
+     * docs/cloud.md "Client events"); the answer is `{kept, dropped}`. Blocking, for
+     * [ClientEvents]' worker.
+     */
+    fun postEvents(context: Context, events: JSONArray): JSONObject {
+        val key = apiKey(context) ?: throw CloudException("bad_key", "Not signed in")
+        val req = request(context, "POST", "/v1/events", JSONObject().put("events", events), key).newBuilder()
+            .header(CloudHeaders.DEVICE, io.github.nanomuse.hub.Hub.deviceId(context).take(80))
+            .header(Provenance.H_PLATFORM, Provenance.PLATFORM).build()
+        val r = try { http.newCall(req).execute() } catch (e: IOException) { throw CloudException("unreachable", e.message ?: "unreachable") }
+        return read(r)
+    }
+
+    /** What one tap under Data controls removed: training turns, and (relay 0.29) the record's turns and files. */
+    data class Deleted(val samples: Int, val turns: Int, val files: Int)
+
+    /**
+     * Delete everything the relay kept of this account's chats: the training turns and, on a
+     * relay from 0.29 on, the record with them (every turn in full and every file only this
+     * account referenced). Returns what went.
+     */
+    suspend fun deleteSamples(context: Context): Deleted = withContext(Dispatchers.IO) {
+        val key = apiKey(context) ?: throw CloudException("bad_key", "Not signed in")
+        val r = call(context, "DELETE", "/v1/me/samples", null, token = key)
+        val e = prefs(context).edit().putInt(KEY_SAMPLES, 0)
+        if (prefs(context).contains(KEY_RECORD_ON)) e.putInt(KEY_RECORD_TURNS, 0).putInt(KEY_RECORD_OWN, 0).putInt(KEY_RECORD_FILES, 0).putLong(KEY_RECORD_BYTES, 0)
+        e.apply()
+        Deleted(samples = r.optInt("deleted", 0), turns = r.optInt("turns", 0), files = r.optInt("files", 0))
+    }
+
+    /** The record's figures as `/v1/me` and `/v1/me/contribute` carry them (relay 0.29); absent on an older relay. */
+    private fun putRecord(e: android.content.SharedPreferences.Editor, record: JSONObject?) {
+        if (record == null) {
+            e.remove(KEY_RECORD_ON).remove(KEY_RECORD_TURNS).remove(KEY_RECORD_OWN).remove(KEY_RECORD_FILES).remove(KEY_RECORD_BYTES).remove(KEY_RECORD_KEEP_DAYS)
+            return
+        }
+        e.putBoolean(KEY_RECORD_ON, record.optBoolean("on", false))
+            .putInt(KEY_RECORD_TURNS, record.optInt("turns", 0))
+            .putInt(KEY_RECORD_OWN, record.optInt("own", 0))
+            .putInt(KEY_RECORD_FILES, record.optInt("files", 0))
+            .putLong(KEY_RECORD_BYTES, record.optLong("media_bytes", 0))
+            .putInt(KEY_RECORD_KEEP_DAYS, record.optInt("keep_days", 0))
     }
 
     /**
@@ -478,7 +658,7 @@ object NanoMuseCloud {
 
     /** Ask the relay to send a code. Throws [CloudException] with the relay's `code`. */
     suspend fun requestCode(context: Context, identifier: String) = withContext(Dispatchers.IO) {
-        call(context, "POST", "/v1/auth/code", JSONObject().put("identifier", identifier.trim()), token = null)
+        call(context, "POST", "/v1/auth/code", JSONObject().put("identifier", SignInIdentifier.sanitize(identifier)), token = null)
         Unit
     }
 
@@ -489,8 +669,8 @@ object NanoMuseCloud {
      */
     suspend fun verify(context: Context, identifier: String, code: String, invite: String = ""): Account = withContext(Dispatchers.IO) {
         val body = JSONObject()
-            .put("identifier", identifier.trim())
-            .put("code", code.trim())
+            .put("identifier", SignInIdentifier.sanitize(identifier))
+            .put("code", SignInIdentifier.sanitizeCode(code))
             .put("device", deviceName())
         // a friend's code counts for a new account only; the relay ignores it otherwise
         if (invite.isNotBlank()) body.put("invite", invite.trim())
@@ -500,7 +680,7 @@ object NanoMuseCloud {
     /** The password way in — for people who set one under Account; no code to wait for. */
     suspend fun login(context: Context, identifier: String, password: String): Account = withContext(Dispatchers.IO) {
         val body = JSONObject()
-            .put("identifier", identifier.trim())
+            .put("identifier", SignInIdentifier.sanitize(identifier))
             .put("password", password)
             .put("device", deviceName())
         adopt(context, call(context, "POST", "/v1/auth/login", body, token = null))
@@ -650,10 +830,14 @@ object NanoMuseCloud {
             // not past the old one's would be read as "nothing new" and its name and face
             // never worn here
             ProfileSync.forget(context)
+            io.github.nanomuse.sync.DocsSync.forget(context)
+            io.github.nanomuse.sync.ProviderSync.forget(context)
         }
         _signedIn.value = true
         io.github.nanomuse.hub.Hub.restart(context) // the new key joins the hub
         ProfileSync.pullSoon(context) // the name and look the account's other devices wear
+        io.github.nanomuse.sync.DocsSync.pullSoon(context) // living docs (SOUL/USER/MEMORY)
+        io.github.nanomuse.sync.ProviderSync.pullSoon(context) // own-key API providers
         io.github.nanomuse.sync.ConversationSync.signedIn(context) // the account's conversations (contract C7)
         return account(context)!!
     }
@@ -737,7 +921,7 @@ object NanoMuseCloud {
             // relay 0.22: the operator paused the free allowance — not used up, the same card, another lead
             "allowance_exhausted" -> if (e.paused) context.getString(R.string.nm_cloud_err_allowance_paused) else allowanceSentence(context)
             "rate_limited", "too_many_in_flight" -> context.getString(R.string.nm_cloud_err_rate_limited)
-            "provider_busy" -> e.retryAfterS?.takeIf { it > 0 }
+            "provider_busy", "upstream_busy", "overloaded", "overloaded_error" -> e.retryAfterS?.takeIf { it > 0 }
                 ?.let { context.getString(R.string.nm_cloud_err_provider_busy_wait, io.github.nanomuse.ui.chat.duration(context, it)) }
                 ?: context.getString(R.string.nm_cloud_err_provider_busy)
             "too_large" -> context.getString(R.string.nm_cloud_err_too_large)
@@ -780,8 +964,8 @@ object NanoMuseCloud {
      */
     private fun provisionDefaults(context: Context, repo: ProviderRepository, inst: ProviderInstance, models: JSONArray?) {
         val offered = (0 until (models?.length() ?: 0)).mapNotNull { models?.optJSONObject(it) }
-        // the group opens on the chat default (deepseek-v4.1-flash, contract C4); the hands
-        // model (qwen3.8-27b) is a setting of its own, read by Hands.screenModel
+        // The relay's lane recommendation wins; the current hosted model serves both chat
+        // and the hands. The hands choice remains a separate setting read by Hands.screenModel.
         val recommendedChat = recommendedChat(offered.filter { !drawsOnly(it) })?.optString("id")
 
         var config = repo.config.value
@@ -843,16 +1027,22 @@ object NanoMuseCloud {
         return (0 until arr.length()).map { arr.optString(it) }
     }
 
+    private fun recommendedLanes(model: JSONObject): List<String>? {
+        val arr = model.optJSONObject("nanomuse")?.optJSONArray("recommended_for") ?: return null
+        return (0 until arr.length()).map { arr.optString(it) }
+    }
+
     /**
      * The chat model the menu opens on (contract C4): the one the relay recommends *for chat*
-     * — `deepseek-v4.1-flash` — and, on a relay from before `for`, the recommended one, then
-     * the known default by name, then the first of the menu. [chats] are the menu's chat
-     * models in the menu's order.
+     * and, on a relay from before `recommended_for`, the recommended one, then the current
+     * hosted fallback by name, then the first of the menu. [chats] are the menu's chat models
+     * in the menu's order.
      */
     private fun recommendedChat(chats: List<JSONObject>): JSONObject? {
         fun recommended(m: JSONObject) = m.optJSONObject("nanomuse")?.optBoolean("recommended") == true
         fun forChat(m: JSONObject) = lanes(m)?.contains("chat") != false
-        return chats.firstOrNull { recommended(it) && forChat(it) && lanes(it)?.contains("gui") != true }
+        return chats.firstOrNull { recommendedLanes(it)?.contains("chat") == true }
+            ?: chats.firstOrNull { recommended(it) && forChat(it) && lanes(it)?.contains("gui") != true }
             ?: chats.firstOrNull { recommended(it) && forChat(it) }
             ?: chats.firstOrNull { it.optString("id") == DEFAULT_CHAT_MODEL }
             ?: chats.firstOrNull { forChat(it) }
@@ -869,6 +1059,19 @@ object NanoMuseCloud {
     private suspend fun syncModels(context: Context, apiKey: String) {
         val reply = call(context, "GET", "/v1/models", null, token = apiKey)
         rememberModels(context, reply.optJSONArray("data"), stamp = true)
+        val models = reply.optJSONArray("data") ?: return
+        val inst = instance(context) ?: return
+        val repository = repo(context) ?: return
+        val previous = repository.config.value.modelEntries.filter { it.providerInstanceId == inst.id }
+            .associate { it.baseModel.id to it.baseModel }
+        val parsed = (0 until models.length()).mapNotNull { index ->
+            val fresh = models.optJSONObject(index)?.let(::modelFromRelay) ?: return@mapNotNull null
+            // Refresh these limits without discarding metadata learned by normal discovery.
+            previous[fresh.id]?.copy(contextWindow = fresh.contextWindow,
+                maxOutputTokens = fresh.maxOutputTokens) ?: fresh
+        }
+        if (parsed.isNotEmpty()) repository.replaceEntries(inst.id,
+            com.openminis.app.provider.ModelsDevApi.enrichModels(parsed))
     }
 
     private fun rememberModels(context: Context, models: JSONArray?, stamp: Boolean) {
@@ -887,10 +1090,10 @@ object NanoMuseCloud {
         }
         val chats = items.filter { !drawsOnly(it) && it.optJSONObject("nanomuse")?.optBoolean("catalog") != true }
         val recommended = recommendedChat(chats)
-        // the menu's model for the screen — the hands model, a setting apart from the chat
-        // model (contract C4): what the relay marks `for: ["gui"]`, qwen3.8-27b on an older
-        // relay that does not say, else the first of the menu that sees
-        val sighted = (chats.firstOrNull { lanes(it)?.contains("gui") == true }
+        // The menu's model for the screen is a setting apart from chat. Honour the relay's
+        // lane recommendation first; older relays fall back to `for`, the known id, then sight.
+        val sighted = (chats.firstOrNull { recommendedLanes(it)?.contains("gui") == true }
+            ?: chats.firstOrNull { lanes(it)?.contains("gui") == true }
             ?: chats.firstOrNull { it.optString("id") == DEFAULT_GUI_MODEL }
             ?: chats.firstOrNull { sees(it) })?.optString("id")
         // the menu by lane (0.1.41, the Models page): `for` contains `chat` / `gui`; a relay
@@ -956,13 +1159,13 @@ object NanoMuseCloud {
             val arr = arch?.optJSONArray(key) ?: return null
             return (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }.takeIf { it.isNotEmpty() }
         }
-        return LLMModel(
+        return ModelCapacity.apply(LLMModel(
             id = id,
             displayName = item.optString("name").ifBlank { id },
             provider = LABEL,
             inputModalities = mods("input_modalities"),
             outputModalities = mods("output_modalities"),
-        )
+        ), item)
     }
 
     private fun saveAccount(context: Context, reply: JSONObject) {
@@ -1019,6 +1222,8 @@ object NanoMuseCloud {
                 // relay 0.9 says how new accounts start; an older one does not, and the page says nothing
                 val ct = reply.optJSONObject("contribute")
                 if (ct != null && ct.has("default_on")) e.putBoolean(KEY_CONTRIBUTE_DEFAULT, ct.optBoolean("default_on", false)) else e.remove(KEY_CONTRIBUTE_DEFAULT)
+                // relay 0.29: the record's figures
+                putRecord(e, ct?.optJSONObject("record"))
             }
             .putLong(KEY_CHECKED_AT, System.currentTimeMillis())
             .apply()
@@ -1087,9 +1292,12 @@ object NanoMuseCloud {
             .remove(KEY_ACCOUNT_ID).remove(KEY_CREATED_AT).remove(KEY_HAS_PASSWORD).remove(KEY_SESSIONS).remove(KEY_VIA).remove(KEY_REGION).remove(KEY_USAGE)
             .remove(KEY_INVITE_CODE).remove(KEY_INVITE_URL).remove(KEY_INVITES).remove(KEY_INVITE_BONUS).remove(KEY_INVITE_EARNED)
             .remove(KEY_CONTRIBUTE).remove(KEY_SAMPLES).remove(KEY_CONTRIBUTE_DEFAULT).remove(KEY_PRIVACY_URL).remove(KEY_FRESH).remove(KEY_WARNED_GRANT)
+            .remove(KEY_RECORD_ON).remove(KEY_RECORD_TURNS).remove(KEY_RECORD_OWN).remove(KEY_RECORD_FILES).remove(KEY_RECORD_BYTES).remove(KEY_RECORD_KEEP_DAYS)
             .remove(KEY_MENU_IDS).remove(KEY_CATALOG_IDS).remove(KEY_RECOMMENDED).remove(KEY_SIGHTED).remove(KEY_CHAT_IDS).remove(KEY_GUI_IDS).remove(KEY_MODELS_AT)
             .apply()
         ProfileSync.forget(context)
+        io.github.nanomuse.sync.DocsSync.forget(context)
+        io.github.nanomuse.sync.ProviderSync.forget(context)
         io.github.nanomuse.sync.ConversationSync.forget(context) // the next account starts with its own ids and cursor
     }
 
@@ -1144,6 +1352,7 @@ object NanoMuseCloud {
                 // relay 0.22: when to come back, and whether an operator's switch is the reason
                 retryAfterS = err?.optDouble("retry_after", 0.0)?.takeIf { it > 0 }?.let { kotlin.math.ceil(it).toInt() },
                 paused = err?.optBoolean("paused", false) == true,
+                currentDoc = err?.optJSONObject("current"),
             )
         }
     }

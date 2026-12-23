@@ -13,6 +13,14 @@ docker compose up -d app                  # the phone app on http://<host>:8787
 docker compose logs app                   # shows the URL with the access token
 ```
 
+If port 8787 is already occupied, choose another host port, for example when the local relay runs on the same machine:
+
+```bash
+NANOMUSE_RUNTIME_PORT=8788 docker compose up -d app
+```
+
+Open `http://<host>:8788` with the same access token. Set `NANOMUSE_RUNTIME_PORT=8788` in the root `.env` to keep that choice for later compose commands. Only the published host port changes; the container, its health check and the URL in its logs still use 8787. Without the variable, the host port is 8787 too.
+
 Other entry points:
 
 ```bash
@@ -35,6 +43,10 @@ docker logs muse                          # the URL with the access token
 `:latest` and `:X.Y.Z` follow releases; `:edge` follows `main`. Without a mounted `config.toml` the image starts from `config.example.toml`, so the model is set from `.env` (`NANOMUSE_LLM_*`) or in the app's Connections screen.
 
 **With a browser.** The `-browser` tags (`:latest-browser`, `:X.Y.Z-browser`, `:edge-browser`; linux/amd64) bundle Chromium and Playwright and start with the browser tool on, so the agent can use websites and you can watch and take over from the phone (see [the app → browser view](app.md#what-is-on-the-screen)). It is about 400 MB larger. `NANOMUSE_BROWSER_ENABLED=1` is what switches the tool on in that image; the same variable works anywhere Playwright and Chromium are installed.
+
+The Dockerfile installs the Playwright driver's `libatomic1` dependency before running
+the browser installer, preventing a build failure for a missing `libatomic.so.1`.
+CI builds both image variants and starts Chromium as the browser image's normal user.
 
 Building by hand:
 

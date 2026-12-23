@@ -39,6 +39,9 @@ PROTOCOL_PROVIDERS: dict[str, str] = {
 #: the ChatGPT sign-in: ``auth`` kind in the catalogue, ``provider`` value in the config
 CHATGPT_AUTH = "oauth-chatgpt"
 CHATGPT_PROVIDER = "chatgpt"
+#: the secret-free Gemini OAuth sign-in
+GEMINI_AUTH = "oauth-gemini"
+GEMINI_OAUTH_PROVIDER = "gemini_oauth"
 #: what the account's model is called when it stands in a provider list
 CLOUD_PROVIDER = "nanomuse_cloud"
 
@@ -168,6 +171,17 @@ class Provider:
         }
 
 
+def _near(host: str, listed: str) -> bool:
+    """Whether ``host`` sits next to a listed host: a sibling under the same parent domain
+    (``dashscope-intl.aliyuncs.com`` next to ``dashscope.aliyuncs.com``), or a subdomain when
+    the listed host is a domain of its own (``eu.openrouter.ai`` under ``openrouter.ai``).
+    A listed domain of its own never stands for its whole top-level domain."""
+    parent = listed.split(".", 1)[1]
+    if "." in parent:
+        return host.endswith("." + parent)
+    return host.endswith("." + listed)
+
+
 @dataclass
 class Catalogue:
     providers: list[Provider]
@@ -202,7 +216,7 @@ class Catalogue:
                 return p
         # a subdomain of a listed host (regional endpoints such as dashscope-intl)
         for p in self.providers:
-            if any(host.endswith("." + h.split(".", 1)[-1]) for h in p.hosts() if "." in h):
+            if any(_near(host, h) for h in p.hosts() if "." in h):
                 return p
         return None
 

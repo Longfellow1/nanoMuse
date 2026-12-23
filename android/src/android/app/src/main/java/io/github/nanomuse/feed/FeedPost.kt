@@ -1,8 +1,6 @@
 package io.github.nanomuse.feed
 
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 
 /**
@@ -22,16 +20,29 @@ data class FeedPost(
     val createdAt: Long,
     val liked: Boolean,
     val file: File,
+    val preparation: String = "",
+    val goalId: String = "",
+    val sourceSessions: List<String> = emptyList(),
+    val chatBased: Boolean = false,
 ) {
     val id: String get() = "$day/${"%02d".format(Locale.ROOT, index)}"
+
+    fun visibleWith(protected: Set<String>, goal: io.github.nanomuse.goals.Goal? = null): Boolean =
+        goal?.isProtectedBy(protected) != true &&
+            (sourceSessions.isEmpty() || protected.none { FeedPreparation.hash(it) in sourceSessions })
 
     fun serialize(): String = buildString {
         appendLine("---")
         appendLine("title: ${escape(title)}")
         appendLine("type: $type")
         if (emoji.isNotBlank()) appendLine("emoji: $emoji")
-        if (source.isNotEmpty()) appendLine("source: ${source.joinToString("; ") { escape(it) }}")
-        appendLine("created: ${ISO.format(Date(createdAt))}")
+        if (preparation.isNotEmpty()) appendLine("excerpts: ${org.json.JSONArray(source)}")
+        else if (source.isNotEmpty()) appendLine("source: ${source.joinToString("; ") { escape(it) }}")
+        appendLine("created: ${ISO.format(java.time.Instant.ofEpochMilli(createdAt).atZone(java.time.ZoneId.systemDefault()))}")
+        if (preparation.isNotEmpty()) appendLine("preparation: $preparation")
+        if (goalId.isNotBlank()) appendLine("goal-id: ${escape(goalId)}")
+        if (sourceSessions.isNotEmpty()) appendLine("source-sessions: ${sourceSessions.joinToString(",")}")
+        if (chatBased) appendLine("chat-based: true")
         if (liked) appendLine("liked: true")
         appendLine("---")
         appendLine()
@@ -40,7 +51,8 @@ data class FeedPost(
     }
 
     companion object {
-        private val ISO = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
+        /** `2026-10-25T08:00:00+0800`, as the files have always been written; thread-safe, the feed is written and read from several threads. */
+        private val ISO = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
         private val FILE_NAME = Regex("^(\\d{2})\\.md$")
         private val DAY_NAME = Regex("^\\d{4}-\\d{2}-\\d{2}$")
 
@@ -51,7 +63,7 @@ data class FeedPost(
             val index = FILE_NAME.find(file.name)?.groupValues?.get(1)?.toIntOrNull() ?: return null
             val text = runCatching { file.readText() }.getOrNull() ?: return null
             val (meta, body) = splitFrontMatter(text)
-            val created = meta["created"]?.let { runCatching { ISO.parse(it)?.time }.getOrNull() } ?: file.lastModified()
+            val created = meta["created"]?.let { runCatching { java.time.OffsetDateTime.parse(it.trim(), ISO).toInstant().toEpochMilli() }.getOrNull() } ?: file.lastModified()
             return FeedPost(
                 day = day,
                 index = index,
@@ -59,10 +71,16 @@ data class FeedPost(
                 type = meta["type"].orEmpty().ifBlank { "note" },
                 emoji = meta["emoji"].orEmpty(),
                 body = body.trim(),
-                source = meta["source"]?.split(";")?.map { unescape(it.trim()) }?.filter { it.isNotEmpty() }.orEmpty(),
+                source = meta["excerpts"]?.let { json ->
+                    runCatching { org.json.JSONArray(json).let { a -> List(a.length()) { i -> a.getString(i) } } }.getOrNull()
+                } ?: meta["source"]?.split(";")?.map { unescape(it.trim()) }?.filter { it.isNotEmpty() }.orEmpty(),
                 createdAt = created,
                 liked = meta["liked"] == "true",
                 file = file,
+                goalId = meta["goal-id"].orEmpty(),
+                preparation = meta["preparation"].orEmpty(),
+                chatBased = meta["chat-based"] == "true",
+                sourceSessions = meta["source-sessions"].orEmpty().split(",").filter { it.isNotEmpty() },
             )
         }
 

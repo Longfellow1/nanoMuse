@@ -1,3 +1,5 @@
+import { call, failureText } from './api.ts'
+import { ANNOUNCEMENTS_SECTION, AnnouncementBanner, AnnouncementRuntime, AnnouncementsSection } from './Announcements.tsx'
 /**
  * The nanoMuse browser half: the Muse look on the harness's Web client. The
  * left column (an icon rail beside the harness's chats browser), the agent
@@ -19,11 +21,14 @@ import { makeAvatarStudio } from './AvatarStudio.tsx'
 import { bridge } from './bridge.ts'
 import { profileBus, settingsBus } from './bus.ts'
 import { makeAboutSheet } from './About.tsx'
+import { renderApprovalScopes } from './ApprovalScopes.ts'
 import { syncOverlay } from './overlay.ts'
 import { renderFenceCards } from './FenceCards.ts'
 import { renderRemoteBubbles } from './RemoteBubbles.ts'
 import { makeFirstRunIntro } from './FirstRun.tsx'
 import { AllowanceHeadsUp } from './AllowanceWays.tsx'
+import { WaitLine } from './WaitLine.tsx'
+import { StopAsk, makeThumbs } from './Feedback.tsx'
 import { interceptComposer, makeAvatarChat } from './AvatarChat.tsx'
 import { makeCapsule } from './Capsule.tsx'
 import { prefillComposer } from './composer.ts'
@@ -44,10 +49,11 @@ import { en, zh } from './locales.ts'
 import type { ChatActions } from './MuseChats.tsx'
 import { MuseHeader, type UseSessionStatus } from './MuseHeader.tsx'
 import { CONNECTORS_SECTION, makeConnectorsSection } from './Connectors.tsx'
+import { SKILLS_SECTION, makeSkillsSection } from './Skills.tsx'
 import { DICTATION_SECTION, FILES_SECTION, makeDictationSection, makeFilesSection, makePermissionsSection, PERMISSIONS_SECTION } from './Pages.tsx'
 import { makeTurnError } from './RefusalCard.tsx'
 import { CHANNELS_SECTION, COMPUTER_SECTION, createShellStore, DATA_SECTION, HARNESS_SECTION, HELP_SECTION, LEGAL_SECTION, makeGeneralSection, makeHarnessSection, MuseSettings, STORAGE_SECTION, WALLET_SECTION, type MuseSettingsProps, type OnboardingStep, type SectionRow } from './MuseSettings.tsx'
-import { MuseSidebar, type MuseSidebarProps, type PanelMeta } from './MuseSidebar.tsx'
+import { MuseSidebar, requestNewChatPicker, type MuseSidebarProps, type PanelMeta } from './MuseSidebar.tsx'
 import { makeOnboarding, type OnboardingOwnerProps } from './Onboarding.tsx'
 import { DEVICES_PANEL, FEED_PANEL, GOALS_PANEL, IDEAS_PANEL, ISSUES_URL, LIBRARY_PANEL } from './panels.ts'
 import { getPrefs, recordApproval, subscribePrefs, usePrefs } from './prefs.ts'
@@ -87,6 +93,7 @@ interface WorkspaceNavigation {
   openSession(target: string): void
   openWorkspace(workspaceId: string): Promise<void>
   archiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<void>
+  unarchiveSession(sessionId: string): Promise<void>
   pinSession(sessionId: string): Promise<void>
   unpinSession(sessionId: string): Promise<void>
   pickDirectory(): Promise<string | null>
@@ -269,14 +276,18 @@ export function apply(ctx: ClientContext): void {
     })
     if (!result.ok) throw new Error(result.error?.message ?? 'rename failed')
   }
+  const openChat = (id: string): void => {
+    void call('sync/access', { sessionId: id }).then(() => workspaces.openSession(id))
+      .catch((error: unknown) => { window.alert(failureText(t, error)) })
+  }
   const chatActions: ChatActions = {
-    openSession: (id) => { workspaces.openSession(id) },
+    openSession: openChat,
     startSession: () => { workspaces.startSession() },
     archiveSession: (id) => workspaces.archiveSession(id, { stopActivity: true }),
     pinSession: (id) => workspaces.pinSession(id),
     unpinSession: (id) => workspaces.unpinSession(id),
     renameSession,
-    openArchived: () => { shell.openSection('archived-sessions') },
+    unarchiveSession: (id) => workspaces.unarchiveSession(id),
   }
   // A room opened from the rail fills the main area; the split (a room beside
   // the chat) ends with it.
@@ -285,7 +296,7 @@ export function apply(ctx: ClientContext): void {
     layout.selectPanel(id)
   }
   const sidebarInjected = () => ({
-    startSession: () => { workspaces.startSession() },
+    startSession: requestNewChatPicker,
     toggleSidebar: () => { layout.toggleSidebar() },
     selectPanel,
     openSettings,
@@ -321,7 +332,7 @@ export function apply(ctx: ClientContext): void {
   // The rooms behind the rail's icons — Feed, Ideas, Goals, Library — and the
   // Devices page. The rooms send the person to chats through `nav`.
   let activePanel: string | null = null
-  roomsNav.openSession = (id) => { workspaces.openSession(id) }
+  roomsNav.openSession = openChat
   roomsNav.showChats = () => { selectPanel(null) }
   roomsNav.startSession = () => { workspaces.startSession() }
   roomsNav.activePanel = () => activePanel
@@ -403,6 +414,10 @@ export function apply(ctx: ClientContext): void {
   const QuoteAction = makeQuoteAction(t)
   slots.inject('conversation.chat.assistant-actions', () =>
     slots.register({ name: 'conversation.chat.assistant-actions', id: 'nanomuse.quote', order: -10, locale: 'nanomuse' }, QuoteAction))
+  // The thumbs beside a reply (0.31): a mark for the account's record, a word of why after a thumb down.
+  const Thumbs = makeThumbs(t)
+  slots.inject('conversation.chat.assistant-actions', () =>
+    slots.register({ name: 'conversation.chat.assistant-actions', id: 'nanomuse.thumbs', order: -9, locale: 'nanomuse' }, Thumbs))
   // A turn the model did not finish, as a card (C12): the relay's refusals — the allowance used
   // up, a message too large, a sign-in that expired — in our words, with the ways on; any other
   // failure in one plain sentence. Shadows the harness's `turn-error` seat (the lowest priority renders).
@@ -419,8 +434,20 @@ export function apply(ctx: ClientContext): void {
   slots.inject('conversation.chat.node', () =>
     slots.register({ name: 'conversation.chat.node', key: 'turn-error', priority: -1, locale: 'nanomuse' }, TurnError))
   // The 80 % heads-up above the composer, once per pool size (the phones' one-line heads-up in the chat).
+  slots.inject('shell.overlay', () =>
+    slots.register({ name: 'shell.overlay', id: 'nanomuse.announcements', locale: 'nanomuse' }, AnnouncementRuntime))
+  slots.inject('conversation.input.dock', () =>
+    slots.register({ name: 'conversation.input.dock', id: 'nanomuse.announcement', order: -11, locale: 'nanomuse' }, () => h(AnnouncementBanner, { t })))
   slots.inject('conversation.input.dock', () =>
     slots.register({ name: 'conversation.input.dock', id: 'nanomuse.headsup', order: -10, locale: 'nanomuse' }, () => h(AllowanceHeadsUp, { t })))
+  // "The model is busy, 15 s so far" above the composer while the chat's turn has no first token (0.31; the phones' line under the dots).
+  slots.inject('conversation.input.dock', () =>
+    slots.register({ name: 'conversation.input.dock', id: 'nanomuse.wait', order: -9, locale: 'nanomuse', inject: (sessionId: string) => ({ sessionId }) },
+      ({ sessionId }: { sessionId?: string }) => h(WaitLine, { t, sessionId, stop })))
+  // The question after a Stop (0.31), in the wait line's place: why, five answers, Skip.
+  slots.inject('conversation.input.dock', () =>
+    slots.register({ name: 'conversation.input.dock', id: 'nanomuse.stopask', order: -8, locale: 'nanomuse', inject: (sessionId: string) => ({ sessionId }) },
+      ({ sessionId }: { sessionId?: string }) => h(StopAsk, { t, sessionId })))
   // The document editor (IDENTITY / SOUL / MEMORY and Library texts) and ⌘K search, over the frame.
   const DocEditor = makeDocEditor(t, () => { layout.toggleSidebar() })
   slots.inject('shell.overlay', () =>
@@ -587,6 +614,9 @@ export function apply(ctx: ClientContext): void {
   const ConnectorsSection = makeConnectorsSection(t)
   slots.inject('settings.section', () =>
     slots.register({ name: 'settings.section', id: CONNECTORS_SECTION, order: 21, label: () => t('navConnectors'), locale: 'nanomuse' }, ConnectorsSection))
+  const SkillsSection = makeSkillsSection(t)
+  slots.inject('settings.section', () =>
+    slots.register({ name: 'settings.section', id: SKILLS_SECTION, order: 21.5, label: () => t('navSkills'), locale: 'nanomuse' }, SkillsSection))
   const FilesSection = makeFilesSection(t)
   slots.inject('settings.section', () =>
     slots.register({ name: 'settings.section', id: FILES_SECTION, order: 23, label: () => t('navFiles'), locale: 'nanomuse' }, FilesSection))
@@ -597,6 +627,8 @@ export function apply(ctx: ClientContext): void {
   slots.inject('settings.section', () =>
     slots.register({ name: 'settings.section', id: PERMISSIONS_SECTION, order: 31, label: () => t('navPermissions'), locale: 'nanomuse' }, PermissionsSection))
   const HelpSection = makeHelpSection(t, process.env.NANOMUSE_VERSION ?? '')
+  slots.inject('settings.section', () =>
+    slots.register({ name: 'settings.section', id: ANNOUNCEMENTS_SECTION, order: 39, label: () => t('annTitle'), locale: 'nanomuse' }, () => h(AnnouncementsSection, { t })))
   slots.inject('settings.section', () =>
     slots.register({ name: 'settings.section', id: HELP_SECTION, order: 40, label: () => t('navHelp'), locale: 'nanomuse' }, HelpSection))
   const LegalSection = makeLegalSection(t)
@@ -629,6 +661,7 @@ export function apply(ctx: ClientContext): void {
   if (quickChatOff) ctx.effect(() => quickChatOff, 'nanomuse: quick chat')
   // The shell's overlays while the hands work: the glow and the capsule outside this window.
   ctx.effect(() => syncOverlay({ t, stop }), 'nanomuse: overlays')
+  ctx.effect(() => renderApprovalScopes(t), 'nanomuse: approval scopes')
   // The agent's app fences (goal created, goal update, feed post, new look) as cards in the chat.
   ctx.effect(() => renderFenceCards(t), 'nanomuse: fence cards')
   // The turns written on the account's other devices, as bubbles in the thread (C8).

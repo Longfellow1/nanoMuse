@@ -483,6 +483,8 @@ internal suspend fun performTest(
                                 input = "Hi! This is nanoMuse testing text to speech.",
                                 model = entry.model.id,
                                 voice = entry.model.id,
+                                // nanoMuse: use the native format for fixed-format speech APIs.
+                                responseFormat = voice.preferredOutputFormat(entry.model.id),
                             ),
                         )
                         if (data.isEmpty()) {
@@ -520,7 +522,7 @@ internal suspend fun performTest(
     }
 
     val provider = runCatching {
-        ProviderFactory.create(instance, apiKey, entry.model, context)
+        ProviderFactory.create(instance, apiKey, entry.model, context, record = false) // nanoMuse: a test is not a chat turn; the image test needs the concrete provider
     }.getOrElse { return@withContext failure(it.message ?: "Couldn't create provider.") }
 
     when (kind) {

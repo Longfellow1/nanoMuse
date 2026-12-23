@@ -16,12 +16,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from nanomuse.llm import session as llm_session
 from nanomuse.logger import logger
 from nanomuse.prompts import split_quiet
 from nanomuse.schema import ToolCall, ToolResult
+from nanomuse.sentinel.grants import wire_grant_target
 from nanomuse.server.events import MAIN_THREAD, EventBus, Timeline, new_id, now_iso
 from nanomuse.tools.browser import BrowserFrame
-from nanomuse.ui import ApprovalDecision, ApprovalRequest
+from nanomuse.ui import UNATTENDED_APPROVAL, ApprovalDecision, ApprovalRequest
 
 current_thread: contextvars.ContextVar[str] = contextvars.ContextVar(
     "nanomuse_thread", default=MAIN_THREAD
@@ -80,10 +82,12 @@ class WebUI:
         show_thinking: bool = False,
         workspace: Path | None = None,
         exclude: tuple[Path, ...] = (),
+        unattended: bool = False,
     ):
         self.bus = bus
         self.get_timeline = get_timeline
         self.approval_timeout = approval_timeout
+        self.unattended = unattended
         self.show_thinking = show_thinking
         self.workspace = workspace
         # directories inside the workspace that are nanoMuse's own (the data dir, when
@@ -152,6 +156,13 @@ class WebUI:
         card = self._browser_card.pop(thread, None)
         if card is not None:
             self.patch(thread, card, status="done", updated_ts=now_iso())
+        # a bubble still streaming when the run ended without a message (the model call
+        # failed after its first words, the person stopped it): closed here, so it does
+        # not sit open in the page or take the next run's words
+        sid = self._stream_ids.pop(thread, None)
+        self._stream_buf.pop(thread, None)
+        if sid is not None:
+            self.bus.publish({"kind": "stream_end", "thread": thread, "id": sid, "discard": True})
 
     # ------------------------------------------------------------------ browser view
     def on_browser_frame(self, frame: BrowserFrame) -> None:
@@ -383,6 +394,20 @@ class WebUI:
         self._stream_buf[thread] = self._stream_buf.get(thread, "") + text
         self.bus.publish({"kind": "delta", "thread": thread, "id": sid, "text": text})
 
+    def on_reasoning_delta(self, text: str) -> None:
+        # live thinking, streamed to the bubble but never persisted on its own:
+        # the final assistant event carries the full reasoning for the "Show thinking" fold
+        if not text or not self.show_thinking:
+            return
+        thread = self.thread()
+        sid = self._stream_ids.get(thread)
+        if sid is None:
+            sid = new_id("a")
+            self._stream_ids[thread] = sid
+            self._stream_buf[thread] = ""
+            self.bus.publish({"kind": "stream_start", "thread": thread, "id": sid, "ts": now_iso()})
+        self.bus.publish({"kind": "reasoning_delta", "thread": thread, "id": sid, "text": text})
+
     def on_assistant_message(self, content: str | None, reasoning: str | None) -> None:
         thread = self.thread()
         sid = self._stream_ids.pop(thread, None)
@@ -411,6 +436,13 @@ class WebUI:
             event["reasoning"] = reasoning.strip()
         if thread in self.model_once:
             event["model_used"] = self.model_once[thread]
+        # the turn in the account's record this reply came from, so a thumb on the bubble
+        # can name it (``turn_source`` "own" when the turn ran on the person's own key)
+        turn_id, turn_source = llm_session.last_turn()
+        if turn_id:
+            event["turn"] = turn_id
+            if turn_source == "own":
+                event["turn_source"] = "own"
         self.last_assistant_text[thread] = text
         self._step_text[thread] = text
         self.last_assistant_event[thread] = self.emit(event)["id"]
@@ -508,6 +540,8 @@ class WebUI:
         self.emit({"type": "notice", "level": "warn", "text": message})
 
     async def ask_approval(self, request: ApprovalRequest) -> ApprovalDecision:
+        if self.unattended:
+            return ApprovalDecision(approved=False, reason=UNATTENDED_APPROVAL)
         thread = self.thread()
         approval_id = new_id("ap")
         loop = asyncio.get_running_loop()
@@ -528,6 +562,7 @@ class WebUI:
                 "purpose": request.purpose,
                 "target": request.target,
                 "grant_key": request.grant_key,
+                "grant_target": wire_grant_target(request.tool, request.target, request.args),
                 "grant_options": list(request.grant_options),
                 "args": _preview_args(request.args),
                 "status": "pending",
@@ -544,13 +579,30 @@ class WebUI:
         self.set_status("working", "", thread)
         return decision
 
+    def set_unattended(self, enabled: bool) -> None:
+        self.unattended = enabled
+        if enabled:
+            for approval_id in list(self.pending_approvals):
+                self.resolve_approval(approval_id, False, reason=UNATTENDED_APPROVAL)
+
     def resolve_approval(
-        self, approval_id: str, approved: bool, scope: str = "once", reason: str = ""
+        self,
+        approval_id: str,
+        approved: bool,
+        scope: str = "once",
+        reason: str = "",
+        *,
+        remember_reason: bool = False,
     ) -> bool:
         fut = self.pending_approvals.get(approval_id)
         if fut is None or fut.done():
             return False
-        decision = ApprovalDecision(approved=approved, scope=scope, reason=reason)  # type: ignore[arg-type]
+        decision = ApprovalDecision(
+            approved=approved,
+            scope=scope,  # type: ignore[arg-type]
+            reason=reason,
+            remember_reason=remember_reason and not approved,
+        )
         for tl_thread, tl in self._all_timelines():
             if tl.get(approval_id) is not None:
                 self.patch(
@@ -559,6 +611,7 @@ class WebUI:
                     status="approved" if approved else "denied",
                     scope=scope if approved else None,
                     decided_ts=now_iso(),
+                    decline_reason=reason if decision.remember_reason and reason else None,
                 )
                 break
         fut.set_result(decision)

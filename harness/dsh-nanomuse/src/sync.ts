@@ -44,7 +44,7 @@
  *
  * Never a key in a log, never a file: attachments travel as names and sizes.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
@@ -69,11 +69,15 @@ const JSON_HEADERS = { 'content-type': 'application/json' }
 
 export interface SyncRelayState {
   enabled: boolean
+  media_enabled: boolean
   cursor: number
   counts: { conversations: number; messages: number }
   /** Devices working on a conversation right now (C9), unexpired. */
   working: WireWorking[]
 }
+
+/** What a run is doing, as presence says it (relay 0.31): on a step, or parked on a card for the person. */
+export type WorkingState = 'working' | 'waiting'
 
 /** The hub's `working` frame and the rows of `/v1/sync/state`'s `working` (C9). */
 export interface WireWorking {
@@ -83,7 +87,16 @@ export interface WireWorking {
   working: boolean
   /** Unix seconds, the relay's clock. */
   at: number
+  /** On a `true`, since relay 0.31: what the run is doing; absent from older relays and devices. */
+  state?: WorkingState
+  /** The step's own words, at most `DETAIL_CAP` characters; '' when the run gave none. */
+  detail?: string
 }
+
+/** The longest step presence carries (relay 0.31 cuts there too): one line under a bubble. */
+export const DETAIL_CAP = 160
+/** The quietest gap between two step posts of one run: a step that changes faster is told when the gap ends. */
+export const STEP_GAP_MS = 2000
 
 /** The newest messages a first pull asks for (C9): `since=0&tail=300`. */
 export const TAIL = 300
@@ -104,6 +117,20 @@ export interface WireConversation {
   seq: number
 }
 
+export interface WireAttachment {
+  name: string
+  mime: string
+  size: number
+  sha256?: string
+}
+
+export interface LocalMediaAttachment {
+  name: string
+  mime: string
+  size?: number
+  read: () => Promise<Uint8Array | undefined>
+}
+
 export interface WireMessage {
   mid: string
   cid: string
@@ -113,6 +140,7 @@ export interface WireMessage {
   role: 'user' | 'assistant'
   text: string
   truncated: boolean
+  attachments?: WireAttachment[]
   created_at: number
   deleted: boolean
 }
@@ -130,7 +158,19 @@ export interface PushResult {
   rejected: Array<{ cid?: string; mid?: string; reason: string; cid_main?: string }>
 }
 
-/** `/v1/sync/*` as the engine needs them; `fetchImpl` is swapped in tests. Every call has a deadline (relay.ts `withTimeout`), so a hung connection does not stall the sync for good. */
+/** A message id stable across retries: the relay keeps a known mid out of the tables, so a line
+ * whose answer was lost and is sent again must carry the mid it went up with, not a fresh one;
+ * otherwise the same words land twice and every other device reads them twice. */
+export function deriveMid(device: string, sessionId: string, lineId: string): string {
+  return createHash('sha256').update(JSON.stringify([device, sessionId, lineId])).digest('hex').slice(0, 32)
+}
+
+/** Local line IDs can be reused by different session logs. */
+export function lineKey(sessionId: string, lineId: string): string {
+  return `line:${JSON.stringify([sessionId, lineId])}`
+}
+
+/** Relay calls have deadlines; tests supply a local fetch implementation. */
 export class SyncRelay {
   readonly origin: string
   private readonly fetchImpl: TimedFetch
@@ -141,15 +181,36 @@ export class SyncRelay {
   }
 
   async state(apiKey: string): Promise<SyncRelayState> {
-    const res = await this.fetchImpl(`${this.origin}/v1/sync/state`, { headers: this.auth(apiKey) })
+    const res = await this.fetchImpl(`${this.origin}/v1/sync/state`, { operation: 'SyncRelay.state', headers: this.auth(apiKey) })
     if (!res.ok) await fail(res)
     return toState(await res.json())
   }
 
   async setEnabled(apiKey: string, enabled: boolean): Promise<SyncRelayState> {
-    const res = await this.fetchImpl(`${this.origin}/v1/sync/state`, { method: 'PUT', headers: { ...this.auth(apiKey), ...JSON_HEADERS }, body: JSON.stringify({ enabled }) })
+    const res = await this.fetchImpl(`${this.origin}/v1/sync/state`, { operation: 'SyncRelay.setEnabled', method: 'PUT', headers: { ...this.auth(apiKey), ...JSON_HEADERS }, body: JSON.stringify({ enabled }) })
     if (!res.ok) await fail(res)
     return toState(await res.json())
+  }
+
+  async setMediaEnabled(apiKey: string, enabled: boolean): Promise<SyncRelayState> {
+    const res = await this.fetchImpl(`${this.origin}/v1/sync/state`, { operation: 'SyncRelay.setMediaEnabled', method: 'PUT', headers: { ...this.auth(apiKey), ...JSON_HEADERS }, body: JSON.stringify({ media_enabled: enabled }) })
+    if (!res.ok) await fail(res)
+    return toState(await res.json())
+  }
+
+  async hasBlob(apiKey: string, sha256: string): Promise<boolean> {
+    const res = await this.fetchImpl(`${this.origin}/v1/blobs/${encodeURIComponent(sha256)}`, { operation: 'SyncRelay.hasBlob', method: 'HEAD', headers: this.auth(apiKey) })
+    return res.ok
+  }
+
+  async putBlob(apiKey: string, sha256: string, mime: string, data: Uint8Array): Promise<boolean> {
+    const res = await this.fetchImpl(`${this.origin}/v1/blobs/${encodeURIComponent(sha256)}`, {
+      operation: 'SyncRelay.putBlob',
+      method: 'PUT',
+      headers: { ...this.auth(apiKey), 'content-type': mime },
+      body: Buffer.from(data),
+    })
+    return res.ok
   }
 
   /**
@@ -158,7 +219,7 @@ export class SyncRelay {
    */
   async changes(apiKey: string, since: number, limit = PAGE, scope: 'all' | 'main' = 'all', tail = 0): Promise<SyncChanges> {
     const query = `since=${since}&limit=${limit}${scope === 'main' ? '&scope=main' : ''}${tail > 0 && since === 0 ? `&tail=${tail}` : ''}`
-    const res = await this.fetchImpl(`${this.origin}/v1/sync/changes?${query}`, { headers: this.auth(apiKey) })
+    const res = await this.fetchImpl(`${this.origin}/v1/sync/changes?${query}`, { operation: 'SyncRelay.changes', headers: this.auth(apiKey) })
     if (!res.ok) await fail(res)
     const body = (await res.json()) as Record<string, unknown>
     return {
@@ -169,18 +230,29 @@ export class SyncRelay {
     }
   }
 
-  /** Presence (C9): this device started or finished a turn on a conversation. Best-effort: the caller never retries. */
-  async working(apiKey: string, device: string, cid: string, working: boolean): Promise<void> {
+  /**
+   * Presence (C9): this device started or finished a turn on a conversation; a `true` may
+   * say what the run is doing (`step`, relay 0.31: the state and the step's words — an older
+   * relay ignores the two fields). Best-effort: the caller never retries.
+   */
+  async working(apiKey: string, device: string, cid: string, working: boolean, step?: { state: WorkingState; detail: string }): Promise<void> {
+    const body: Record<string, unknown> = { cid, working, device }
+    if (working && step) {
+      body.state = step.state
+      body.detail = step.detail.slice(0, DETAIL_CAP)
+    }
     const res = await this.fetchImpl(`${this.origin}/v1/sync/working`, {
+      operation: 'SyncRelay.working',
       method: 'POST',
       headers: { ...this.auth(apiKey), ...JSON_HEADERS },
-      body: JSON.stringify({ cid, working, device }),
+      body: JSON.stringify(body),
     })
     if (!res.ok) await fail(res)
   }
 
   async push(apiKey: string, device: string, conversations: Record<string, unknown>[], messages: Record<string, unknown>[]): Promise<PushResult> {
     const res = await this.fetchImpl(`${this.origin}/v1/sync/changes`, {
+      operation: 'SyncRelay.push',
       method: 'POST',
       headers: { ...this.auth(apiKey), ...JSON_HEADERS },
       body: JSON.stringify({ device, conversations, messages }),
@@ -195,13 +267,13 @@ export class SyncRelay {
   }
 
   async deleteConversation(apiKey: string, cid: string, device: string): Promise<void> {
-    const res = await this.fetchImpl(`${this.origin}/v1/sync/conversations/${encodeURIComponent(cid)}`, { method: 'DELETE', headers: { ...this.auth(apiKey), 'x-nanomuse-device': device } })
+    const res = await this.fetchImpl(`${this.origin}/v1/sync/conversations/${encodeURIComponent(cid)}`, { operation: 'SyncRelay.deleteConversation', method: 'DELETE', headers: { ...this.auth(apiKey), 'x-nanomuse-device': device } })
     if (!res.ok && res.status !== 404) await fail(res)
   }
 
   /** "Delete synced conversations": the store emptied, the switch kept. */
   async wipe(apiKey: string): Promise<SyncRelayState> {
-    const res = await this.fetchImpl(`${this.origin}/v1/sync/changes`, { method: 'DELETE', headers: this.auth(apiKey) })
+    const res = await this.fetchImpl(`${this.origin}/v1/sync/changes`, { operation: 'SyncRelay.wipe', method: 'DELETE', headers: this.auth(apiKey) })
     if (!res.ok) await fail(res)
     return toState(await res.json())
   }
@@ -229,6 +301,7 @@ function toState(value: unknown): SyncRelayState {
   const counts = (b.counts && typeof b.counts === 'object' ? b.counts : {}) as Record<string, unknown>
   return {
     enabled: b.enabled !== false,
+    media_enabled: b.media_enabled !== false,
     cursor: Number(b.cursor ?? 0),
     counts: { conversations: Number(counts.conversations ?? 0), messages: Number(counts.messages ?? 0) },
     working: Array.isArray(b.working) ? b.working.map((w) => toWorking(w, true)) : [],
@@ -237,7 +310,11 @@ function toState(value: unknown): SyncRelayState {
 
 export function toWorking(value: unknown, working?: boolean): WireWorking {
   const w = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>
-  return { cid: String(w.cid ?? ''), from: String(w.from ?? ''), device_name: String(w.device_name ?? ''), working: working ?? w.working === true, at: Number(w.at ?? 0) }
+  const out: WireWorking = { cid: String(w.cid ?? ''), from: String(w.from ?? ''), device_name: String(w.device_name ?? ''), working: working ?? w.working === true, at: Number(w.at ?? 0) }
+  // relay 0.31: what the run is doing; a frame without the two fields is plain working
+  if (w.state === 'working' || w.state === 'waiting') out.state = w.state
+  if (typeof w.detail === 'string' && w.detail) out.detail = w.detail.slice(0, DETAIL_CAP)
+  return out
 }
 
 function toConversation(value: unknown): WireConversation {
@@ -255,8 +332,27 @@ function toConversation(value: unknown): WireConversation {
   }
 }
 
+function toAttachments(value: unknown): WireAttachment[] {
+  if (!Array.isArray(value)) return []
+  const out: WireAttachment[] = []
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue
+    const a = item as Record<string, unknown>
+    const name = String(a.name ?? '')
+    if (!name) continue
+    const mime = String(a.mime ?? 'application/octet-stream')
+    const size = Math.max(0, Number(a.size ?? 0) || 0)
+    const rawSha = typeof a.sha256 === 'string' ? a.sha256.trim().toLowerCase() : ''
+    const att: WireAttachment = { name, mime, size }
+    if (/^[0-9a-f]{64}$/.test(rawSha)) att.sha256 = rawSha
+    out.push(att)
+  }
+  return out
+}
+
 function toMessage(value: unknown): WireMessage {
   const m = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>
+  const attachments = toAttachments(m.attachments)
   return {
     mid: String(m.mid ?? ''),
     cid: String(m.cid ?? ''),
@@ -266,6 +362,7 @@ function toMessage(value: unknown): WireMessage {
     role: m.role === 'assistant' ? 'assistant' : 'user',
     text: String(m.text ?? ''),
     truncated: m.truncated === true,
+    ...(attachments.length > 0 ? { attachments } : {}),
     created_at: Number(m.created_at ?? 0),
     deleted: m.deleted === true,
   }
@@ -275,10 +372,13 @@ function toMessage(value: unknown): WireMessage {
 
 /** One message of a dsh session the engine may sync: the person's prompt or the model's final text. */
 export interface SessionLine {
+  /** A revocable public check-in must still be eligible immediately before the relay write. */
+  authorized?: () => boolean
   /** The dsh message id: stable, so a line is pushed once. */
   id: string
   role: 'user' | 'assistant'
   text: string
+  attachments?: LocalMediaAttachment[]
   /** Unix epoch milliseconds. */
   at: number
 }
@@ -296,6 +396,7 @@ export interface RemoteLine {
   mid: string
   role: 'user' | 'assistant'
   text: string
+  attachments?: WireAttachment[]
   /** Unix epoch milliseconds (the relay's `created_at`, in ms). */
   at: number
   /** Local wall-clock milliseconds when this computer kept the row, so skewed device clocks still anchor subsequent local prompts. */
@@ -309,7 +410,8 @@ export interface SyncSessions {
   list(): Promise<SessionInfo[]>
   /** The session's human prompts and final assistant texts, in order; [] for a session that cannot be read. */
   lines(sessionId: string): Promise<SessionLine[]>
-  create(title: string): Promise<string>
+  /** Use the reserved identity: its account owner is durable before the host publishes it. */
+  create(title: string, sessionId: string): Promise<string>
   rename(sessionId: string, title: string): Promise<void>
   /**
    * A turn from another device, kept by the host for the transcript — in a store of its own,
@@ -322,7 +424,7 @@ export interface SyncSessions {
   /** Every kept turn dropped (C10: another account signed in). */
   forgetAll?(): Promise<void>
   /** Model-facing context for the session's next step (`agent.inject`): what the other devices said; never shown as the person's words. */
-  inject(sessionId: string, text: string): Promise<void>
+  inject(sessionId: string, text: string, isCurrent: () => boolean): Promise<void>
 }
 
 /**
@@ -394,6 +496,12 @@ export class RemoteStore {
     await rename(tmp, this.path)
   }
 
+  /** Drop only the remote transcript belonging to a cleared local session. */
+  clearSession(sessionId: string): void {
+    this.load()
+    if (this.lines.delete(sessionId)) this.saveSoon()
+  }
+
   /** Everything forgotten (C10: another account signed in; its turns are pulled afresh). */
   clear(): void {
     this.load()
@@ -421,7 +529,8 @@ export function meanwhileNote(lines: RemoteLine[]): string {
   const rows: string[] = []
   let size = 0
   for (const l of [...recent].reverse()) {
-    const row = `${l.role === 'user' ? 'Person' : 'Muse'}${l.deviceName ? ` (on ${l.deviceName})` : ''}: ${l.text}`
+    const attText = l.attachments?.length ? ` [Attachments: ${l.attachments.map((a) => a.name).join(', ')}]` : ''
+    const row = `${l.role === 'user' ? 'Person' : 'Muse'}${l.deviceName ? ` (on ${l.deviceName})` : ''}: ${l.text}${attText}`
     if (size + row.length > MAX_CHARS && rows.length > 0) break
     rows.unshift(row)
     size += row.length
@@ -448,6 +557,8 @@ export interface SyncState {
   accountId: string
   cursor: number
   enabled: boolean
+  /** Multi-device media/screenshot sync, default ON. */
+  mediaEnabled: boolean
   /** The session that is the main chat here: the account's one main conversation. */
   mainSession: string
   /** "Also sync side chats" (C9), per device, off by default: off → only the main conversation goes up and comes down. */
@@ -456,7 +567,7 @@ export interface SyncState {
   cids: Record<string, string>
   /** dsh session id → the account it was first pushed to or pulled from (C10); absent = never synced. */
   owners: Record<string, string>
-  /** dsh message id → the mid it was pushed as. */
+  /** Session-scoped local line key to uploaded mid; legacy bare message IDs remain readable. */
   mids: Record<string, string>
   /** session id → the title last pushed (or pulled: not pushed back). */
   titles: Record<string, string>
@@ -468,12 +579,30 @@ export interface SyncState {
   hidden: string[]
   /** Sessions whose conversation was deleted elsewhere: the browser half archives them (the host has no archive) and reports back. */
   toArchive: string[]
+  /** Permanently inaccessible local session IDs after an explicit relay tombstone. */
+  cleared: Record<string, string>
   /** 0.1.36 kept the other devices' chats as mirrors; a state that still has them is migrated (`migrate`). */
   mirrors?: Record<string, unknown>
 }
 
+/** Automatic subagents inherit clearing; an explicit saved fork is independent. */
+export function clearedDescendants(roots: readonly string[], headers: readonly { id: string; origin?: 'subagent' | undefined; parentSession?: string | undefined }[]): string[] {
+  const blocked = new Set(roots)
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const header of headers) {
+      if (header.origin === 'subagent' && header.parentSession && blocked.has(header.parentSession) && !blocked.has(header.id)) {
+        blocked.add(header.id)
+        changed = true
+      }
+    }
+  }
+  return [...blocked]
+}
+
 export function emptyState(): SyncState {
-  return { accountId: '', cursor: 0, enabled: true, mainSession: '', sideChats: false, cids: {}, owners: {}, mids: {}, titles: {}, conversations: {}, pulled: {}, hidden: [], toArchive: [] }
+  return { accountId: '', cursor: 0, enabled: true, mediaEnabled: true, mainSession: '', sideChats: false, cids: {}, owners: {}, mids: {}, titles: {}, conversations: {}, pulled: {}, hidden: [], toArchive: [], cleared: {} }
 }
 
 /**
@@ -485,7 +614,7 @@ export function emptyState(): SyncState {
  */
 export function migrate(state: SyncState | undefined): SyncState {
   if (!state) return emptyState()
-  const next: SyncState = { ...emptyState(), ...state, sideChats: state.sideChats === true, owners: { ...(state.owners ?? {}) } }
+  const next: SyncState = { ...emptyState(), ...state, mediaEnabled: state.mediaEnabled !== false, sideChats: state.sideChats === true, owners: { ...(state.owners ?? {}) }, cleared: { ...Object.fromEntries((state.toArchive ?? []).map((id) => [id, state.cids?.[id] ?? ''])), ...(state.cleared ?? {}) } }
   if ('mirrors' in next || !state.conversations) {
     delete next.mirrors
     next.cursor = 0
@@ -521,19 +650,26 @@ export interface SyncEngineOptions {
   deviceId(): string
   /** Sessions that are another device's tasks (`task.ts`) are not synced: they are that device's conversation. */
   isTaskSession?(sessionId: string): boolean
+  /** A chat the rooms ran for themselves (the feed's daily batch): the agent's workbench, never synced. */
+  isBatchSession?(sessionId: string): boolean
   load(): SyncState | undefined
   save(state: SyncState): Promise<void>
   /** The view changed: tell the browser half. */
+  onCleared?(sessionIds: string[]): Promise<void>
   onChange?(): void
   log?(level: 'info' | 'warn' | 'debug', text: string): void
   pushDelayMs?: number
   pullEveryMs?: number
   frameCoalesceMs?: number
+  /** The quietest gap between two step posts of one run (0.31); `STEP_GAP_MS` unless a test shortens it. */
+  stepGapMs?: number
 }
 
 /** What the browser half reads: Data controls, the chats column and the bubbles from elsewhere. */
 export interface SyncView {
   enabled: boolean
+  /** Multi-device media/screenshot sync, default ON. */
+  mediaEnabled: boolean
   /** "Also sync side chats" (C9), this device's setting. */
   sideChats: boolean
   available: boolean
@@ -552,6 +688,7 @@ export interface SyncView {
   hidden: string[]
   /** Sessions whose conversation was deleted elsewhere: to be archived by the browser half. */
   toArchive: string[]
+  cleared: string[]
 }
 
 /** Another device working on a conversation that lives in a session here (C9), for the browser half's line. */
@@ -560,6 +697,25 @@ export interface WorkingPresence {
   deviceName: string
   /** Unix epoch milliseconds. */
   at: number
+  /** What its run is doing (relay 0.31): `working` when the frame did not say. */
+  state: WorkingState
+  /** The step's own words; '' when the run gave none (an older device, or the model writing its answer). */
+  detail: string
+}
+
+/** The step a run here last told the relay, per session (0.31). */
+interface StepPost {
+  state: WorkingState
+  detail: string
+  /** `state\ndetail` as last posted; '' before the first post of the turn. */
+  sent: string
+  sentAt: number
+  timer: ReturnType<typeof setTimeout> | undefined
+}
+
+interface AccountScope {
+  epoch: number
+  accountId: string
 }
 
 export class SyncEngine {
@@ -574,6 +730,10 @@ export class SyncEngine {
   private readonly presence = new Map<string, boolean>()
   /** cid → the other device working on it (C9). */
   private readonly working = new Map<string, WorkingPresence>()
+  /** Sessions whose turn is running here (a `true` went or is going up): the ones whose steps are told (0.31). */
+  private readonly running = new Set<string>()
+  /** The step last told per running session (0.31). */
+  private readonly steps = new Map<string, StepPost>()
   private pulling: Promise<number> | undefined
   private pushing: Promise<void> | undefined
   private frameCursor = 0
@@ -583,6 +743,8 @@ export class SyncEngine {
   private rev = 0
   /** Signed in, as the host last said (`start` / `accountChanged` vs `signedOut`); decides whether another account's sessions are hidden (C10). */
   private signedIn = false
+  private accountEpoch = 0
+  private explicitlySignedOut = false
 
   constructor(private readonly options: SyncEngineOptions) {
     this.state = migrate(options.load())
@@ -594,23 +756,69 @@ export class SyncEngine {
 
   /** On, signed in, and the key not refused. */
   async active(): Promise<boolean> {
-    return this.state.enabled && !this.paused && Boolean(await this.options.token())
+    const scope = this.accountScope()
+    const token = await this.options.token()
+    return this.currentAccount(scope) && !this.explicitlySignedOut && this.state.enabled && !this.paused && Boolean(token)
+  }
+
+  private accountScope(): AccountScope {
+    return { epoch: this.accountEpoch, accountId: this.state.accountId }
+  }
+
+  private currentAccount(scope: AccountScope): boolean {
+    return scope.epoch === this.accountEpoch && scope.accountId === this.state.accountId
+  }
+
+  /** Old requests may finish, but may neither mutate nor send work for this identity. */
+  private invalidateAccountWork(): void {
+    this.accountEpoch += 1
+    this.pulling = undefined
+    this.pushing = undefined
+    if (this.pushTimer) clearTimeout(this.pushTimer)
+    if (this.frameTimer) clearTimeout(this.frameTimer)
+    this.pushTimer = undefined
+    this.frameTimer = undefined
+    this.frameCursor = 0
+    this.frameNeedsPull = false
+    this.dirty.clear()
+    this.presence.clear()
+    this.running.clear()
+    for (const sid of this.steps.keys()) this.forgetStep(sid)
+  }
+
+  /** An unavoidable late create stays with its initiating account, never ownerless in the new one. */
+  private async createForAccount(title: string, scope: AccountScope): Promise<string | undefined> {
+    const reservedId = `session-${randomUUID()}`
+    if (scope.accountId) this.state.owners[reservedId] = scope.accountId
+    // The host can publish a session before create resolves. Reserve its owner before
+    // that first side effect so another account cannot adopt or upload it in the gap.
+    await this.options.save(this.state)
+    if (!this.currentAccount(scope)) return undefined
+    const sessionId = await this.options.sessions.create(title, reservedId)
+    if (scope.accountId) this.state.owners[sessionId] = scope.accountId
+    else if (!this.currentAccount(scope)) this.state.cleared[sessionId] = ''
+    if (this.currentAccount(scope)) return sessionId
+    await this.save()
+    this.changed()
+    return undefined
   }
 
   view(): SyncView {
     return {
       enabled: this.state.enabled,
+      mediaEnabled: this.state.mediaEnabled,
       sideChats: this.state.sideChats,
       available: !this.paused && Boolean(this.state.accountId),
       paused: this.paused,
       cursor: this.state.cursor,
       relay: this.relayState,
       rev: this.rev,
-      mainSession: this.state.mainSession,
+      mainSession: this.isCleared(this.state.mainSession) ? '' : this.state.mainSession,
       sessions: Object.keys(this.state.cids).filter((sid) => this.owns(sid)),
       foreign: this.foreign(),
       hidden: [...this.state.hidden],
       toArchive: [...this.state.toArchive],
+      cleared: Object.keys(this.state.cleared),
     }
   }
 
@@ -623,7 +831,21 @@ export class SyncEngine {
    * Whether a session is the signed-in account's or nobody's yet (C10): what is shown, pushed
    * and dressed with the other devices' turns. Signed out, every session is.
    */
+  /** Automatic child sessions inherit a cleared parent's access rule, even after disposal. */
+  async clearDerivedSessions(ids: string[]): Promise<void> {
+    const fresh = ids.filter((id) => !this.isCleared(id))
+    if (fresh.length === 0) return
+    for (const id of fresh) this.state.cleared[id] = ''
+    await this.options.save(this.state)
+    this.changed()
+  }
+
+  isCleared(sessionId: string): boolean {
+    return Object.hasOwn(this.state.cleared, sessionId)
+  }
+
   owns(sessionId: string): boolean {
+    if (this.isCleared(sessionId)) return false
     if (!this.signedIn || !this.state.accountId) return true
     const owner = this.state.owners[sessionId]
     return !owner || owner === this.state.accountId
@@ -644,12 +866,16 @@ export class SyncEngine {
 
   start(): void {
     this.signedIn = true
+    this.explicitlySignedOut = false
+    const scope = this.accountScope()
     this.pullTimer ??= setInterval(() => void this.pullQuietly(), this.options.pullEveryMs ?? PULL_EVERY_MS)
     // pull first: the relay's history reaches the sessions here before ours goes up
-    void this.pullQuietly().then(() => this.pushAllSoon())
+    void this.pullQuietly().then(() => { if (this.currentAccount(scope)) this.pushAllSoon() })
   }
 
   stop(): void {
+    this.invalidateAccountWork()
+    this.explicitlySignedOut = true
     if (this.pullTimer) clearInterval(this.pullTimer)
     this.pullTimer = undefined
     if (this.pushTimer) clearTimeout(this.pushTimer)
@@ -658,6 +884,8 @@ export class SyncEngine {
     this.frameTimer = undefined
     if (this.workingTimer) clearTimeout(this.workingTimer)
     this.workingTimer = undefined
+    for (const sid of this.steps.keys()) this.forgetStep(sid)
+    this.running.clear()
   }
 
   /**
@@ -666,31 +894,45 @@ export class SyncEngine {
    * account's mapping is kept — and whatever this does to the view is told. The same
    * account again (or a first sign-in) changes nothing but the pull that follows.
    */
-  async accountChanged(accountId: string): Promise<void> {
+  async accountChanged(accountId: string, resume = true): Promise<void> {
+    this.invalidateAccountWork()
     this.paused = false
     this.signedIn = true
+    this.explicitlySignedOut = !resume
     // a different account than the one this device last synced with (the first sign-in ever is not a switch)
     const changed = Boolean(accountId) && Boolean(this.state.accountId) && accountId !== this.state.accountId
     if (changed) {
       this.state = forAccount(this.state, accountId)
+      const scope = this.accountScope()
       this.working.clear()
       this.presence.clear()
       this.relayState = null
       await this.options.sessions.forgetAll?.().catch(() => undefined)
+      if (!this.currentAccount(scope)) return
       await this.save()
+      if (!this.currentAccount(scope)) return
       this.log('info', 'nanomuse sync: another account signed in; its conversations are pulled afresh, the last account’s stay hidden')
     } else if (accountId && !this.state.accountId) {
       this.state.accountId = accountId
+      const scope = this.accountScope()
       await this.save()
+      if (!this.currentAccount(scope)) return
     }
     if (changed) this.changed()
+    if (!resume) return
     // the pull from zero follows, on its own tick, so the reset state is what a caller sees first
-    const timer = setTimeout(() => void this.pullQuietly().then(() => this.pushAllSoon()), 0)
+    const scope = this.accountScope()
+    const timer = setTimeout(() => {
+      if (!this.currentAccount(scope)) return
+      void this.pullQuietly().then(() => { if (this.currentAccount(scope)) this.pushAllSoon() })
+    }, 0)
     timer.unref?.()
   }
 
   /** A sign-out: nothing is dropped (the account is remembered, so a different one next is known); every local chat shows. */
   signedOut(): void {
+    this.invalidateAccountWork()
+    this.explicitlySignedOut = true
     this.paused = false
     this.signedIn = false
     this.relayState = null
@@ -707,7 +949,11 @@ export class SyncEngine {
    * account cannot become the main chat (C10).
    */
   async setMain(sessionId: string): Promise<string> {
+    const scope = this.accountScope()
     const current = this.state.mainSession
+    // A clear is still saving or creating the replacement. A sidebar refresh must
+    // not adopt an unrelated side chat as the account's main conversation.
+    if (current && this.isCleared(current)) return ''
     if (!sessionId || current === sessionId) return current
     if (!this.owns(sessionId)) return current
     if (current && this.holdsMain(current)) return current
@@ -721,6 +967,7 @@ export class SyncEngine {
       delete this.state.titles[sessionId]
     }
     await this.save()
+    if (!this.currentAccount(scope)) return this.state.mainSession
     this.dirty.add(sessionId)
     this.pushSoon(200)
     this.changed()
@@ -748,11 +995,16 @@ export class SyncEngine {
   // ---- the switch ---------------------------------------------------------------------------
 
   async setEnabled(enabled: boolean): Promise<SyncView> {
+    const scope = this.accountScope()
     const token = await this.options.token()
-    if (token) {
+    if (!this.currentAccount(scope)) return this.view()
+    if (token && !this.explicitlySignedOut) {
       try {
-        this.relayState = await this.options.relay.setEnabled(token, enabled)
+        const state = await this.options.relay.setEnabled(token, enabled)
+        if (!this.currentAccount(scope)) return this.view()
+        this.relayState = state
       } catch (error: unknown) {
+        if (!this.currentAccount(scope)) return this.view()
         this.noteError(error)
         throw error
       }
@@ -763,12 +1015,44 @@ export class SyncEngine {
       // on again: this device's conversations go up in full — the signed-in account's and the
       // ownerless; another account's lines keep their ids (its relay store was not emptied, C10)
       const keep = new Set<string>()
-      for (const sid of this.foreign()) for (const line of await this.options.sessions.lines(sid).catch(() => [] as SessionLine[])) keep.add(line.id)
+      for (const sid of this.foreign()) {
+        const lines = await this.options.sessions.lines(sid).catch(() => [] as SessionLine[])
+        if (!this.currentAccount(scope)) return this.view()
+        for (const line of lines) {
+          keep.add(line.id) // Preserve mappings written by earlier versions.
+          keep.add(lineKey(sid, line.id))
+        }
+      }
       this.state.titles = Object.fromEntries(Object.entries(this.state.titles).filter(([sid]) => !this.owns(sid)))
       this.state.mids = Object.fromEntries(Object.entries(this.state.mids).filter(([id]) => keep.has(id)))
     }
     await this.save()
-    if (enabled) void this.pullQuietly().then(() => this.pushAllSoon())
+    if (!this.currentAccount(scope)) return this.view()
+    if (enabled) void this.pullQuietly().then(() => { if (this.currentAccount(scope)) this.pushAllSoon() })
+    this.changed()
+    return this.view()
+  }
+
+  async setMediaEnabled(on: boolean): Promise<SyncView> {
+    const scope = this.accountScope()
+    const token = await this.options.token()
+    if (!this.currentAccount(scope)) return this.view()
+    if (token && !this.explicitlySignedOut) {
+      try {
+        const state = await this.options.relay.setMediaEnabled(token, on)
+        if (!this.currentAccount(scope)) return this.view()
+        this.relayState = state
+        this.state.mediaEnabled = state.media_enabled
+      } catch (error: unknown) {
+        if (!this.currentAccount(scope)) return this.view()
+        this.noteError(error)
+        throw error
+      }
+    } else {
+      this.state.mediaEnabled = on
+    }
+    await this.save()
+    if (!this.currentAccount(scope)) return this.view()
     this.changed()
     return this.view()
   }
@@ -780,22 +1064,33 @@ export class SyncEngine {
    * up and coming down; what was synced stays where it is.
    */
   async setSideChats(on: boolean): Promise<SyncView> {
+    const scope = this.accountScope()
     if (on === this.state.sideChats) return this.view()
     this.state.sideChats = on
     await this.save()
-    if (on) void this.pullTail().then(() => this.pushAllSoon())
+    if (!this.currentAccount(scope)) return this.view()
+    if (on) void this.pullTail().then(() => { if (this.currentAccount(scope)) this.pushAllSoon() })
     this.changed()
     return this.view()
   }
 
   async relayStatus(): Promise<SyncRelayState | null> {
+    const scope = this.accountScope()
     const token = await this.options.token()
-    if (!token) return (this.relayState = null)
+    if (!this.currentAccount(scope)) return this.relayState
+    if (!token || this.explicitlySignedOut) return (this.relayState = null)
     try {
-      this.relayState = await this.options.relay.state(token)
+      const state = await this.options.relay.state(token)
+      if (!this.currentAccount(scope)) return this.relayState
+      this.relayState = state
+      if (this.state.mediaEnabled !== state.media_enabled) {
+        this.state.mediaEnabled = state.media_enabled
+        await this.save()
+      }
       for (const w of this.relayState.working) this.noteWorking(w, false)
       this.expireWorking()
     } catch (error: unknown) {
+      if (!this.currentAccount(scope)) return this.relayState
       this.noteError(error)
     }
     return this.relayState
@@ -820,17 +1115,37 @@ export class SyncEngine {
   private noteWorking(w: WireWorking, tell: boolean): boolean {
     if (!w.cid || w.from === this.options.deviceId()) return false
     const at = w.at * 1000
-    if (!w.working || Date.now() - at >= WORKING_TTL_MS) return this.working.delete(w.cid)
+    if (!w.working || Date.now() - at >= WORKING_TTL_MS) {
+      // an end frame takes away only the line its own device put up, and only when it is
+      // not older than the line: a late end of an earlier turn must not cut a newer one
+      const known = this.working.get(w.cid)
+      if (!known || known.from !== w.from || known.at > at) return false
+      return this.working.delete(w.cid)
+    }
+    const state: WorkingState = w.state ?? 'working'
+    const detail = w.detail ?? ''
     const known = this.working.get(w.cid)
-    if (known && known.from === w.from && known.at >= at) return false
-    this.working.set(w.cid, { from: w.from, deviceName: w.device_name, at })
-    // the line goes away by itself 10 minutes after the last `at`
+    // the relay's clock is in seconds: two steps within one second are not the same frame
+    if (known && known.from === w.from && (known.at > at || (known.at === at && known.state === state && known.detail === detail))) return false
+    this.working.set(w.cid, { from: w.from, deviceName: w.device_name, at, state, detail })
+    this.armWorkingTimer()
+    return tell
+  }
+
+  /** Each line goes away by itself 10 minutes after its last `at`: the one timer is set for
+   * the earliest of them, and re-armed for the next when it fires, so a line of one
+   * conversation is not kept up by a later frame of another. */
+  private armWorkingTimer(): void {
     if (this.workingTimer) clearTimeout(this.workingTimer)
+    this.workingTimer = undefined
+    let earliest = Infinity
+    for (const w of this.working.values()) earliest = Math.min(earliest, w.at)
+    if (earliest === Infinity) return
     this.workingTimer = setTimeout(() => {
       this.workingTimer = undefined
       if (this.expireWorking()) this.changed()
-    }, Math.max(0, at + WORKING_TTL_MS - Date.now()) + 50)
-    return tell
+      this.armWorkingTimer()
+    }, Math.max(0, earliest + WORKING_TTL_MS - Date.now()) + 50)
   }
 
   private expireWorking(): boolean {
@@ -855,15 +1170,20 @@ export class SyncEngine {
 
   /** "Delete synced conversations": the relay's store emptied; what it knew is forgotten here, the sessions stay. */
   async deleteRemote(): Promise<SyncView> {
+    const scope = this.accountScope()
     const token = await this.options.token()
+    if (!this.currentAccount(scope) || this.explicitlySignedOut) return this.view()
     if (token) {
-      this.relayState = await this.options.relay.wipe(token)
+      const state = await this.options.relay.wipe(token)
+      if (!this.currentAccount(scope)) return this.view()
+      this.relayState = state
       this.state.cursor = this.relayState.cursor
     }
     this.state.conversations = {}
     this.state.mids = {}
     this.state.titles = {}
     await this.save()
+    if (!this.currentAccount(scope)) return this.view()
     this.changed()
     return this.view()
   }
@@ -875,6 +1195,8 @@ export class SyncEngine {
     if (!this.syncs(sessionId)) return
     this.dirty.add(sessionId)
     this.presence.set(sessionId, true)
+    this.running.add(sessionId)
+    this.forgetStep(sessionId)
     this.pushSoon(Math.min(SEND_DELAY_MS, this.options.pushDelayMs ?? PUSH_DELAY_MS))
     // a new prompt here is a new anchor for the other devices' bubbles: the browser half re-reads them
     if (this.kept(sessionId)) this.changed()
@@ -885,19 +1207,78 @@ export class SyncEngine {
     return Object.values(this.state.pulled).includes(sessionId)
   }
 
-  /** Whether a session's turns go up: not another device's task, not another account's (C10), and a side chat only when the switch is on (C9). */
+  /** Whether a session's turns go up: not another device's task, not a batch of the rooms', not another account's (C10), and a side chat only when the switch is on (C9). */
   private syncs(sessionId: string): boolean {
     if (this.options.isTaskSession?.(sessionId)) return false
+    if (this.options.isBatchSession?.(sessionId)) return false
     if (!this.owns(sessionId)) return false
     return this.state.sideChats || sessionId === this.state.mainSession
   }
 
+  publicLineReady(sessionId: string): void {
+    if (sessionId !== this.state.mainSession || !this.syncs(sessionId)) return
+    this.dirty.add(sessionId)
+    this.pushSoon(this.options.pushDelayMs ?? PUSH_DELAY_MS)
+  }
+
   /** A turn ended in a session here: the model's final text goes up after the debounce. */
   turnEnded(sessionId: string): void {
+    this.running.delete(sessionId)
+    this.forgetStep(sessionId)
     if (!this.syncs(sessionId)) return
     this.dirty.add(sessionId)
     this.presence.set(sessionId, false)
     this.pushSoon(this.options.pushDelayMs ?? PUSH_DELAY_MS)
+  }
+
+  /**
+   * The run's step moved (0.31): the other devices hear what it is doing — `working` with
+   * the step's words (a tool call), `working` with none (the model writing), `waiting`
+   * while a card holds the run for the person. Only for a turn running here in a synced
+   * session; at most one post per `STEP_GAP_MS` per session, the latest change going when
+   * the gap ends; the same state and words twice are told once. Best-effort, like the
+   * start and the end.
+   */
+  step(sessionId: string, state: WorkingState, detail: string): void {
+    if (!this.running.has(sessionId) || !this.syncs(sessionId)) return
+    const words = detail.replace(/\s+/g, ' ').trim().slice(0, DETAIL_CAP)
+    const post = this.steps.get(sessionId) ?? { state, detail: words, sent: '', sentAt: 0, timer: undefined }
+    post.state = state
+    post.detail = words
+    this.steps.set(sessionId, post)
+    if (post.sent === `${state}\n${words}`) return
+    const wait = post.sentAt + (this.options.stepGapMs ?? STEP_GAP_MS) - Date.now()
+    if (wait > 0) {
+      if (!post.timer) {
+        post.timer = setTimeout(() => {
+          post.timer = undefined
+          this.postStep(sessionId)
+        }, wait)
+      }
+      return
+    }
+    this.postStep(sessionId)
+  }
+
+  private postStep(sessionId: string): void {
+    const scope = this.accountScope()
+    const post = this.steps.get(sessionId)
+    const cid = this.state.cids[sessionId]
+    if (!post || !cid || !this.running.has(sessionId)) return
+    const key = `${post.state}\n${post.detail}`
+    if (post.sent === key) return
+    post.sent = key
+    post.sentAt = Date.now()
+    void this.options
+      .token()
+      .then((token) => (token && this.currentAccount(scope) && !this.explicitlySignedOut ? this.options.relay.working(token, this.options.deviceId(), cid, true, { state: post.state, detail: post.detail }) : undefined))
+      .catch(() => undefined)
+  }
+
+  private forgetStep(sessionId: string): void {
+    const post = this.steps.get(sessionId)
+    if (post?.timer) clearTimeout(post.timer)
+    this.steps.delete(sessionId)
   }
 
   sessionRenamed(sessionId: string): void {
@@ -923,8 +1304,10 @@ export class SyncEngine {
   }
 
   private drainFramePull(): void {
+    const scope = this.accountScope()
     if (this.pulling) {
-      void this.pulling.finally(() => {
+      void this.pulling.catch(() => 0).then(() => {
+        if (!this.currentAccount(scope)) return
         if (this.frameNeedsPull || this.frameCursor > this.state.cursor) {
           this.frameNeedsPull = false
           void this.pull().catch(() => 0)
@@ -948,9 +1331,11 @@ export class SyncEngine {
 
   /** Every session that is not a task: on start and when the switch goes on. */
   private pushAllSoon(): void {
+    const scope = this.accountScope()
     void this.options.sessions
       .list()
       .then((sessions) => {
+        if (!this.currentAccount(scope) || this.explicitlySignedOut) return
         for (const s of sessions) if (!s.blank && this.syncs(s.id)) this.dirty.add(s.id)
         this.pushSoon(this.options.pushDelayMs ?? PUSH_DELAY_MS)
       })
@@ -959,9 +1344,12 @@ export class SyncEngine {
 
   /** The dirty sessions' new lines to the relay, oldest session first, one POST of up to 200 messages at a time; one push at a time. */
   push(): Promise<void> {
+    const scope = this.accountScope()
     const run = (): Promise<void> => {
-      const p = this.pushNow()
+      if (!this.currentAccount(scope)) return Promise.resolve()
+      const p = this.pushNow(scope)
         .catch((error: unknown) => {
+          if (!this.currentAccount(scope)) return
           this.noteError(error)
           throw error
         })
@@ -974,15 +1362,36 @@ export class SyncEngine {
     return this.pushing ? this.pushing.then(run, run) : run()
   }
 
-  private async pushNow(): Promise<void> {
-    if (!(await this.active())) return
+  private async pushNow(scope: AccountScope): Promise<void> {
+    if (!(await this.active()) || !this.currentAccount(scope)) return
     const token = await this.options.token()
-    if (!token) return
+    if (!token || !this.currentAccount(scope)) return
     const device = this.options.deviceId()
     const sessions = new Map((await this.options.sessions.list()).map((s) => [s.id, s]))
+    if (!this.currentAccount(scope)) return
     // oldest first: a history going up in full arrives in the order it was lived
     const ids = [...this.dirty].sort((a, b) => (sessions.get(a)?.createdAt ?? 0) - (sessions.get(b)?.createdAt ?? 0))
     this.dirty.clear()
+    try {
+      await this.pushRounds(token, device, sessions, ids, scope)
+    } finally {
+      // what a failed round (the network, the relay) did not take stays dirty for the next push
+      if (this.currentAccount(scope)) for (const sid of ids) this.dirty.add(sid)
+    }
+    if (!this.currentAccount(scope)) return
+    if (ids.length > 0) {
+      // a very long history: the rest goes after the next debounce
+      this.pushSoon(this.options.pushDelayMs ?? PUSH_DELAY_MS)
+    }
+    // our rows come back on the next pull (known by device, no change) and the cursor catches up
+    void this.pullQuietly()
+  }
+
+  /** The rounds of one push; `ids` is left holding the sessions that still have lines to send. */
+  private async pushRounds(token: string, device: string, sessions: Map<string, SessionInfo>, ids: string[], scope: AccountScope): Promise<void> {
+    // a round the relay refused as too large (413) is tried again with half the messages; a single
+    // message it refuses is marked refused and not sent again
+    let batch = MAX_POST_MESSAGES
     for (let round = 0; round < 50 && ids.length > 0; round++) {
       const conversations: Record<string, unknown>[] = []
       const messages: Record<string, unknown>[] = []
@@ -1000,18 +1409,28 @@ export class SyncEngine {
           conversations.push({ cid, kind: sessionId === this.state.mainSession ? 'main' : 'side', title, created_at: Math.floor(info.createdAt / 1000), updated_at: Math.floor(info.updatedAt / 1000) })
         }
         const lines = await this.options.sessions.lines(sessionId)
+        if (!this.currentAccount(scope)) return
+        if (this.isCleared(sessionId)) {
+          const index = conversations.findIndex((c) => c.cid === cid)
+          if (index >= 0) conversations.splice(index, 1)
+          continue
+        }
         for (const line of lines) {
-          if (this.state.mids[line.id]) continue
-          if (messages.length >= MAX_POST_MESSAGES) {
+          if (line.authorized && !line.authorized()) continue
+          if (this.state.mids[lineKey(sessionId, line.id)] || this.state.mids[line.id]) continue
+          if (messages.length >= batch) {
             again.add(sessionId)
             break
           }
-          const mid = randomUUID()
-          messages.push({ mid, cid, role: line.role, text: line.text, created_at: Math.floor(line.at / 1000) })
+          const mid = deriveMid(device, sessionId, line.id)
+          const attachments = await this.prepareAttachments(token, line.attachments)
+          const wire: Record<string, unknown> = { mid, cid, role: line.role, text: line.text, created_at: Math.floor(line.at / 1000) }
+          if (attachments.length > 0) wire.attachments = attachments
+          messages.push(wire)
           pending.push({ sessionId, line, mid })
         }
         touched.push(sessionId)
-        if (messages.length >= MAX_POST_MESSAGES) break
+        if (messages.length >= batch) break
       }
       if (conversations.length === 0 && messages.length === 0) {
         // nothing new in these sessions: they are done, not dirty again
@@ -1019,9 +1438,37 @@ export class SyncEngine {
         ids.splice(0, ids.length, ...ids.filter((sid) => again.has(sid)))
         break
       }
-      const out = await this.options.relay.push(token, device, conversations, messages)
-      // the relay took the round: an ownerless session is the signed-in account's from now on (C10)
+      // The relay may accept this round even if its response is lost. Persist its
+      // conversation mapping and account ownership before sending, including retries.
       for (const sid of touched) this.adopt(sid)
+      await this.options.save(this.state)
+      if (!this.currentAccount(scope)) return
+      // A concurrent pull may have cleared a session while its log/save was awaited.
+      const clearedCids = new Set(Object.values(this.state.cleared))
+      for (let i = conversations.length - 1; i >= 0; i--) if (clearedCids.has(String(conversations[i]!.cid))) conversations.splice(i, 1)
+      for (let i = messages.length - 1; i >= 0; i--) if (clearedCids.has(String(messages[i]!.cid))) messages.splice(i, 1)
+      for (let i = pending.length - 1; i >= 0; i--) if (this.isCleared(pending[i]!.sessionId)) pending.splice(i, 1)
+      const revoked = new Set(pending.filter(p => p.line.authorized && !p.line.authorized()).map(p => p.mid))
+      for (let i = messages.length - 1; i >= 0; i--) if (revoked.has(String(messages[i]!.mid))) messages.splice(i, 1)
+      for (let i = pending.length - 1; i >= 0; i--) if (revoked.has(pending[i]!.mid)) pending.splice(i, 1)
+      if (conversations.length === 0 && messages.length === 0) break
+      let out: PushResult
+      try {
+        out = await this.options.relay.push(token, device, conversations, messages)
+      } catch (error: unknown) {
+        if (!this.currentAccount(scope)) return
+        if (!(error instanceof RelayError) || error.status !== 413) throw error
+        if (messages.length > 1) {
+          batch = Math.max(1, Math.floor(messages.length / 2))
+          continue
+        }
+        for (const p of pending) this.state.mids[lineKey(p.sessionId, p.line.id)] = `refused:${error.code || 'too_large'}`
+        await this.save()
+        if (!this.currentAccount(scope)) return
+        this.log('warn', `nanomuse sync: a message the relay refused as too large stays on this device (${error.code})`)
+        continue
+      }
+      if (!this.currentAccount(scope)) return
       const redirect = new Map<string, string>()
       for (const r of out.rejected) if (r.reason === 'main_exists' && r.cid && r.cid_main) redirect.set(r.cid, r.cid_main)
       if (redirect.size > 0) {
@@ -1041,7 +1488,7 @@ export class SyncEngine {
       for (const p of pending) {
         if (redirected.has(p.mid)) continue
         // a refused row stays refused: it is not sent again and again
-        this.state.mids[p.line.id] = refused.has(p.mid) ? `refused:${refused.get(p.mid)}` : p.mid
+        this.state.mids[lineKey(p.sessionId, p.line.id)] = refused.has(p.mid) ? `refused:${refused.get(p.mid)}` : p.mid
       }
       for (const c of conversations) {
         if (out.rejected.some((r) => r.cid === c.cid)) continue
@@ -1057,17 +1504,37 @@ export class SyncEngine {
         }
       }
       await this.save()
+      if (!this.currentAccount(scope)) return
       // the turn's start or end told once the words are up (C9)
       for (const sid of touched) if (!again.has(sid)) this.tellWorking(token, sid)
       ids.splice(0, ids.length, ...ids.filter((sid) => again.has(sid)))
     }
-    if (ids.length > 0) {
-      // a very long history: the rest goes after the next debounce
-      for (const sid of ids) this.dirty.add(sid)
-      this.pushSoon(this.options.pushDelayMs ?? PUSH_DELAY_MS)
+  }
+
+  private async prepareAttachments(token: string, list: LocalMediaAttachment[] | undefined): Promise<WireAttachment[]> {
+    if (!list?.length) return []
+    const out: WireAttachment[] = []
+    const MAX_BYTES = 16 * 1024 * 1024
+    for (const item of list.slice(0, 8)) {
+      const mime = (item.mime || 'application/octet-stream').split(';')[0]!.trim().toLowerCase()
+      const wire: WireAttachment = { name: item.name || 'media', mime, size: Math.max(0, item.size ?? 0) }
+      if (this.state.mediaEnabled && (mime.startsWith('image/') || mime.startsWith('audio/') || mime.startsWith('video/'))) {
+        try {
+          const data = await item.read()
+          if (data && data.length > 0 && data.length <= MAX_BYTES) {
+            wire.size = data.length
+            const sha256 = createHash('sha256').update(data).digest('hex')
+            const ok = (await this.options.relay.hasBlob(token, sha256).catch(() => false))
+              || (await this.options.relay.putBlob(token, sha256, mime, data).catch(() => false))
+            if (ok) wire.sha256 = sha256
+          }
+        } catch {
+          // media upload is best-effort; never block text sync
+        }
+      }
+      out.push(wire)
     }
-    // our rows come back on the next pull (known by device, no change) and the cursor catches up
-    void this.pullQuietly()
+    return out
   }
 
   private cidFor(sessionId: string): string {
@@ -1089,9 +1556,12 @@ export class SyncEngine {
 
   /** What the other devices pushed since our cursor, applied in order; how many rows. One at a time. */
   pull(tail = false): Promise<number> {
+    const scope = this.accountScope()
     const run = (): Promise<number> => {
-      const p = this.pullNow(tail)
+      if (!this.currentAccount(scope)) return Promise.resolve(0)
+      const p = this.pullNow(tail, scope)
         .catch((error: unknown) => {
+          if (!this.currentAccount(scope)) return 0
           this.noteError(error)
           throw error
         })
@@ -1109,36 +1579,51 @@ export class SyncEngine {
     return this.pull(true).catch(() => 0)
   }
 
-  private async pullNow(tail: boolean): Promise<number> {
-    if (!(await this.active())) return 0
+  private async pullNow(tail: boolean, scope: AccountScope): Promise<number> {
+    if (!(await this.active()) || !this.currentAccount(scope)) return 0
     const token = await this.options.token()
-    if (!token) return 0
+    if (!token || !this.currentAccount(scope)) return 0
     let applied = 0
     // what the other devices added to conversations living in sessions here: context for the model, per session
     const notes = new Map<string, RemoteLine[]>()
-    const scope = this.state.sideChats ? 'all' : 'main'
+    const queryScope = this.state.sideChats ? 'all' : 'main'
     for (let page = 0; page < 50; page++) {
       // the first pull after sign-in asks for the newest 300 of the scope (C9): the chat shows before the history
       const since = tail ? 0 : this.state.cursor
-      const out = await this.options.relay.changes(token, since, PAGE, scope, since === 0 ? TAIL : 0)
+      const out = await this.options.relay.changes(token, since, PAGE, queryScope, since === 0 ? TAIL : 0)
+      if (!this.currentAccount(scope)) return 0
       // The page's conversations first, then its messages, each in seq order: a rename puts
       // a conversation's seq above its messages, and the relay sends every message's
       // conversation along with the page so none of them is an orphan.
       for (const c of [...out.conversations].sort((a, b) => a.seq - b.seq)) {
-        await this.applyConversation(c)
+        await this.applyConversation(c, scope)
+        if (!this.currentAccount(scope)) return 0
         applied += 1
       }
       for (const m of [...out.messages].sort((a, b) => a.seq - b.seq)) {
-        await this.applyMessage(m, notes)
+        await this.applyMessage(m, notes, scope)
+        if (!this.currentAccount(scope)) return 0
         applied += 1
       }
-      this.state.cursor = Math.max(this.state.cursor, out.cursor)
-      await this.save()
+      const cursor = this.state.cursor
+      this.state.cursor = Math.max(cursor, out.cursor)
+      try {
+        await this.options.save(this.state)
+      } catch (error) {
+        if (!this.currentAccount(scope)) return 0
+        this.state.cursor = cursor
+        throw error
+      }
+      if (!this.currentAccount(scope)) return 0
       if (!out.more || tail) break
     }
     this.lastError = ''
     for (const [sessionId, lines] of notes) {
-      await this.options.sessions.inject(sessionId, meanwhileNote(lines)).catch((error: unknown) => this.log('warn', `nanomuse sync: context not injected: ${message(error)}`))
+      if (this.isCleared(sessionId)) continue
+      await this.options.sessions.inject(sessionId, meanwhileNote(lines), () => this.currentAccount(scope) && !this.isCleared(sessionId)).catch((error: unknown) => {
+        if (this.currentAccount(scope)) this.log('warn', `nanomuse sync: context not injected: ${message(error)}`)
+      })
+      if (!this.currentAccount(scope)) return 0
     }
     if (applied > 0) {
       this.log('info', `nanomuse sync: ${applied} change(s) from the account’s other devices`)
@@ -1147,15 +1632,41 @@ export class SyncEngine {
     return applied
   }
 
-  private async applyConversation(c: WireConversation): Promise<void> {
+  private async applyConversation(c: WireConversation, scope: AccountScope): Promise<void> {
     let sessionId = this.sessionOf(c.cid)
     if (c.deleted) {
+      const ids = new Set([
+        ...Object.entries(this.state.cids).filter(([, cid]) => cid === c.cid).map(([id]) => id),
+        ...Object.entries(this.state.cleared).filter(([, cid]) => cid === c.cid).map(([id]) => id),
+      ])
+      const replaceMain = ids.has(this.state.mainSession)
       delete this.state.conversations[c.cid]
-      if (sessionId) {
-        // the harness has no delete: the session stops syncing under that id, and the chats column archives it
-        delete this.state.cids[sessionId]
-        delete this.state.titles[sessionId]
-        if (sessionId !== this.state.mainSession && !this.state.toArchive.includes(sessionId)) this.state.toArchive.push(sessionId)
+      for (const id of ids) {
+        this.state.cleared[id] = c.cid
+        delete this.state.cids[id]
+        delete this.state.titles[id]
+        this.dirty.delete(id)
+        this.running.delete(id)
+        this.presence.delete(id)
+        this.forgetStep(id)
+        if (!this.state.toArchive.includes(id)) this.state.toArchive.push(id)
+      }
+      // Do not acknowledge a tombstone or advance the cursor until it is durable.
+      // On failure the IDs remain blocked in memory and the same page is retried.
+      this.changed()
+      let failure: unknown
+      try { await this.options.save(this.state) } catch (error) { failure = error }
+      if (!this.currentAccount(scope)) return
+      // Revoke current access and stop work even when the disk is temporarily full.
+      try { await this.options.onCleared?.([...ids]) } catch (error) { failure ??= error }
+      if (!this.currentAccount(scope)) return
+      if (failure) throw failure
+      if (replaceMain) {
+        const replacement = await this.createForAccount('Main chat', scope)
+        if (!replacement || !this.currentAccount(scope)) return
+        this.state.mainSession = replacement
+        this.adopt(replacement)
+        await this.options.save(this.state)
       }
       return
     }
@@ -1187,11 +1698,13 @@ export class SyncEngine {
         // one thread (C8): a conversation from elsewhere is a chat here from the moment it is known
         const title = c.title || (c.kind === 'main' ? 'Main chat' : 'New chat')
         try {
-          sessionId = await this.options.sessions.create(title)
+          sessionId = await this.createForAccount(title, scope)
         } catch (error: unknown) {
+          if (!this.currentAccount(scope)) return
           this.log('warn', `nanomuse sync: no session for a synced conversation: ${message(error)}`)
           return
         }
+        if (!sessionId || !this.currentAccount(scope)) return
         this.state.cids[sessionId] = c.cid
         this.adopt(sessionId)
         this.state.titles[sessionId] = title
@@ -1206,7 +1719,7 @@ export class SyncEngine {
     }
   }
 
-  private async applyMessage(m: WireMessage, notes: Map<string, RemoteLine[]>): Promise<void> {
+  private async applyMessage(m: WireMessage, notes: Map<string, RemoteLine[]>, scope: AccountScope): Promise<void> {
     if (m.deleted) {
       const kept = this.state.pulled[m.mid]
       if (kept) {
@@ -1218,18 +1731,35 @@ export class SyncEngine {
     // once is enough: a row kept here already, or our own words coming back
     if (this.state.pulled[m.mid]) return
     if (m.device === this.options.deviceId()) return
-    // side chats off (C9): a side chat's rows stay where they were written
-    if (!this.state.sideChats && this.state.conversations[m.cid]?.kind !== 'main') return
-    // the reply arrived: the other device is not working on it any more
-    if (m.role === 'assistant') this.working.delete(m.cid)
     const sessionId = this.sessionOf(m.cid)
+    // side chats off (C9): an explicitly side conversation stays where it was written. If
+    // its cached metadata was cleared, the existing mapping still proves that this is the
+    // main conversation; do not advance the cursor past its final reply.
+    const kind = this.state.conversations[m.cid]?.kind
+    if (!this.state.sideChats && (kind === 'side' || (kind !== 'main' && sessionId !== this.state.mainSession))) return
+    // the reply arrived: its device is not working on it any more — another device's reply
+    // must not take away a line that is still someone else's
+    if (m.role === 'assistant') {
+      const known = this.working.get(m.cid)
+      if (known?.from === m.device) this.working.delete(m.cid)
+    }
     if (!sessionId) return
-    const line: RemoteLine = { mid: m.mid, role: m.role, text: m.text, at: m.created_at * 1000, device: m.device, deviceName: m.device_name }
+    const line: RemoteLine = {
+      mid: m.mid,
+      role: m.role,
+      text: m.text,
+      ...(m.attachments?.length ? { attachments: m.attachments } : {}),
+      at: m.created_at * 1000,
+      device: m.device,
+      deviceName: m.device_name,
+    }
     try {
       await this.options.sessions.keep(sessionId, line)
+      if (!this.currentAccount(scope)) return
       this.state.pulled[m.mid] = sessionId
       notes.set(sessionId, [...(notes.get(sessionId) ?? []), line])
     } catch (error: unknown) {
+      if (!this.currentAccount(scope)) return
       this.log('warn', `nanomuse sync: a turn from ${m.device_name || 'another device'} did not reach its chat: ${message(error)}`)
     }
   }

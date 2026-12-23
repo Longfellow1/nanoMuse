@@ -1,5 +1,8 @@
 package com.openminis.app.ui.chat
 
+// nanoMuse: equipment rows reuse the file mention picker.
+import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Smartphone
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
@@ -24,6 +27,9 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.verticalDrag
 import androidx.compose.ui.input.pointer.pointerInput
+// nanoMuse: preserve transcript-reading intent across streamed content and layout changes.
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import io.github.nanomuse.chat.ChatScrollFollowConnection
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
@@ -56,6 +62,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.zIndex
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -112,6 +119,7 @@ import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.OpenInFull // nanoMuse
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronLeft
@@ -312,15 +320,6 @@ private const val ATTACHMENT_PICK_LIMIT = 50
  * make the live anchor transiently read "not at bottom").
  */
 private const val SEND_FOLLOW_GRACE_MS = 2_000L
-
-// [T-android-stream-end-arm-race] How long after streaming→idle the
-// position-driven userScrolledAway net stays suppressed, so the final
-// markdown reflow (which lands ~100-150 ms after _isStreaming clears and
-// changes row heights just like streaming growth did) cannot arm the flag
-// and neuter the stream-end re-pin. Comfortably covers the settle LE's own
-// 220 ms delay plus its 900 ms verification pass.
-private const val STREAM_END_ARM_GRACE_MS = 1_500L
-
 
 /**
  * [T-slash-picker-fixed-height port from iOS 73f1b94a] Locked popup
@@ -537,7 +536,11 @@ fun ChatScreen(
     // nanoMuse: height of the floating pill bar overlaying the bottom. The
     // composer sits above it; the message list slides behind it for the blur.
     nmBottomOverlay: androidx.compose.ui.unit.Dp = 0.dp,
+    // nanoMuse: retained Muse tabs must not mark their hidden conversation as read.
+    nmConversationVisible: Boolean = true,
 ) {
+    // nanoMuse: every entry route authenticates before reading conversation content.
+    if (!io.github.nanomuse.ui.guard.SessionAccessGate(sessionId, nmConversationVisible)) return
     val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -547,6 +550,7 @@ fun ChatScreen(
     //   - leaving the chat screen via popBackStack (NavBackStackEntry destroyed)
     // The VM is released only when the session is deleted (see SessionListViewModel).
     val viewModel: ChatViewModel = viewModel(
+        key = sessionId,
         viewModelStoreOwner = ChatViewModelStore.ownerFor(sessionId),
         factory = ChatViewModel.factory(
             sessionId = sessionId,
@@ -558,6 +562,14 @@ fun ChatScreen(
             mcpRepository = mcpRepository,
         ),
     )
+    // nanoMuse: one lifecycle-aware presence hook for Muse and classic, including draft promotion.
+    val nmDisplayedSessionId by viewModel.displayedSessionId.collectAsState()
+    // nanoMuse: a retained draft route must also gate its promoted, persisted identity.
+    if (nmDisplayedSessionId != sessionId && !io.github.nanomuse.ui.guard.SessionAccessGate(nmDisplayedSessionId, nmConversationVisible)) return
+    io.github.nanomuse.ui.chat.ReplyPresenceEffect(nmDisplayedSessionId, nmConversationVisible)
+    // nanoMuse: the replay belongs to the persisted chat, including a draft promoted during this turn.
+    var handsReplay by remember(nmDisplayedSessionId, nmConversationVisible) { mutableStateOf<io.github.nanomuse.ui.hands.ChatReplaySelection?>(null) }
+    handsReplay?.let { replay -> io.github.nanomuse.ui.hands.ChatReplayDialog(replay) { handsReplay = null } }
     // [T-android-larky-longsession-followup] Consume the tail-windowed
     // view instead of the canonical full list. For sessions with ≤300
     // messages this is the SAME reference (zero overhead); for longer
@@ -568,6 +580,8 @@ fun ChatScreen(
     val messages by viewModel.uiMessages.collectAsState()
     val hasOlderMessages by viewModel.hasOlderMessages.collectAsState()
     val isStreaming by viewModel.isStreaming.collectAsState()
+    val autoRetryAttempt by viewModel.autoRetryAttempt.collectAsState()
+    val autoRetryCountdown by viewModel.autoRetryCountdown.collectAsState()
     // nanoMuse: the screen stays on while the agent drives the browser or another app's screen.
     io.github.nanomuse.status.KeepAwake.Effect(isStreaming)
     val canResume by viewModel.canResume.collectAsState()
@@ -575,14 +589,94 @@ fun ChatScreen(
     val nmRemoteRows by io.github.nanomuse.sync.ConversationSync.remoteRows.collectAsState()
     val nmContinueAsk by viewModel.nmContinueAsk.collectAsState() // nanoMuse: "continue?" card replaces the banner while shown
     // nanoMuse: Muse's header carries only the name; the model rows under it are a
-    // Setting (Appearance → Home), off by default on the main chat of the home shell.
+    // Setting (Appearance → Home), off by default in the home shell (main and side chats).
     val nmHeaderModelShown by io.github.nanomuse.ui.chat.rememberHeaderModelShown()
-    val nmHideModelRows = nmHome != null && nmHome.isMainChat && !nmHeaderModelShown
+    val nmHideModelRows = nmHome != null && !nmHeaderModelShown
     val nmAvatarSize by io.github.nanomuse.ui.avatar.rememberAvatarSize() // nanoMuse: Settings → Appearance → Avatar size
+    // nanoMuse: only the chat canvas and its fades follow the local background choice.
+    val nmChatBackground = io.github.nanomuse.ui.chat.rememberChatBackgroundColor()
     // nanoMuse: the agent's steps (tool pills, reasoning, the bar over the
     // composer) are a Setting (Appearance → Conversation), off by default;
     // the status line under the face carries what it is doing instead.
     val nmShowSteps by io.github.nanomuse.ui.chat.rememberShowSteps()
+    // nanoMuse: hoist global read-replies state and player out of the voice panel so the
+    // chat overflow menu can toggle Read replies in text mode too, and honor "Read final reply only".
+    LaunchedEffect(Unit) { com.openminis.app.speech.VoiceOutputState.init(context) }
+    val nmTtsEnabled by com.openminis.app.speech.VoiceOutputState.isEnabled.collectAsState()
+    val nmTtsMuted by com.openminis.app.speech.VoiceOutputState.isMuted.collectAsState()
+    val nmReadReplies = nmTtsEnabled && !nmTtsMuted
+    val nmTtsFinalOnly by io.github.nanomuse.speech.rememberFinalReplyOnly()
+    val nmShowVoiceInput by io.github.nanomuse.speech.rememberShowVoiceInputButton() // nanoMuse: off by default so keyboard dictation is preferred
+    val nmReplyTts = remember { com.openminis.app.speech.ReadAloudPlayer(context) }
+    DisposableEffect(nmReplyTts) { onDispose { nmReplyTts.shutdown() } }
+    val nmLastAssistantId = messages.lastOrNull { it.role == "assistant" }?.id
+    var nmSpokenUpTo by remember(nmLastAssistantId) { mutableStateOf(0) }
+    LaunchedEffect(nmLastAssistantId, nmReadReplies, nmTtsFinalOnly) {
+        if (!nmReadReplies || nmLastAssistantId == null) return@LaunchedEffect
+        val key = nmLastAssistantId.hashCode()
+        val alreadySeen = com.openminis.app.ui.chat.voice.VoiceModePrefs.lastSpokenAssistantKey == key
+        val liveAtEntry = viewModel.streamingById.value.containsKey(nmLastAssistantId)
+        if (alreadySeen || (!viewModel.isStreaming.value && !liveAtEntry)) {
+            com.openminis.app.ui.chat.voice.VoiceModePrefs.lastSpokenAssistantKey = key
+            return@LaunchedEffect
+        }
+        com.openminis.app.ui.chat.voice.VoiceModePrefs.lastSpokenAssistantKey = key
+        nmReplyTts.stop()
+        var lastToolCount = 0
+        var finalSpoken = false
+        kotlinx.coroutines.flow.combine(
+            viewModel.streamingById,
+            viewModel.isStreaming,
+        ) { stream, streamingNow ->
+            Triple(
+                stream[nmLastAssistantId]?.content,
+                streamingNow,
+                stream[nmLastAssistantId]?.toolBlocks ?: emptyList(),
+            )
+        }.collect { (live, streamingNow, toolBlocks) ->
+            if (nmTtsFinalOnly) {
+                if (!streamingNow && live == null && !finalSpoken) {
+                    finalSpoken = true
+                    val finalMsg = viewModel.messages.value.lastOrNull { it.id == nmLastAssistantId }
+                    val finalText = if (finalMsg != null) {
+                        io.github.nanomuse.speech.NanoMuseSpeechPrefs.extractFinalReplyText(
+                            finalMsg.toolBlocks,
+                            finalMsg.content,
+                        )
+                    } else ""
+                    if (finalText.isNotBlank()) {
+                        nmReplyTts.appendText(finalText)
+                        nmReplyTts.flush()
+                        nmSpokenUpTo = finalText.length
+                    }
+                }
+                return@collect
+            }
+            val toolCount = toolBlocks.size
+            if (toolCount > lastToolCount) {
+                nmReplyTts.flush()
+                for (i in lastToolCount until toolCount) {
+                    val b = toolBlocks.getOrNull(i) ?: continue
+                    nmReplyTts.speakQueued(
+                        com.openminis.app.speech.ToolSpeech.announcement(
+                            name = b.toolName,
+                            argsJson = b.toolArgs,
+                            title = b.toolTitle.takeIf { it.isNotBlank() },
+                        ),
+                    )
+                }
+                lastToolCount = toolCount
+            }
+            val text = live
+                ?: viewModel.messages.value.lastOrNull { it.id == nmLastAssistantId }?.content
+                ?: return@collect
+            if (text.length > nmSpokenUpTo) {
+                nmReplyTts.appendText(text.substring(nmSpokenUpTo))
+                nmSpokenUpTo = text.length
+            }
+            if (!streamingNow && live == null) nmReplyTts.flush()
+        }
+    }
     // nanoMuse: for that status line — true while the reply's own words are
     // arriving; mapped and de-duplicated here so the per-token stream never
     // recomposes the screen for it.
@@ -600,6 +694,14 @@ fun ChatScreen(
     // cooldown, a lifetime cap, and never again after the person went).
     var nmStarNudge by remember { mutableStateOf<io.github.nanomuse.community.StarPrompt.Ask?>(null) }
     var nmSawRun by remember { mutableStateOf(false) }
+    // nanoMuse: after a Stop in this chat, one question under the reply — why — with Skip (TurnFeedback)
+    val nmStopAsk by io.github.nanomuse.ui.feedback.TurnFeedback.stopAsk.collectAsState()
+    val nmStopAskHere = nmStopAsk?.takeIf { !isStreaming && it.sessionId == viewModel.activeSessionId && it.sessionId.isNotEmpty() }
+    LaunchedEffect(nmStopAskHere) {
+        val ask = nmStopAskHere ?: return@LaunchedEffect
+        kotlinx.coroutines.delay((io.github.nanomuse.ui.feedback.TurnFeedback.STOP_ASK_MS - (System.currentTimeMillis() - ask.at)).coerceAtLeast(0))
+        io.github.nanomuse.ui.feedback.TurnFeedback.dropStopAsk(ask) // unanswered for long enough: the moment has passed
+    }
     LaunchedEffect(isStreaming) {
         if (isStreaming) { nmSawRun = true; return@LaunchedEffect }
         if (!nmSawRun) return@LaunchedEffect
@@ -662,7 +764,7 @@ fun ChatScreen(
         }
         if (hasPerm()) return@ensure true
         var result = com.openminis.app.offload.OffloadPermissionManager
-            .requestAndroidPermission(listOf(perm))
+            .requestAndroidPermission(listOf(perm), userInitiated = true) // nanoMuse: the user tapped the microphone.
         if (result == com.openminis.app.offload.OffloadPermissionManager
                 .AndroidPermissionResult.DENIED &&
             com.openminis.app.offload.OffloadPermissionManager.pollForPermissionGrant(hasPerm)
@@ -683,6 +785,7 @@ fun ChatScreen(
                     positiveLabel = context.getString(R.string.mic_permission_open_settings),
                     negativeLabel = context.getString(R.string.mic_permission_cancel),
                 ),
+                userInitiated = true, // nanoMuse: the user tapped the microphone.
                 check = hasPerm,
             )
         }
@@ -857,10 +960,6 @@ fun ChatScreen(
     // separate from lastSendTimeMs above — that one also drives the 300ms
     // IME-residue suppression in the composer and must stay UI-send-only.
     var lastUserAppendMs by remember { mutableStateOf(0L) }
-    // [T-android-stream-end-arm-race] Timestamp of the last streaming→idle
-    // edge. Guards the position-driven userScrolledAway net against the final
-    // markdown reflow that lands just after _isStreaming clears.
-    var lastStreamEndMs by remember { mutableStateOf(0L) }
     androidx.compose.runtime.LaunchedEffect(inputText) {
         if (inputFieldValue.text != inputText) {
             // [T-android-slash-menu-align-ios-prepend] Honor a one-shot caret
@@ -1404,11 +1503,8 @@ fun ChatScreen(
     // streaming glide (LE(streaming-content)) still uses the running average to
     // size its per-frame steps.
 
-    // T138 phase 2 v3: separate "user scrolled away" intent from listState
-    // position. isNearBottom flips false during the transient window where
-    // new items are inserted at index 0 but listState still anchors on the
-    // previous item — that is NOT user intent. Drive auto-follow off
-    // `userScrolledAway` which only toggles on real user drags.
+    // nanoMuse: streaming can move list geometry without user input. Keep reading
+    // intent separate, driven by the nested user-scroll connection below.
     var userScrolledAway by remember { mutableStateOf(false) }
 
     // [T-android-scrollbtn-turn-walk] Up-button turn-walk state, mirroring iOS
@@ -1729,6 +1825,7 @@ fun ChatScreen(
     }
 
     val performSendOrEnqueue: (String) -> Unit = handler@{ rawText ->
+        if (!viewModel.nmSessionReady) return@handler // nanoMuse: keep the draft while its history loads.
         if (viewModel.tryExecuteInputAsSlashCommand(rawText)) {
             viewModel.setInputText("")
             releaseComposerAfterSend()
@@ -1752,25 +1849,18 @@ fun ChatScreen(
         viewModel.setInputText("")
         releaseComposerAfterSend()
         viewModel.nmMarkPersonTurn() // nanoMuse: the person started this turn (StarPrompt counts those)
-        viewModel.sendMessage(rawText)
+        viewModel.nmSendComposer(rawText) // nanoMuse: explicitly marks a local composer submission.
         noteSendForInputModePref()
         userScrolledAway = false
         coroutineScope.launch {
             tracedScrollToItem("SEND-PATH/initial", 0, 0)
             kotlinx.coroutines.delay(100)
-            tracedScrollToItem("SEND-PATH/settle", 0, 0)
+            // nanoMuse: a later reading gesture takes precedence over this delayed pin.
+            if (!userScrolledAway) tracedScrollToItem("SEND-PATH/settle", 0, 0)
         }
     }
-    // T196: timestamp of the last drag-stop. The streaming auto-follow LE
-    // below has three stages (initial scroll → re-pin after frame → settle
-    // after 220 ms) any of which can fire on the *next* token after a drag
-    // ends. When the user drags down while already near the bottom,
-    // userScrolledAway never flips true, so without this grace window the
-    // three stages all run on the next chunk and the user sees the chat
-    // "jump back" three times. 1 s covers a typical fling settle (~500-
-    // 800 ms) plus a small buffer; the user can re-engage follow at any
-    // time by scrolling all the way to the bottom (LE(isNearBottom) above
-    // resets userScrolledAway).
+    // nanoMuse: leave a short grace after a drag before following newly streamed text.
+    // Returning to the bottom is detected by actual user input, not layout timing.
     var lastInterruptMs by remember { mutableStateOf(0L) }
     // [T-android-composer-input-blocked-while-streaming] True only while the
     // user's FINGER is actively dragging the message list. Programmatic scrolls
@@ -1799,11 +1889,8 @@ fun ChatScreen(
                 is androidx.compose.foundation.interaction.DragInteraction.Stop -> {
                     isUserDragging = false
                     lastInterruptMs = System.currentTimeMillis()
-                    val nowAtBottom = isNearBottom.value
-                    val newScrolledAway = !nowAtBottom
-                    if (newScrolledAway != userScrolledAway) {
-                        userScrolledAway = newScrolledAway
-                    }
+                    // nanoMuse: nested user-scroll deltas own follow intent. A drag-stop
+                    // position can already have changed because another chunk was measured.
                 }
                 is androidx.compose.foundation.interaction.DragInteraction.Cancel ->
                     isUserDragging = false
@@ -1811,46 +1898,13 @@ fun ChatScreen(
             }
         }
     }
-    // Re-engage follow whenever the user (manually or via FAB) returns
-    // the viewport to the bottom.
-    //
-    // [T-android-stream-end-anchor-jump] Gate the clear on RECENT USER
-    // INTERACTION. Without this, the final markdown re-render at the
-    // streaming→idle edge briefly collapses the last assistant row's height
-    // (large code blocks / tables / images finalizing their layout), which
-    // clamps firstVisibleItemScrollOffset within the nearBottomThreshold for
-    // one frame. isNearBottom flips true, this LE clears userScrolledAway,
-    // and the stream-end settle LE — whose live-anchor check sees the same
-    // bogus near-bottom offset — then scrollToItem()s the user back to
-    // wherever the layout collapse parked them (often the start of the
-    // current user message, because that's the "first content row" the
-    // settle LE pins on). Only accept the clear when the user actually
-    // dragged into this position recently — a real return-to-bottom gesture
-    // always trails a DragInteraction.Stop, which lastInterruptMs records.
-    // FAB taps also work because the FAB onClick path resets userScrolledAway
-    // directly (line 1124) and never relies on this LE.
-    LaunchedEffect(isNearBottom.value) {
-        if (isNearBottom.value && userScrolledAway) {
-            val sinceDragMs = System.currentTimeMillis() - lastInterruptMs
-            // KEEP userScrolledAway when no recent drag — the at-bottom
-            // reading came from a stream-end layout reflow, not a real
-            // return-to-bottom gesture.
-            if (sinceDragMs > 1500L) return@LaunchedEffect
-            userScrolledAway = false
-        }
-    }
-    // T169 / T170: an IME show/hide animates the LazyColumn's content area,
-    // which can briefly register as a synthetic drag-stop and flip
-    // userScrolledAway=true even though the user never actually scrolled.
-    //
-    // T170: only force-reset when we're actually back at the bottom. Earlier
-    // behaviour of unconditionally clearing userScrolledAway hid the FAB on
-    // users who had scrolled up to read history and then opened the keyboard
-    // to send a follow-up — auto-follow then yanked them away from where
-    // they were reading.
-    val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
-    LaunchedEffect(imeBottomPx) {
-        if (userScrolledAway && isNearBottom.value) userScrolledAway = false
+    // nanoMuse: only an actual return gesture, a send or the existing down button
+    // reattaches follow. IME changes and final markdown reflow are layout, not intent.
+    val readingScrollConnection = remember(listState, isNearBottom) {
+        ChatScrollFollowConnection(
+            isNearBottom = { isNearBottom.value },
+            setDetached = { userScrolledAway = it },
+        )
     }
     // [T-android-tool-autoscroll] Start-of-turn edge from ViewModel: resume() /
     // retryLast() / retryFromMessage() / rerunFromToolBlock() emit Unit on
@@ -2025,7 +2079,8 @@ fun ChatScreen(
                             while (
                                 (listState.firstVisibleItemIndex != 0 ||
                                     listState.firstVisibleItemScrollOffset != 0) &&
-                                guard < 120
+                                // nanoMuse: observe reading intent before every animation frame.
+                                !userScrolledAway && guard < 120
                             ) {
                                 guard++
                                 val remaining = listState.firstVisibleItemIndex * avg +
@@ -2051,11 +2106,6 @@ fun ChatScreen(
     val streamingNowFlag = isStreaming
     LaunchedEffect(streamingNowFlag) {
         if (streamingNowFlag) return@LaunchedEffect  // edge fires only on streaming→idle
-        // [T-android-stream-end-arm-race] Stamp the edge BEFORE the 220 ms
-        // delay below: the final reflow that would otherwise arm
-        // userScrolledAway (and turn this very LE into a no-op) fires inside
-        // that window, so the grace has to already be open when it lands.
-        lastStreamEndMs = System.currentTimeMillis()
         // [T-android-stream-end-reflow-flicker-v18] The user-was-reading
         // branch is a HARD NO-OP. After the v18 ChatFlatItems fix (keep
         // rawFragments on the last assistant turn regardless of
@@ -2127,151 +2177,8 @@ fun ChatScreen(
             }
         }
     }
-    // T170: when a user-initiated drag ends near the bottom, give the
-    // streaming follow path one extra pin in case content grew during the
-    // drag (we suppressed the streaming LE while isScrollInProgress). This
-    // mirrors iOS settleAfterInteraction.
-    LaunchedEffect(listState) {
-        snapshotFlow { listState.isScrollInProgress }
-            .distinctUntilChanged()
-            .collect { inProgress ->
-                // [T-android-small-drag-snaps-back] Re-pin to bottom after a
-                // drag-end ONLY while actively STREAMING. T170's purpose is to
-                // catch content that grew during a drag we suppressed the
-                // streaming-follow LE for — that only matters mid-stream. When
-                // NOT streaming, a finger lift near the bottom must NOT yank the
-                // viewport back: that was the "small upward drag snaps back to
-                // bottom" bug (logged: settle-after-interaction firing with
-                // firstOff=27/34 right after a sub-threshold peek). The earlier
-                // bottom-item-offset<0 guard could not distinguish a user's
-                // upward peek from content drift — in reverseLayout BOTH push the
-                // bottom item's offset negative — so it never actually gated.
-                // isStreaming is the real discriminator. The streaming-content LE
-                // (gated by lastInterruptMs + isScrollInProgress) handles the
-                // follow itself; this is just the post-drag settle for it.
-                if (!inProgress && !userScrolledAway && isNearBottom.value &&
-                    viewModel.isStreaming.value
-                ) {
-                    tracedScrollToItem("settle-after-interaction", 0, 0)
-                }
-                // [T-android-scroll-fling-stale-userscrolledaway #49] Catch
-                // the stale-userScrolledAway window left by a fling-from-
-                // bottom: DragInteraction.Stop fires at finger lift while
-                // isNearBottom is still true, so the DragStop handler sets
-                // userScrolledAway=false; the fling then carries the
-                // viewport off-bottom. Use the isScrollInProgress→false
-                // edge (past drag AND fling settle) as the authoritative
-                // checkpoint and re-arm userScrolledAway.
-                if (!inProgress && !isNearBottom.value && !userScrolledAway) {
-                    userScrolledAway = true
-                }
-            }
-    }
-
-    // [T-android-updown-fab-asymmetry] Position-driven safety net for the
-    // down-button's gate.
-    //
-    // The re-arm above keys on the `isScrollInProgress` FALLING EDGE, so it only
-    // covers viewport movement that Compose reports as a scroll — drags and
-    // flings. `listState.scrollToItem` (used by every programmatic jump here,
-    // including the up-button's turn-walk) moves the viewport WITHOUT ever
-    // setting that flag, so no edge arrives and `userScrolledAway` stays false
-    // while the user is nowhere near the bottom. The down-button is then hidden
-    // and the only way back is a manual drag — the reported bug.
-    //
-    // Keying on the position itself closes that hole for ALL movers, present and
-    // future, instead of patching each call site. Deliberately one-directional:
-    // this only ARMS the flag. Clearing stays with the existing handlers (drag
-    // stop, jump-to-bottom, send, session switch), because "we drifted near the
-    // bottom" must not be mistaken for "the user chose to follow again" — that
-    // conflation is what T138/T170 were fixed for.
-    //
-    // [T-android-stream-follow-dies-after-first-paragraph] The arm must NOT
-    // fire on content growth. `isNearBottom` goes false for two very different
-    // reasons: (a) the user moved the viewport away, and (b) the streaming
-    // message grew taller than the viewport while the viewport stood still.
-    // Case (b) happens on essentially every multi-paragraph reply — the row at
-    // index 0 gets taller under reverseLayout, so the bottom edge slides out
-    // from under us before the next follow-scroll runs. Arming on (b) was
-    // self-defeating: the flag killed the streaming auto-follow that would
-    // have restored the bottom, so the reply scrolled through its first
-    // paragraph and then froze with the rest hidden behind the tool bar and
-    // composer, with no drag anywhere in the trace (observed 20:35:56.145 —
-    // `scrolledAway=true` 1.4s after send, zero DragInteraction).
-    //
-    // Suppress the arm outright while a turn is streaming. A first attempt
-    // tried to keep the net alive during streaming by demanding a "viewport
-    // moved" signal (isScrollInProgress, or firstVisibleItemIndex changing).
-    // That is not a valid discriminator and the on-device trace disproved it:
-    //
-    //   [20:40:45.050] ScrollFollow userScrolledAway ARMED
-    //                  inProgress=false firstIdx=1 streaming=true
-    //
-    // A growing row at index 0 pushes the previous row across the viewport
-    // boundary, so firstVisibleItemIndex advances 0→1 with the user's finger
-    // nowhere near the screen — indistinguishable, by position alone, from a
-    // real scroll. There is no purely positional test that separates the two.
-    //
-    // So gate on the turn instead: while isStreaming is true, the streaming
-    // auto-follow owns the viewport and an off-bottom reading is expected
-    // drift, not intent. Real user gestures during a stream are still honoured
-    // — the DragInteraction.Stop handler above sets userScrolledAway directly
-    // and does not route through this net. Outside a stream the net keeps its
-    // original T-android-updown-fab-asymmetry behaviour untouched, which is
-    // the case it was actually built for (programmatic turn-walk jumps).
-    //
-    // [T-android-stream-end-arm-race] The window must extend PAST the
-    // streaming→idle edge. The final markdown re-render (code blocks, tables
-    // and lists finishing their real layout) lands AFTER _isStreaming flips
-    // false, and it changes row heights exactly like streaming growth did:
-    //
-    //   21:20:52.959  _isStreaming=false
-    //   21:20:53.066  coldPrewarm.done + firstItem re-compose  (final reflow)
-    //   21:20:53.076  ARMED  inProgress=false firstIdx=1 streaming=false
-    //
-    // 117 ms after the flag cleared, so the isStreaming gate no longer
-    // covered it and the reflow armed userScrolledAway with the user's finger
-    // nowhere near the screen. That in turn made the stream-end settle LE
-    // (which sleeps 220 ms then bails on `if (userScrolledAway)`) a no-op, so
-    // the transcript was left parked mid-reply with the down-FAB showing —
-    // reported as "output stopped but the view isn't at the bottom".
-    //
-    // STREAM_END_ARM_GRACE_MS keeps the suppression alive across that reflow.
-    // It is deliberately longer than the settle LE's own 220 ms delay so the
-    // re-pin gets to run first and legitimately restore the bottom; a real
-    // drag inside the window still arms the flag directly via the
-    // DragInteraction.Stop handler, which never routes through this net.
-    LaunchedEffect(listState) {
-        snapshotFlow { isNearBottom.value }
-            .distinctUntilChanged()
-            .collect { nearBottom ->
-                val firstIdx = listState.firstVisibleItemIndex
-                // Content-growth drift during a live turn is not a user intent.
-                val sinceStreamEnd = System.currentTimeMillis() - lastStreamEndMs
-                val streamingDrift = viewModel.isStreaming.value ||
-                    (lastStreamEndMs > 0L && sinceStreamEnd <= STREAM_END_ARM_GRACE_MS)
-                if (!nearBottom && !userScrolledAway && !streamingDrift) {
-                    userScrolledAway = true
-                    // [T-android-stream-follow-dies-after-first-paragraph]
-                    // Arming kills streaming auto-follow, so record WHY. If a
-                    // "reply stopped scrolling" report ever recurs, this line
-                    // is the first thing to grep: streaming=true here means
-                    // the drift heuristic let a non-gesture through.
-                    AppLogger.debug(
-                        "ScrollFollow",
-                        "userScrolledAway ARMED inProgress=${listState.isScrollInProgress} " +
-                            "firstIdx=$firstIdx streaming=${viewModel.isStreaming.value}",
-                    )
-                } else if (!nearBottom && streamingDrift) {
-                    val why = if (viewModel.isStreaming.value) "streaming content growth"
-                              else "stream-end reflow (+${sinceStreamEnd}ms)"
-                    AppLogger.debug(
-                        "ScrollFollow",
-                        "arm SUPPRESSED ($why) firstIdx=$firstIdx",
-                    )
-                }
-            }
-    }
+    // nanoMuse: scroll completion and list geometry do not change follow intent.
+    // The nested connection above records real input, including wheel and fling returns.
 
     // Auto-focus input on new sessions so keyboard pops up immediately.
     //
@@ -2604,9 +2511,11 @@ fun ChatScreen(
         LocalMarkdownSessionId provides sessionId,
     ) {
     Scaffold(
-        containerColor = ChatColors.background,
+        containerColor = nmChatBackground, // nanoMuse: chat-only canvas
         contentWindowInsets = WindowInsets(0),
         topBar = {
+            // nanoMuse: measured notice height also insets the transcript below the header.
+            Column {
             // nanoMuse: the header is an overlay. The list slides underneath and
             // the scrim melts it away: a soft shade at the top edge dissolving
             // to clear, never a bar.
@@ -2615,8 +2524,8 @@ fun ChatScreen(
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            0f to ChatColors.background.copy(alpha = 0.8f),
-                            0.55f to ChatColors.background.copy(alpha = 0.35f),
+                            0f to nmChatBackground.copy(alpha = 0.8f),
+                            0.55f to nmChatBackground.copy(alpha = 0.35f),
                             1f to Color.Transparent,
                         )
                     ),
@@ -2644,43 +2553,28 @@ fun ChatScreen(
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Color.Red.copy(alpha = 0.35f * fallbackPulseAlpha.value))
-                                // [T-android-topbar-shrink] vertical 4dp→2dp.
-                                // Combined with the expandedHeight drop below,
-                                // closes the dead-space gap between the model
-                                // name row and the TopAppBar bottom edge that
-                                // T-topbar-model-row-clip's 76dp overshoot left
-                                // behind. Horizontal 32dp keeps the fallback
-                                // pulse highlight comfortably padded around
-                                // the longest title.
-                                .padding(horizontal = 32.dp, vertical = 2.dp),
+                                .then(
+                                    if (fallbackPulseAlpha.value > 0f) {
+                                        Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color.Red.copy(alpha = 0.35f * fallbackPulseAlpha.value))
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
                         ) {
                             // nanoMuse: the face above the name, as in Muse's
                             // header. Its mood follows this session's streaming
                             // state and the app-wide "needs you" gates; tapping
                             // it opens Settings → Soul (name / icon / style).
-                            val nmMood = io.github.nanomuse.ui.avatar.rememberAgentMood(isStreaming, error)
-                            // nanoMuse: side chats inside the home shell show
-                            // their title where the face would be (Muse puts
-                            // the face only on the main chat); the main chat
-                            // gets the big face on its disc.
+                            val nmMood = io.github.nanomuse.ui.avatar.rememberAgentMood(isStreaming, error, sessionId = nmDisplayedSessionId)
+                            // nanoMuse: both main and side chats inside the home shell
+                            // share the Muse avatar disc + name pill header; side chats
+                            // put the chat's title on the pill instead of the agent name.
                             val nmSideChat = nmHome != null && !nmHome.isMainChat
-                            val nmMainChat = nmHome != null && nmHome.isMainChat
-                            if (nmSideChat) {
-                                Text(
-                                    text = sessionTitle?.trim()?.ifEmpty { null }
-                                        ?: stringResource(R.string.nm_drawer_untitled),
-                                    fontSize = 17.sp,
-                                    lineHeight = 21.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = ChatColors.primaryText,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = noFontPad,
-                                    modifier = Modifier.padding(bottom = 1.dp),
-                                )
-                            } else if (nmMainChat) {
+                            val nmMuseHeader = nmHome != null
+                            if (nmMuseHeader) {
                                 // nanoMuse: the disc follows Settings → Appearance → Avatar size;
                                 // "hidden" leaves the name tag alone. Tapping the face opens the
                                 // agent's profile page, as in Muse.
@@ -2702,45 +2596,48 @@ fun ChatScreen(
                                 contentDescription = stringResource(R.string.nm_avatar_content_description),
                                 onClick = { io.github.nanomuse.ui.header.openAgentProfile(context) },
                             )
-                            if (!nmSideChat && !nmMainChat) Spacer(Modifier.height(2.dp))
-                            // nanoMuse: the pill is the agent's name (Muse's
-                            // header), never the session title — that one
-                            // stays in the session list and in the chat
-                            // menu's "Rename chat" (showChatTitlePill is
-                            // therefore unused here; the pref is kept for
-                            // minis-config compatibility).
-                            // SoulStore.cachedMetadata is the same source the
-                            // input placeholder uses, so a rename in the first
-                            // conversation or in Settings → Soul shows here live.
-                            // Tap: Settings → Soul, same as the face above.
+                            if (!nmMuseHeader) Spacer(Modifier.height(2.dp))
+                            // nanoMuse: on the main chat the pill is the agent's name;
+                            // on side chats it shows the chat title so each conversation
+                            // stays recognizable under the same Muse face.
                             val topBarSoul by com.openminis.app.agent.SoulStore
                                 .cachedMetadata.collectAsState()
                             val displayTitle = topBarSoul.name.trim().ifEmpty { stringResource(R.string.app_name) }
+                            val nmPillTitle = if (nmSideChat) {
+                                sessionTitle?.trim()?.ifEmpty { null }
+                                    ?: stringResource(R.string.nm_drawer_untitled)
+                            } else {
+                                displayTitle
+                            }
                             // nanoMuse: while the agent works or waits, the
                             // status line says what it is doing (Muse's
                             // "Generating options" / "正在等待批准").
-                            val nmStatusLine = io.github.nanomuse.ui.header.rememberNanoMuseStatusLine(isStreaming, nmMood, replying = nmReplying, request = nmRequestBrief)
-                            // nanoMuse: no name pill on side chats — their
-                            // title took the slot above.
-                            if (nmMainChat) {
+                            val nmStatusLine = io.github.nanomuse.ui.header.rememberNanoMuseStatusLine(
+                                isStreaming = isStreaming,
+                                mood = nmMood,
+                                replying = nmReplying,
+                                request = nmRequestBrief,
+                                sessionId = nmDisplayedSessionId,
+                            )
+                            if (nmMuseHeader) {
                                 // nanoMuse: Muse's name tag hangs off the chin
                                 // of the face and carries the status as its
                                 // second line; two lines are always reserved so
                                 // the bar never jumps. Tap: the profile page.
                                 Box(
                                     modifier = Modifier
-                                        .height(io.github.nanomuse.ui.home.PILL_AREA_HEIGHT)
+                                        .heightIn(min = io.github.nanomuse.ui.home.PILL_AREA_HEIGHT)
                                         .then(io.github.nanomuse.ui.home.pullUp(if (nmAvatarSize.shown) io.github.nanomuse.ui.home.PILL_OVERLAP else 0.dp)),
                                     contentAlignment = Alignment.TopCenter,
                                 ) {
                                     io.github.nanomuse.ui.home.MuseNamePill(
-                                        name = displayTitle,
+                                        name = nmPillTitle,
                                         statusLine = nmStatusLine,
                                         statusColor = if (nmMood == io.github.nanomuse.ui.avatar.AgentMood.WAITING) ChatColors.sendButton else ChatColors.secondaryText,
                                         onClick = { io.github.nanomuse.ui.header.openAgentProfile(context) },
                                     )
                                 }
-                            } else if (!nmSideChat) Text(
+                            } else Text(
                                 text = displayTitle,
                                 fontSize = 16.sp,
                                 lineHeight = 19.sp,
@@ -2760,9 +2657,9 @@ fun ChatScreen(
                                     .padding(horizontal = 12.dp, vertical = 3.dp),
                             )
                             // nanoMuse: outside the home shell the status line
-                            // takes the model rows' slot; on the main chat it
+                            // takes the model rows' slot; inside the home shell it
                             // is inside the name tag, so the rows stay put.
-                            if (nmStatusLine != null && !nmMainChat) io.github.nanomuse.ui.header.NanoMuseStatusLine(nmStatusLine, nmMood)
+                            if (nmStatusLine != null && !nmMuseHeader) io.github.nanomuse.ui.header.NanoMuseStatusLine(nmStatusLine, nmMood)
                             // nanoMuse: no model rows under the name unless the Setting asks for them.
                             else if (!nmHideModelRows)
                             // Model picker subtitle: green dot + group +
@@ -3065,6 +2962,9 @@ fun ChatScreen(
                             expanded = showChatMenu,
                             onDismissRequest = { showChatMenu = false },
                         ) {
+                            // nanoMuse: both layouts use this menu and the same local protection policy.
+                            io.github.nanomuse.ui.guard.SessionAccessMenuItem(nmDisplayedSessionId,
+                                persistSessionId = { viewModel.ensureSessionForProtection() }) { showChatMenu = false }
                             // [T-android-memory-enabled-minisconfig] Gate the
                             // "Memories in Session" item below on the session's
                             // live memoryEnabled — when memory is off the entry
@@ -3218,6 +3118,42 @@ fun ChatScreen(
                                     },
                                 )
                             }
+                            // nanoMuse: Read replies toggle right in the overflow menu (iOS parity).
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.voice_panel_read_replies)) },
+                                onClick = {
+                                    val s = com.openminis.app.speech.VoiceOutputState
+                                    if (nmReadReplies) {
+                                        s.setEnabled(false)
+                                        nmReplyTts.stop()
+                                    } else {
+                                        s.setMuted(false)
+                                        s.setEnabled(true)
+                                    }
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        if (nmReadReplies) Icons.AutoMirrored.Filled.VolumeUp
+                                        else Icons.AutoMirrored.Filled.VolumeOff,
+                                        contentDescription = null,
+                                    )
+                                },
+                                trailingIcon = {
+                                    SettingsSwitch(
+                                        checked = nmReadReplies,
+                                        onCheckedChange = { on ->
+                                            val s = com.openminis.app.speech.VoiceOutputState
+                                            if (on) {
+                                                s.setMuted(false)
+                                                s.setEnabled(true)
+                                            } else {
+                                                s.setEnabled(false)
+                                                nmReplyTts.stop()
+                                            }
+                                        },
+                                    )
+                                },
+                            )
                             MinisMenuDivider()
                             // Token Usage (iOS parity)
                             DropdownMenuItem(
@@ -3376,15 +3312,20 @@ fun ChatScreen(
                 // title less.
                 expandedHeight = when {
                     nmHome == null -> 108.dp
-                    // nanoMuse: disc (per the Avatar size setting; 10dp spacer when hidden)
-                    // + the two-line name tag area, + the model rows when on.
-                    nmHome.isMainChat -> (nmAvatarSize.disc ?: 10.dp) + 55.dp + (if (nmHideModelRows) 0.dp else 20.dp)
-                    else -> 72.dp
+                    // nanoMuse: both main and side chats show the face disc (10dp spacer when hidden)
+                    // + the two-line name tag area, + both model and thinking rows when shown.
+                    else -> (nmAvatarSize.disc ?: 10.dp) + 64.dp + (if (nmHideModelRows) 0.dp else 46.dp)
                 },
             )
             } // nanoMuse: close the header-fade wrapper
+            // nanoMuse: official service notices stay outside conversation messages.
+            if (nmHome?.isMainChat == true && nmConversationVisible) {
+                io.github.nanomuse.ui.community.AnnouncementBanner()
+            }
+            }
         },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        // nanoMuse: SnackbarHost is positioned inside NmChatBottomLayout above
+        // bottomChromeHeight so it is never hidden behind the floating MuseBottomBar.
     ) { padding ->
         // [T-android-scroll-fab-content-inset] The chat pane's own width, used
         // below to inset the scroll buttons to the capped content column.
@@ -3834,6 +3775,8 @@ fun ChatScreen(
                     is FlatChatItem.NanoMuseAvatarShare -> false // nanoMuse
                     is FlatChatItem.NanoMuseAvatarConfirm -> false // nanoMuse
                     is FlatChatItem.NanoMuseAllowance -> false // nanoMuse
+                    is FlatChatItem.HandsReplay -> grayedMap[originalMessageId(messageId)] == true // nanoMuse
+                    is FlatChatItem.NanoMuseThumbs -> false // nanoMuse
                     is FlatChatItem.AssistantTyping -> false
                     is FlatChatItem.AssistantError -> grayedMap[originalMessageId(messageId)] == true
                     is FlatChatItem.AssistantLegacyContent -> grayedMap[originalMessageId(messageId)] == true
@@ -3992,6 +3935,8 @@ fun ChatScreen(
                         bottom = bottomChromeHeight + bottomReserve,
                     ),
                     modifier = Modifier
+                        // nanoMuse: detach on the user's first movement, before any next chunk.
+                        .nestedScroll(readingScrollConnection)
                         .fillMaxWidth()
                         // [T-android-chat-max-content-width] Cap the reading
                         // measure on a wide window, mirroring iOS
@@ -4117,9 +4062,16 @@ fun ChatScreen(
                                 coroutineScope.launch {
                                     tracedScrollToItem("RESUME-BANNER/initial", 0, 0)
                                     kotlinx.coroutines.delay(100)
-                                    tracedScrollToItem("RESUME-BANNER/settle", 0, 0)
+                                    // nanoMuse: a later reading gesture takes precedence over this delayed pin.
+                                    if (!userScrolledAway) tracedScrollToItem("RESUME-BANNER/settle", 0, 0)
                                 }
                             })
+                        }
+                    }
+                    // nanoMuse: the question after a Stop, before the star's card (reverseLayout: lowest on the screen)
+                    nmStopAskHere?.let { ask ->
+                        item(key = "__stop_ask__", contentType = "stop_ask") {
+                            io.github.nanomuse.ui.feedback.StopAskCard(ask, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                         }
                     }
                     // nanoMuse: the ask for a star under a finished task, or on the 7th / 30th
@@ -4515,7 +4467,26 @@ fun ChatScreen(
                                     )
                                 }
                             }
-                            is FlatChatItem.AssistantTyping -> TypingIndicator()
+                            // nanoMuse: this opens a specific saved screen operation, including older chat history.
+                            is FlatChatItem.HandsReplay -> io.github.nanomuse.ui.hands.ChatReplayButton(
+                                nmDisplayedSessionId, item.runId, onOpen = { handsReplay = it },
+                            )
+                            // nanoMuse: the two thumbs under the newest finished reply (and under an older one that was voted on)
+                            is FlatChatItem.NanoMuseThumbs -> io.github.nanomuse.ui.feedback.ThumbsRow(
+                                sessionId = viewModel.activeSessionId,
+                                messageId = item.messageId.substringBefore('#'),
+                                newest = !isStreaming && item.messageId.substringBefore('#') == messages.lastOrNull { it.role == "assistant" }?.id,
+                            )
+                            // nanoMuse: under the dots, how long this step has waited and how many are ahead at the relay
+                            is FlatChatItem.AssistantTyping -> Column {
+                                TypingIndicator()
+                                io.github.nanomuse.ui.chat.NmWaitLine(
+                                    onCancel = { viewModel.cancelStream() },
+                                    retryAttempt = autoRetryAttempt,
+                                    retryMax = ChatViewModel.AUTO_RETRY_DELAYS_SEC.size,
+                                    retryCountdown = autoRetryCountdown,
+                                )
+                            }
                             // nanoMuse: a provider that could not be reached (or refused the
                             // region, or whose sign-in ran out) is a card, not the socket's text
                             is FlatChatItem.AssistantError -> io.github.nanomuse.ui.chat.NmProviderErrorOrBanner(
@@ -4752,7 +4723,7 @@ fun ChatScreen(
                 // nanoMuse: fade into the canvas above the composer while reading
                 // older messages. Live browser controls hide it immediately, even
                 // if a scroll animation or the alpha tween is still in progress.
-                val nmEdgeFade = ChatColors.background
+                val nmEdgeFade = nmChatBackground
                 val nmScrolledUp = listState.firstVisibleItemIndex > 0 ||
                     listState.firstVisibleItemScrollOffset > 0
                 val nmBottomFadeAlpha by animateFloatAsState(
@@ -4897,7 +4868,8 @@ fun ChatScreen(
                                 // land short while late-measuring items shift the
                                 // true bottom; re-issue once layout settles.
                                 kotlinx.coroutines.delay(100)
-                                tracedScrollToItem("FAB-DOWN/settle", 0, 0)
+                                // nanoMuse: a later reading gesture takes precedence over this delayed pin.
+                                if (!userScrolledAway) tracedScrollToItem("FAB-DOWN/settle", 0, 0)
                             }
                         },
                         // nanoMuse: scroll-to-latest, centered under the conversation:
@@ -4920,6 +4892,15 @@ fun ChatScreen(
                         )
                     }
                 }
+
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = bottomChromeHeight + 12.dp)
+                        .zIndex(25f),
+                )
 
                 // T51 / T185: the "Move to…" capsule was previously rendered
                 // here, on top of the message list. After the user actually
@@ -5364,7 +5345,7 @@ fun ChatScreen(
                                         )
                                         .verticalScrollbar(mentionListState),
                                 ) {
-                                    itemsIndexed(mentionEntries, key = { _, e -> e.linuxPath }) { i, entry ->
+                                    itemsIndexed(mentionEntries, key = { _, e -> e.nmDevice?.let { "device:${it.id}" } ?: e.linuxPath }) { i, entry ->
                                         val isSelected = i == mentionSelectedIndex
                                         Row(
                                             modifier = Modifier
@@ -5398,7 +5379,8 @@ fun ChatScreen(
                                             // we keep it uniform here so the row stays
                                             // visually consistent at small sizes on Pixel 4a.
                                             Icon(
-                                                imageVector = Icons.Default.Description,
+                                                // nanoMuse: distinguish equipment from file entries.
+                                                imageVector = entry.nmDevice?.let { if (it.isPhone) Icons.Default.Smartphone else Icons.Default.Computer } ?: Icons.Default.Description,
                                                 contentDescription = null,
                                                 tint = ChatColors.secondaryText,
                                                 modifier = Modifier.size(16.dp),
@@ -5406,7 +5388,7 @@ fun ChatScreen(
                                             Spacer(modifier = Modifier.width(10.dp))
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
-                                                    text = entry.basename,
+                                                    text = entry.nmDevice?.name ?: entry.basename, // nanoMuse
                                                     fontSize = 13.sp,
                                                     fontWeight = FontWeight.Medium,
                                                     color = ChatColors.primaryText,
@@ -5414,7 +5396,7 @@ fun ChatScreen(
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
                                                 Text(
-                                                    text = entry.displayPath,
+                                                    text = entry.nmDevice?.let { listOf(it.os, stringResource(R.string.nm_profile_online), it.id).filter(String::isNotBlank).joinToString(" · ") } ?: entry.displayPath, // nanoMuse
                                                     fontSize = 11.sp,
                                                     color = ChatColors.secondaryText,
                                                     maxLines = 1,
@@ -5424,7 +5406,7 @@ fun ChatScreen(
                                             Spacer(modifier = Modifier.width(6.dp))
                                             // Scope / mount badge — matches iOS capsule.
                                             Text(
-                                                text = entry.mountName ?: entry.scope.displayLabel,
+                                                text = if (entry.nmDevice != null) stringResource(R.string.nm_devices_title) else entry.mountName ?: entry.scope.displayLabel, // nanoMuse
                                                 fontSize = 10.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 color = ChatColors.secondaryText,
@@ -5858,6 +5840,8 @@ fun ChatScreen(
                     // nanoMuse: the text field, declared once and placed either
                     // on its own row (upstream layout) or between the buttons
                     // (the pill — see nmPill above).
+                    var nmFullscreenComposer by remember { mutableStateOf(false) } // nanoMuse: expanded long-prompt editor
+                    val nmShowExpandComposer = inputText.contains('\n') || inputText.length >= 60
                     val nmTextField: @Composable (Modifier) -> Unit = { nmFieldModifier ->
                     // Text field (iOS: placeholder "Message nanoMuse", no border)
                     run {
@@ -5905,6 +5889,7 @@ fun ChatScreen(
                         // truth for what "press Enter to send" means.
                         val performEnterSend: () -> Boolean = handler@{
                             if (inputText.isBlank() && attachments.isEmpty()) return@handler false
+                            if (!viewModel.nmSessionReady) return@handler true // nanoMuse: do not clear an unsent draft.
                             // Intercept slash commands so "/compact" et al.
                             // run locally instead of being sent as a chat
                             // turn. Mirrors iOS performSend().
@@ -5924,16 +5909,18 @@ fun ChatScreen(
                             viewModel.setInputText("")
                             releaseComposerAfterSend()
                             viewModel.nmMarkPersonTurn() // nanoMuse: the person started this turn (StarPrompt counts those)
-                            viewModel.sendMessage(toSend)
+                            viewModel.nmSendComposer(toSend) // nanoMuse: local composer submission.
                             noteSendForInputModePref()
                             userScrolledAway = false
                             coroutineScope.launch {
                                 tracedScrollToItem("SEND-PATH(keyboard-imeAction)/initial", 0, 0)
                                 kotlinx.coroutines.delay(100)
-                                tracedScrollToItem("SEND-PATH(keyboard-imeAction)/settle", 0, 0)
+                                // nanoMuse: a later reading gesture takes precedence over this delayed pin.
+                                if (!userScrolledAway) tracedScrollToItem("SEND-PATH(keyboard-imeAction)/settle", 0, 0)
                             }
                             true
                         }
+                        Box(modifier = nmFieldModifier) { // nanoMuse: host field + optional expand trigger
                         BasicTextField(
                             value = inputFieldValue,
                             onValueChange = { tfv ->
@@ -6075,7 +6062,8 @@ fun ChatScreen(
                                     caret = value.selection.end,
                                 )
                             },
-                            modifier = nmFieldModifier // nanoMuse: fillMaxWidth on its own row, weight(1f) in the pill
+                            modifier = Modifier
+                                .fillMaxWidth()
                                 .heightIn(min = 25.dp)
                                 .focusRequester(inputFocusRequester)
                                 .onFocusChanged {
@@ -6302,14 +6290,57 @@ fun ChatScreen(
                                     // right than every other composer
                                     // element.
                                     contentPadding = PaddingValues(
-                                        horizontal = 12.dp,
-                                        vertical = 7.dp,
+                                        start = 12.dp,
+                                        top = 7.dp,
+                                        end = if (nmShowExpandComposer) 30.dp else 12.dp,
+                                        bottom = 7.dp,
                                     ),
                                 )
                             },
                         )
+                        if (nmShowExpandComposer) { // nanoMuse: expand button for multi-line / long prompts
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 4.dp, end = 2.dp)
+                                    .size(26.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { nmFullscreenComposer = true },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.OpenInFull,
+                                    contentDescription = stringResource(R.string.nm_composer_expand),
+                                    tint = ChatColors.secondaryText,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+                        } // nanoMuse: end Box(nmFieldModifier)
                     }
                     } // nmTextField
+                    if (nmFullscreenComposer) { // nanoMuse: full-screen composer modal preserving draft & caret
+                        io.github.nanomuse.ui.chat.FullscreenComposerDialog(
+                            value = inputFieldValue,
+                            onValueChange = { tfv ->
+                                inputFieldValue = tfv
+                                if (inputText != tfv.text) {
+                                    viewModel.setInputText(tfv.text)
+                                    viewModel.updateSlashMenuState(tfv.text)
+                                }
+                                viewModel.updateMentionMenuState(
+                                    text = tfv.text,
+                                    caret = tfv.selection.end,
+                                )
+                            },
+                            placeholder = stringResource(R.string.nm_composer_placeholder),
+                            canSend = inputText.isNotBlank() || attachments.isNotEmpty(),
+                            isStreaming = isStreaming,
+                            fontScale = chatInputFontScale,
+                            onCollapse = { nmFullscreenComposer = false },
+                            onSend = { performSendOrEnqueue(inputText) },
+                        )
+                    }
                     if (com.openminis.app.ui.chat.voice.VoiceModePrefs.isVoiceActive) {
                         com.openminis.app.ui.chat.voice.InlineVoiceInputPanel(
                             providerRepository = providerRepository,
@@ -6609,52 +6640,11 @@ fun ChatScreen(
                         // overflow the constrained width and render overlapped
                         // (iOS af9f3d3e parity).
                         if (com.openminis.app.ui.chat.voice.VoiceModePrefs.isVoiceActive && editingId == null) {
-                            // [T-android-tts-capsule] Source of truth is the
-                            // GLOBAL VoiceOutputState (same "readReplies" pref
-                            // key as before), shared with the floating
-                            // speech-player capsule — so the pill reflects the
-                            // capsule's mute/close actions too. Mirrors iOS
-                            // readAloudToolbarToggle's three states:
-                            //   active → muted → off → active …
-                            LaunchedEffect(Unit) {
-                                com.openminis.app.speech.VoiceOutputState.init(context)
-                            }
-                            val ttsEnabled by com.openminis.app.speech.VoiceOutputState
-                                .isEnabled.collectAsState()
-                            val ttsMuted by com.openminis.app.speech.VoiceOutputState
-                                .isMuted.collectAsState()
-                            val readReplies = ttsEnabled && !ttsMuted
-                            // [T-android-provider-tts-readaloud] Routes each
-                            // utterance through the resolved Voice Output
-                            // selection (provider TTS, system engine as
-                            // fallback) instead of always using the on-device
-                            // engine, and sanitizes Markdown before speaking.
-                            val replyTts = remember {
-                                com.openminis.app.speech.ReadAloudPlayer(context)
-                            }
-                            // The previous bare TextToSpeechManager() was never
-                            // shut down, leaking an engine binding on every
-                            // entry into the voice panel.
-                            DisposableEffect(replyTts) {
-                                onDispose { replyTts.shutdown() }
-                            }
-                            // [T-android-read-replies-pill-metrics] Sizing mirrors
-                            // iOS readAloudToolbarToggle: 10/6 padding around a
-                            // 5pt-spaced icon+label, on a capsule that HUGS its
-                            // content (iOS pins it with .fixedSize()).
-                            //
-                            // Two Compose-specific corrections are needed to land
-                            // on the same result:
-                            //  • wrapContentWidth() + centered arrangement — this
-                            //    pill sits between weight(1f) spacers, so without
-                            //    hugging it absorbs slack and the un-arranged Row
-                            //    packed icon+text against the start edge, which is
-                            //    what read as "not horizontally centered".
-                            //  • the label's line height is pinned to the font size
-                            //    and its font padding disabled. Compose Text
-                            //    otherwise reserves the font's full ascent/descent
-                            //    leading on top of the 6dp padding, making the pill
-                            //    visibly taller than iOS's for the same numbers.
+                            // nanoMuse: read-replies state and player are hoisted to ChatScreen scope
+                            // so the overflow menu toggle works outside voice mode too.
+                            val ttsEnabled = nmTtsEnabled
+                            val ttsMuted = nmTtsMuted
+                            val readReplies = nmReadReplies
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center,
@@ -6688,20 +6678,6 @@ fun ChatScreen(
                                 Spacer(modifier = Modifier.width(5.dp))
                                 Text(
                                     stringResource(R.string.voice_panel_read_replies),
-                                    // Metrics live IN the style, not as separate
-                                    // Text parameters: passing `style =` replaces
-                                    // the merged style, so a lineHeight given
-                                    // alongside it can be lost.
-                                    //
-                                    // includeFontPadding=false drops the font's
-                                    // ascent/descent slack that Compose otherwise
-                                    // adds on top of the 6dp padding — that slack
-                                    // was what made the pill overshoot its
-                                    // siblings. lineHeight is pinned to 1.25× the
-                                    // font size (a normal text leading) and
-                                    // centered, so the label occupies a
-                                    // predictable box and the 6dp padding reads
-                                    // evenly above and below.
                                     style = LocalTextStyle.current.copy(
                                         fontSize = 13.sp,
                                         lineHeight = 16.25.sp,
@@ -6714,166 +6690,6 @@ fun ChatScreen(
                                     color = if (ttsEnabled) MaterialTheme.colorScheme.primary else ChatColors.secondaryText,
                                 )
                             }
-                            // [T-android-streaming-readaloud] Speak the reply AS
-                            // IT STREAMS. Previously this waited for isStreaming
-                            // to flip false and then spoke the whole finished
-                            // message, so the user heard nothing until
-                            // generation completed — while the sentence-splitting
-                            // machinery built for exactly this sat uncalled.
-                            //
-                            // Now each new chunk of the in-flight assistant
-                            // message is fed to the player, which emits complete
-                            // sentences immediately and flushes the tail at
-                            // stream end (mirrors iOS feedDynamicTTS).
-                            //
-                            // `spokenUpTo` tracks how much of the current
-                            // message has been handed over, so a recomposition
-                            // mid-stream doesn't re-speak the prefix. It resets
-                            // whenever the target message identity changes.
-                            val lastAssistant = messages.lastOrNull { it.role == "assistant" }
-                            val lastAssistantId = lastAssistant?.id
-                            var spokenUpTo by remember(lastAssistantId) { mutableStateOf(0) }
-                            // [T-android-readreplies-sidechannel] Feed the TTS
-                            // from the STREAMING SIDE-CHANNEL, not the messages
-                            // list. The previous effect keyed on
-                            // `lastAssistant?.content` — but under
-                            // T-streaming-side-channel the canonical list stays
-                            // STATIC during a turn (per-token text rides
-                            // streamingById; messages is only rewritten at turn
-                            // end). So the effect fired exactly twice per turn:
-                            //  1. Turn start (empty placeholder): fell through
-                            //     the guard, marked lastSpokenAssistantKey, had
-                            //     no text to feed — spokenUpTo stayed 0.
-                            //  2. Turn end (final content lands): spokenUpTo was
-                            //     still 0, and the key it now compared against
-                            //     was the one IT marked in step 1 —
-                            //     alreadySeen=true, whole message suppressed.
-                            // Net effect: TTS engines bound and initialized on
-                            // every panel entry and speak() was never called
-                            // once — minis-2026-08-16.log has 5 "suppressed"
-                            // lines, 0 "feeding" lines, which is exactly the
-                            // reported "朗读回复开了但没有任何声音". The
-                            // self-poisoning also explains the paradoxical
-                            // `alreadySeen=true streaming=true` entries.
-                            //
-                            // Keys are (id, toggle) ONLY — the effect survives
-                            // the whole turn and collects live deltas inside,
-                            // so the history guard runs once per message
-                            // identity and can no longer poison itself.
-                            LaunchedEffect(lastAssistantId, readReplies) {
-                                if (!readReplies || lastAssistantId == null) return@LaunchedEffect
-                                val key = lastAssistantId.hashCode()
-                                val alreadySeen = com.openminis.app.ui.chat.voice.VoiceModePrefs
-                                    .lastSpokenAssistantKey == key
-                                val liveAtEntry =
-                                    viewModel.streamingById.value.containsKey(lastAssistantId)
-                                // History on entry must not be read aloud: only
-                                // a message that is live right now (or mid-turn
-                                // awaiting its first token) is followed.
-                                if (alreadySeen || (!viewModel.isStreaming.value && !liveAtEntry)) {
-                                    android.util.Log.i(
-                                        "ReadReplies",
-                                        "suppressed: alreadySeen=$alreadySeen " +
-                                            "streamingNow=${viewModel.isStreaming.value} " +
-                                            "(history is never spoken)",
-                                    )
-                                    com.openminis.app.ui.chat.voice.VoiceModePrefs
-                                        .lastSpokenAssistantKey = key
-                                    return@LaunchedEffect
-                                }
-                                com.openminis.app.ui.chat.voice.VoiceModePrefs
-                                    .lastSpokenAssistantKey = key
-                                // [T-android-tts-scope-align] New reply → stop
-                                // the PREVIOUS reply's still-playing speech and
-                                // drop its queue, exactly once per followed
-                                // message. iOS does this on the first text delta
-                                // of a turn (hasClearedTTSForCurrentTurn +
-                                // stopSpeechForThisSession); without it the old
-                                // reply keeps talking and the new one queues
-                                // BEHIND it, minutes late on long replies.
-                                replyTts.stop()
-                                // [T-android-tts-scope-align] Tool-boundary
-                                // flush, from iOS's toolCallStart handler: text
-                                // that streamed just before a tool call and
-                                // never met a terminator must speak BEFORE the
-                                // tool runs, not sit buffered until stream end.
-                                var lastToolCount = 0
-                                kotlinx.coroutines.flow.combine(
-                                    viewModel.streamingById,
-                                    viewModel.isStreaming,
-                                ) { stream, streamingNow ->
-                                    Triple(
-                                        stream[lastAssistantId]?.content,
-                                        streamingNow,
-                                        stream[lastAssistantId]?.toolBlocks ?: emptyList(),
-                                    )
-                                }.collect { (live, streamingNow, toolBlocks) ->
-                                    val toolCount = toolBlocks.size
-                                    if (toolCount > lastToolCount) {
-                                        // Flush first so the half-sentence that
-                                        // preceded the tool call is spoken
-                                        // BEFORE the announcement, not after it.
-                                        replyTts.flush()
-                                        // [T-android-tts-tool-announce] Announce
-                                        // each newly-started tool, mirroring iOS
-                                        // (makeToolSpeech + speakQueued). Without
-                                        // this a listener hears the narration stop
-                                        // dead for however long the tool runs,
-                                        // with no cue as to why — the screen shows
-                                        // a pill, but the whole point of read-aloud
-                                        // is not having to look.
-                                        //
-                                        // Queued, never speak(): that would stop
-                                        // playback and cut off the sentence just
-                                        // flushed above.
-                                        for (i in lastToolCount until toolCount) {
-                                            val b = toolBlocks.getOrNull(i) ?: continue
-                                            replyTts.speakQueued(
-                                                com.openminis.app.speech.ToolSpeech.announcement(
-                                                    name = b.toolName,
-                                                    argsJson = b.toolArgs,
-                                                    title = b.toolTitle.takeIf { it.isNotBlank() },
-                                                )
-                                            )
-                                        }
-                                        lastToolCount = toolCount
-                                    }
-                                    // Turn end drains the side-channel AFTER
-                                    // publishing the final list — fall back to
-                                    // the canonical message so the tail past the
-                                    // last delta still gets spoken.
-                                    val text = live
-                                        ?: viewModel.messages.value
-                                            .lastOrNull { it.id == lastAssistantId }?.content
-                                        ?: return@collect
-                                    if (text.length > spokenUpTo) {
-                                        // [T-android-tts-diag] Kept: a field log
-                                        // must show WHY nothing spoke (or that
-                                        // feeding did happen and the fault is
-                                        // further down, in the player/engine).
-                                        android.util.Log.i(
-                                            "ReadReplies",
-                                            "feeding tts +${text.length - spokenUpTo} chars " +
-                                                "(total=${text.length}) live=${live != null} " +
-                                                "streaming=$streamingNow",
-                                        )
-                                        replyTts.appendText(text.substring(spokenUpTo))
-                                        spokenUpTo = text.length
-                                    }
-                                    // Stream over and side-channel drained —
-                                    // flush the trailing fragment that never got
-                                    // a sentence terminator.
-                                    if (!streamingNow && live == null) replyTts.flush()
-                                }
-                            }
-                            // [T-android-read-replies-pill-metrics] Balancing
-                            // spacer. There is a weight(1f) spacer BEFORE the
-                            // pill but the trailing side only had a fixed 8dp,
-                            // so all the row's slack collected on the left and
-                            // pushed the pill right of the bar's centre (measured
-                            // +59px on a 1080px screen). Matching weights on both
-                            // sides centre it between the leading (+, /) and
-                            // trailing (keyboard, mic/send) button groups.
                             Spacer(modifier = Modifier.weight(1f))
                         }
 
@@ -6892,11 +6708,13 @@ fun ChatScreen(
                         // RECOVERABLE states, explained inside the panel with a
                         // link to the relevant settings rather than by silently
                         // removing the control.
-                        // nanoMuse: in the pill the mic gives way to the send
-                        // arrow once there is something to send (or a stop
-                        // square while the agent answers), as on Muse.
-                        val nmPillBusy = nmPill && (inputText.isNotBlank() || attachments.isNotEmpty() || isStreaming)
-                        if (com.openminis.app.speech.SpeechRecognitionManager.hasMicrophoneHardware && !nmPillBusy) {
+                        // nanoMuse: built-in online voice recognition is off by default so
+                        // users use keyboard dictation instead; in the pill the mic gives way
+                        // to send/stop whenever hidden or when there is something to send.
+                        val nmVoiceToggleAllowed = io.github.nanomuse.speech.NanoMuseSpeechPrefs
+                            .shouldShowComposerMic(nmShowVoiceInput, com.openminis.app.ui.chat.voice.VoiceModePrefs.isVoiceActive)
+                        val nmPillBusy = nmPill && (inputText.isNotBlank() || attachments.isNotEmpty() || isStreaming || !nmVoiceToggleAllowed)
+                        if (com.openminis.app.speech.SpeechRecognitionManager.hasMicrophoneHardware && nmVoiceToggleAllowed && !nmPillBusy) {
                             MicButton(
                                 isRecording = !com.openminis.app.ui.chat.voice.VoiceModePrefs.isVoiceActive &&
                                     (sttState == com.openminis.app.speech.RecognitionState.RECORDING ||
@@ -7076,9 +6894,12 @@ fun ChatScreen(
                     confirmText = stringResource(R.string.chat_clear_dialog_confirm),
                     isDestructive = true,
                     onConfirm = {
-                        viewModel.clearChat()
-                        viewModel.setInputText("")
-                        showClearChatDialog = false
+                        // nanoMuse: match the ViewModel readiness guard before clearing the draft.
+                        if (viewModel.nmSessionReady) {
+                            viewModel.clearChat()
+                            viewModel.setInputText("")
+                            showClearChatDialog = false
+                        }
                     },
                 )
             }
@@ -7143,7 +6964,7 @@ fun ChatScreen(
             }
             },
         )
-        // Top gradient fade: messages fade into the Scaffold background.
+        // nanoMuse: the top fade follows the selected chat canvas.
         Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -7152,8 +6973,8 @@ fun ChatScreen(
                 .background(
                     androidx.compose.ui.graphics.Brush.verticalGradient(
                         colors = listOf(
-                            ChatColors.background,
-                            ChatColors.background.copy(alpha = 0f),
+                            nmChatBackground,
+                            nmChatBackground.copy(alpha = 0f),
                         ),
                     )
                 )

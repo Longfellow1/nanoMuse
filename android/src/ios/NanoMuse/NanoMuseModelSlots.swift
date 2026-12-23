@@ -127,7 +127,8 @@ enum NanoMuseSlotResolver {
     /// then Cloud, then the first provider that can. Nil when nothing on the phone can.
     static func resolve(slot: NanoMuseSlot, chosen: NanoMuseSlotChoice?, chatProviderId: String?, providers: [NanoMuseSlotProvider]) -> NanoMuseSlotChoice? {
         if let chosen, let p = providers.first(where: { $0.id == chosen.providerId }), p.has(slot) {
-            if !chosen.model.isEmpty { return chosen }
+            let relayMedia = p.isCloud && (slot == .image || slot == .video)
+            if !chosen.model.isEmpty && (!relayMedia || p.models[slot]?.contains(chosen.model) == true) { return chosen }
             if let model = p.defaultModel(for: slot) { return NanoMuseSlotChoice(providerId: p.id, model: model) }
         }
         let cloud = providers.first { $0.isCloud && $0.has(slot) }
@@ -295,6 +296,25 @@ enum NanoMuseRelayMenu {
         }
         return ids
     }
+
+    static let hostedImage = "musesteamer-air-image"
+    static let hostedVideo = "ernie-wizshot-me"
+
+    /// Current official media must also be present in the relay menu.
+    static func allows(_ slot: NanoMuseSlot, at baseURL: String, model: String? = nil) -> Bool {
+        guard slot == .image || slot == .video else { return true }
+        guard let url = URLComponents(string: baseURL),
+              let official = URLComponents(string: NanoMuseCloud.defaultBase),
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased() else { return false }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        let officialPort = official.port ?? 443
+        return scheme != official.scheme?.lowercased()
+            || host != official.host?.lowercased()
+            || port != officialPort
+            || (slot == .image && model == hostedImage)
+            || (slot == .video && model == hostedVideo)
+    }
 }
 
 // MARK: - The phone's providers as slot providers
@@ -307,10 +327,12 @@ enum NanoMuseModelSlots {
     /// Whether a model of a provider of one's own can hold a conversation: it writes text and
     /// is not one of the picture or video models the same key lists.
     static func chats(_ entry: ModelEntry) -> Bool {
-        let modalities = entry.model.modalityOverride ?? entry.model.capabilities.supportedModalities
-        if !modalities.contains(.textOutput) && (modalities.contains(.imageOutput) || modalities.contains(.videoOutput)) { return false }
-        if NanoMuseImageGen.drawsNatively(entry.model.id) || NanoMuseVideoGen.looksLikeVideoModel(entry.model.id) { return false }
         let id = entry.model.id.lowercased()
+        let modalities = entry.model.modalityOverride ?? entry.model.capabilities.supportedModalities
+        let inst = ProviderConfigStore.shared.instance(for: entry.providerInstanceId)
+        let codexOAuthChat = inst?.providerType == .openAI && inst?.credentialType == .oauth && !id.hasPrefix("gpt-image-")
+        if !codexOAuthChat && !modalities.contains(.textOutput) && (modalities.contains(.imageOutput) || modalities.contains(.videoOutput)) { return false }
+        if NanoMuseImageGen.drawsNatively(entry.model.id) || NanoMuseVideoGen.looksLikeVideoModel(entry.model.id) { return false }
         return !["embed", "whisper", "tts", "rerank", "moderation"].contains { id.contains($0) }
     }
 
@@ -331,8 +353,9 @@ enum NanoMuseModelSlots {
         var names: [String: String] = [:]
         if !menu.isEmpty {
             for slot in NanoMuseSlot.allCases {
-                models[slot] = NanoMuseRelayMenu.models(for: slot, in: menu)
-                if let top = NanoMuseRelayMenu.recommended(for: slot, in: menu) { defaults[slot.defaultsKey] = top }
+                let ids = NanoMuseRelayMenu.models(for: slot, in: menu).filter { NanoMuseRelayMenu.allows(slot, at: NanoMuseCloud.baseURL, model: $0) }
+                models[slot] = ids
+                if let top = NanoMuseRelayMenu.recommended(for: slot, in: menu), ids.contains(top) { defaults[slot.defaultsKey] = top }
             }
             for m in menu {
                 if let id = m["id"] as? String, let name = m["name"] as? String, !name.isEmpty, name != id { names[id] = name }
@@ -345,9 +368,15 @@ enum NanoMuseModelSlots {
             models[.image] = entries.filter { NanoMuseImageGen.drawsNatively($0.model.id) || ($0.model.modalityOverride ?? $0.model.capabilities.supportedModalities) == [.textInput, .imageOutput] }.map(\.model.id)
             models[.video] = entries.filter { NanoMuseVideoGen.looksLikeVideoModel($0.model.id) }.map(\.model.id)
             names = displayNames(entries)
+            for slot in [NanoMuseSlot.image, .video] where !NanoMuseRelayMenu.allows(slot, at: NanoMuseCloud.baseURL) {
+                models[slot] = []
+            }
         }
-        // the relay chats, sees, draws and makes clips for every account; the menu only names the models
-        let capabilities = Set(NanoMuseSlot.allCases.map(\.capability))
+        // The hosted relay advertises only what its menu actually carries. In particular,
+        // signing in must not recreate retired image/video generation as an implicit fallback.
+        let capabilities = Set(NanoMuseSlot.allCases.compactMap { slot in
+            (models[slot] ?? []).isEmpty ? nil : slot.capability
+        })
         return NanoMuseSlotProvider(id: inst.id, label: NanoMuseCloud.label, isCloud: true, capabilities: capabilities, defaults: defaults, models: models, names: names)
     }
 

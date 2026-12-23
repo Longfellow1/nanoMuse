@@ -26,6 +26,10 @@ object SessionActivityTracker {
 
     private const val TAG = "SessionTracker"
 
+    // nanoMuse: cancellation is distinct from both failure and a completed reply.
+    private val cancelledReplies = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    fun markReplyIncomplete(sessionId: String) { cancelledReplies.add(sessionId) }
+
     private val _activeSessions = MutableStateFlow<Set<String>>(emptySet())
     val activeSessions: StateFlow<Set<String>> = _activeSessions.asStateFlow()
 
@@ -124,6 +128,17 @@ object SessionActivityTracker {
      * text and always inferred success). Set by [clearToolRunning];
      * defaults to [ToolOutcome.Unknown] until any tool finishes.
      */
+    data class SessionToolActivity(
+        val toolName: String? = null,
+        val toolTitle: String? = null,
+        val isRunning: Boolean = false,
+        val lastToolTitle: String? = null,
+        val lastOutcome: ToolOutcome = ToolOutcome.Unknown,
+    )
+
+    private val _sessionTools = MutableStateFlow<Map<String, SessionToolActivity>>(emptyMap())
+    val sessionTools: StateFlow<Map<String, SessionToolActivity>> = _sessionTools.asStateFlow()
+
     private val _lastToolOutcome = MutableStateFlow(ToolOutcome.Unknown)
     val lastToolOutcome: StateFlow<ToolOutcome> = _lastToolOutcome.asStateFlow()
 
@@ -198,7 +213,7 @@ object SessionActivityTracker {
      * state flows rather than tracking a derived flag.
      */
     private fun shouldRunService(): Boolean =
-        _activeSessions.value.isNotEmpty() || _presentSessions.value.isNotEmpty()
+        _activeSessions.value.isNotEmpty() || _presentSessions.value.isNotEmpty() || feedPreparationStop != null // nanoMuse
 
     /**
      * T50: per-session stream-cancel callbacks. Each ChatViewModel
@@ -212,6 +227,20 @@ object SessionActivityTracker {
      * the session is "active" but has no canceller.
      */
     private val streamCancellers = mutableMapOf<String, () -> Unit>()
+
+    // nanoMuse: keep a tool-free Feed request alive without marking a chat unread or sending a
+    // chat-completion notice. The Feed allows at most one such request. Called on Main.
+    @Volatile private var feedPreparationStop: (() -> Unit)? = null
+
+    fun setFeedPreparation(onStop: (() -> Unit)?) {
+        val wasIdle = !shouldRunService()
+        feedPreparationStop = onStop
+        when {
+            !shouldRunService() -> stopService()
+            wasIdle -> startServiceIfNeeded()
+            else -> updateService()
+        }
+    }
 
     /**
      * T180-bg-notif: per-session "task is finishing — was it cancelled?"
@@ -296,6 +325,9 @@ object SessionActivityTracker {
      * action can fan out to every running session.
      */
     fun setActive(sessionId: String, onStop: (() -> Unit)? = null) {
+        // nanoMuse: begin a distinct unread-completion lifecycle.
+        SessionBadgeStore.replies.started(sessionId)
+        cancelledReplies.remove(sessionId)
         val wasIdle = !shouldRunService()
         // [T-android-live-update-completed] Capture BEFORE mutating: a run
         // "begins" only on the empty → non-empty edge. A second concurrent
@@ -314,6 +346,7 @@ object SessionActivityTracker {
         _lastToolName.value = null
         _lastToolTitle.value = null
         _lastToolStatus.value = null
+        _sessionTools.value = _sessionTools.value + (sessionId to SessionToolActivity())
         // [T-android-live-update-completed] A new run supersedes any completed
         // resting state — drop the finish stamp so the notification goes back to
         // a live ticking timer instead of staying frozen at the previous total,
@@ -339,8 +372,22 @@ object SessionActivityTracker {
     fun setInactive(sessionId: String) {
         val wasActive = sessionId in _activeSessions.value
         _activeSessions.value = _activeSessions.value - sessionId
+        _sessionTools.value = _sessionTools.value.toMutableMap().apply {
+            val cur = this[sessionId]
+            if (cur != null) {
+                this[sessionId] = cur.copy(
+                    toolName = null,
+                    toolTitle = null,
+                    isRunning = false,
+                    lastOutcome = if (sessionId in pendingErrorFlag) ToolOutcome.Error else cur.lastOutcome,
+                )
+            }
+        }
         synchronized(streamCancellers) { streamCancellers.remove(sessionId) }
         val wasError = synchronized(pendingErrorFlag) { pendingErrorFlag.remove(sessionId) }
+        // nanoMuse: duplicate, failed, cancelled, and visible completions do not create unread badges.
+        val cancelled = cancelledReplies.remove(sessionId)
+        SessionBadgeStore.replies.finished(sessionId, wasActive && !wasError && !cancelled, sessionId in _presentSessions.value)
         Log.d(TAG, "Session deactivated: $sessionId (total: ${_activeSessions.value.size})")
 
         if (_activeSessions.value.isEmpty()) {
@@ -403,6 +450,8 @@ object SessionActivityTracker {
      * stream is in flight.
      */
     fun setPresent(sessionId: String) {
+        // nanoMuse: opening a reply marks it read, without clearing its pause indicator.
+        SessionBadgeStore.replies.opened(sessionId)
         if (sessionId in _presentSessions.value) return
         val wasIdle = !shouldRunService()
         _presentSessions.value = _presentSessions.value + sessionId
@@ -461,7 +510,7 @@ object SessionActivityTracker {
      * so iterating the live map would ConcurrentModificationException.
      */
     fun cancelAllActiveStreams() {
-        val snapshot = synchronized(streamCancellers) { streamCancellers.values.toList() }
+        val snapshot = synchronized(streamCancellers) { streamCancellers.values.toList() } + listOfNotNull(feedPreparationStop) // nanoMuse
         Log.d(TAG, "cancelAllActiveStreams: dispatching to ${snapshot.size} session(s)")
         for (cancel in snapshot) {
             try {
@@ -508,11 +557,30 @@ object SessionActivityTracker {
      * static per-tool label ("Browser"). Pass null/blank to fall back to
      * the per-tool label (existing behavior).
      */
-    fun updateToolStatus(status: String, toolName: String?, isRunning: Boolean, toolTitle: String?) {
+    fun updateToolStatus(
+        status: String,
+        toolName: String?,
+        isRunning: Boolean,
+        toolTitle: String?,
+        sessionId: String? = null,
+    ) {
+        val cleanTitle = toolTitle?.takeIf { it.isNotBlank() }
         _currentToolStatus.value = status
         _currentToolName.value = toolName
-        _currentToolTitle.value = toolTitle?.takeIf { it.isNotBlank() }
+        _currentToolTitle.value = cleanTitle
         _isToolRunning.value = isRunning
+        val sid = sessionId ?: _currentSessionId.value
+        if (sid != null) {
+            val prev = _sessionTools.value[sid] ?: SessionToolActivity()
+            _sessionTools.value = _sessionTools.value + (
+                sid to prev.copy(
+                    toolName = toolName,
+                    toolTitle = cleanTitle,
+                    isRunning = isRunning,
+                    lastOutcome = if (isRunning) ToolOutcome.Unknown else prev.lastOutcome,
+                )
+            )
+        }
         // [T-overlay-glyph-typed-outcome] Starting a new tool clears the
         // previous outcome so the overlay glyph (which reads
         // lastToolOutcome) does not leak the prior result into the new
@@ -529,7 +597,22 @@ object SessionActivityTracker {
      * SUCCESS/FAILED/TIMEOUT/CANCELLED so the notification stops
      * showing an active progress bar.
      */
-    fun clearToolRunning(outcome: ToolOutcome = ToolOutcome.Unknown) {
+    fun clearToolRunning(outcome: ToolOutcome = ToolOutcome.Unknown, sessionId: String? = null) {
+        val sid = sessionId ?: _currentSessionId.value
+        if (sid != null) {
+            val prev = _sessionTools.value[sid]
+            if (prev != null && (prev.isRunning || prev.toolName != null)) {
+                _sessionTools.value = _sessionTools.value + (
+                    sid to prev.copy(
+                        toolName = null,
+                        toolTitle = null,
+                        isRunning = false,
+                        lastToolTitle = prev.toolTitle ?: prev.lastToolTitle,
+                        lastOutcome = outcome,
+                    )
+                )
+            }
+        }
         if (!_isToolRunning.value && _currentToolName.value == null) return
         // Snapshot identity + status before wiping the live values so the
         // overlay's post-completion render has something concrete to show.
@@ -578,7 +661,7 @@ object SessionActivityTracker {
      */
     private fun sessionCountForNotification(): Int =
         if (_activeSessions.value.isNotEmpty()) _activeSessions.value.size
-        else _presentSessions.value.size
+        else maxOf(_presentSessions.value.size, if (feedPreparationStop != null) 1 else 0) // nanoMuse
 
     /**
      * Tool status fallback: when nothing is streaming, expose "In session"
@@ -611,6 +694,8 @@ object SessionActivityTracker {
                     if (activeCount == 1) "1 task running" else "$activeCount tasks running"
                 }
             }
+            feedPreparationStop != null -> // nanoMuse: no personal record in the status notification
+                ctx?.getString(com.openminis.app.R.string.nm_feed_routine_label) ?: "Feed"
             _presentSessions.value.isNotEmpty() ->
                 ctx?.getString(com.openminis.app.R.string.notif_in_session) ?: "In session"
             else -> "Idle"

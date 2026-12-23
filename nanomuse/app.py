@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import os
 import uuid
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -14,13 +17,29 @@ from nanomuse.background import spawn
 from nanomuse.calendar import CalendarFeeds
 from nanomuse.cloud import CLOUD_KEY, DEFAULT_GUI_MODEL, model_url
 from nanomuse.computer.link import ComputerLink
-from nanomuse.config import CHATGPT_PROVIDER, PROTOCOLS, LLMSettings, Settings
+from nanomuse.config import (
+    CHATGPT_PROVIDER,
+    PROTOCOLS,
+    UNATTENDED_MODES,
+    LLMSettings,
+    ReviewSettings,
+    Settings,
+)
 from nanomuse.contacts import ContactBook
-from nanomuse.goals import GoalStore
+from nanomuse.goals import Goal, GoalStore
+from nanomuse.goals.contracts import collect_workspace_evidence
+from nanomuse.goals.evaluation import Contract, Evidence
+from nanomuse.goals.shadow import (
+    ShadowGoalObserver,
+    is_host_alive,
+    register_live_host,
+    unregister_live_host,
+)
 from nanomuse.llm import BaseLLM, catalogue, create_llm
 from nanomuse.llm.catalogue import Provider
 from nanomuse.logger import logger, setup_logging
 from nanomuse.memory import Embedder, MemoryIndex, MemoryStore
+from nanomuse.persona_docs import PersonaDocStore
 from nanomuse.phone import PhoneLink
 from nanomuse.phone.operator import AUTO_LANGUAGE, COMPUTER, PhoneOperator
 from nanomuse.reminders import ReminderStore
@@ -28,6 +47,7 @@ from nanomuse.runtime import device, device_mcp_server
 from nanomuse.sandbox import Sandbox
 from nanomuse.search import WebSearchProvider
 from nanomuse.sentinel import AuditLog, Sentinel
+from nanomuse.sentinel.review import ReviewClient, SentinelReviewer
 from nanomuse.skills import SkillLibrary
 from nanomuse.tools import (
     AskUser,
@@ -38,6 +58,7 @@ from nanomuse.tools import (
     Forget,
     Goals,
     MCPManager,
+    ProfileDoc,
     PythonExecute,
     ReadEmails,
     Recall,
@@ -84,6 +105,21 @@ class NanoMuseApp:
         self.embedder: Embedder | None = None
         self.attach_embedder()
         self.goals = GoalStore(settings.goals_db)
+        self.shadow_goals = ShadowGoalObserver(
+            settings.goal_shadow_db, enabled=settings.agent.goal_shadow_eval
+        )
+        self.goal_contract_provider: Callable[[Goal], Contract | None] | None = lambda goal: (
+            self.goals.get_contract(goal.id)
+        )
+        self.goal_evidence_collector: (
+            Callable[[Goal, Contract | None, str, int], Sequence[Evidence]] | None
+        ) = lambda goal, contract, run_id, attempt: collect_workspace_evidence(
+            goal,
+            contract,
+            run_id,
+            attempt,
+            workspace=self.settings.agent.workspace,
+        )
         self.reminders = ReminderStore(settings.reminders_db)
         self.triggers = TriggerStore(settings.triggers_db)
         self.calendar = CalendarFeeds(
@@ -103,8 +139,17 @@ class NanoMuseApp:
             ui=ui,
             vault=self.vault,
             persistent_approvals_file=settings.data_dir / "approvals.json",
+            memory=self.memory,
         )
         self.llm = llm or self.make_llm()
+        self.reviewer = SentinelReviewer(
+            settings=lambda: self.settings.sentinel.review,
+            client=self.make_review_llm,
+            audit=self.audit,
+            redact=self.vault.redact,
+            known_secrets=self.review_known_secrets,
+        )
+        self.sentinel.reviewer = self.reviewer
         # Holds: the person takes the browser, the screen or the phone over for a while and
         # the tools wait (docs/browser.md). The server routes the cards; the CLI has none.
         self.holds = Holds(emit=getattr(ui, "on_hold", None))
@@ -134,6 +179,7 @@ class NanoMuseApp:
                 shots_dir=settings.agent.workspace / "screenshots",
                 on_event=getattr(ui, "on_hands", None),
             )
+        self.docs = PersonaDocStore(settings.data_dir)
         self.tools = self._build_tools()
         self.agent = MuseAgent(
             settings=settings,
@@ -202,6 +248,83 @@ class NanoMuseApp:
             return True
         base = str(llm.base_url or "").rstrip("/")
         return bool(base) and base == model_url(self.settings.cloud.base_url).rstrip("/")
+
+    def review_llm_settings(
+        self, review: ReviewSettings | None = None, execution_llm: BaseLLM | None = None
+    ) -> LLMSettings:
+        """Derive the review slot without resolving credentials into plaintext.
+
+        A changed provider or endpoint never inherits the execution slot's key, headers,
+        request body, or proxy. An explicit model alone stays on that slot's endpoint.
+        """
+        review = review or self.settings.sentinel.review
+        current = execution_llm or self.llm
+        while isinstance(inner := getattr(current, "inner", None), BaseLLM):
+            current = inner
+        active = getattr(current, "settings", None)
+        if not isinstance(active, LLMSettings):
+            active = self.settings.llm
+        provider = review.provider or active.provider
+        base_url: str | None = review.base_url
+        if not base_url:
+            base_url = review.endpoint if provider != active.provider else active.endpoint
+        same_endpoint = provider == active.provider and (base_url or "").rstrip("/") == (
+            active.endpoint or ""
+        ).rstrip("/")
+        return LLMSettings(
+            provider=provider,
+            model=review.model or active.model or str(getattr(current, "model", "") or ""),
+            base_url=base_url,
+            api_key=review.api_key or (active.api_key if same_endpoint else ""),
+            extra_headers=dict(active.extra_headers) if same_endpoint else {},
+            extra_body=dict(active.extra_body) if same_endpoint else {},
+            proxy=active.proxy if same_endpoint else "",
+            tool_mode="native",
+            vision="off",
+            stream=False,
+            temperature=0.0,
+            max_tokens=review.max_output_tokens,
+            max_retries=0,
+            timeout=review.timeout,
+        )
+
+    def make_review_llm(
+        self, review: ReviewSettings, execution_llm: BaseLLM | None = None
+    ) -> ReviewClient:
+        """Use the actual turn's model by default, with an independent message list."""
+        settings = self.review_llm_settings(review, execution_llm)
+        if not review.configured and not review.api_key:
+            return ReviewClient(
+                execution_llm or self.llm, settings.provider, settings.model, owned=False
+            )
+        if self.vault.has_placeholders(settings.api_key):
+            key = self.vault.resolve(settings.api_key, strict=False)
+            if self.vault.has_placeholders(key):
+                key = ""
+            settings = settings.model_copy(update={"api_key": key})
+        return ReviewClient(
+            create_llm(settings, data_dir=self.settings.data_dir),
+            settings.provider,
+            settings.model,
+            owned=True,
+        )
+
+    def review_known_secrets(self, execution_llm: BaseLLM | None = None) -> list[str]:
+        """Known plaintext client credentials also need masking outside named secret fields."""
+        values = [self.settings.llm.api_key, self.settings.sentinel.review.api_key]
+        values.extend(self.settings.llm.extra_headers.values())
+        for client in (self.llm, execution_llm):
+            if client is None:
+                continue
+            while isinstance(inner := getattr(client, "inner", None), BaseLLM):
+                client = inner
+            config = getattr(client, "settings", None)
+            if isinstance(config, LLMSettings):
+                values.append(config.api_key)
+                values.extend(config.extra_headers.values())
+        # Vault values are handled by vault.redact; preserve unresolved placeholders as
+        # placeholders. None of these values enters the prompt or observation log.
+        return [value for value in values if value and not self.vault.has_placeholders(value)]
 
     def cloud_signed_in(self) -> bool:
         """Whether the account is signed in on this runtime (the Cloud key is in the vault),
@@ -331,7 +454,10 @@ class NanoMuseApp:
         )
         if self.memory is not None:
             tools.add(
-                Remember(store=self.memory), Recall(store=self.memory), Forget(store=self.memory)
+                Remember(store=self.memory),
+                Recall(store=self.memory),
+                Forget(store=self.memory),
+                ProfileDoc(docs=self.docs),
             )
         if s.connectors.email.enabled:
             tools.add(
@@ -410,7 +536,14 @@ class NanoMuseApp:
             muse = str(self.settings.agent.name or "nanoMuse")
             return await self.sentinel.allow_app(app_id, label, muse)
 
-        act = ComputerAct(link=self.computer, gui=gui, holds=self.holds, app_gate=app_gate)
+        act = ComputerAct(
+            link=self.computer,
+            gui=gui,
+            holds=self.holds,
+            app_gate=app_gate,
+            unattended=lambda: self.settings.sentinel.mode in UNATTENDED_MODES,
+            can_hand_over=self.sentinel.allows_interactive_handoff,
+        )
 
         def language() -> str:
             lang = self.settings.agent.language
@@ -460,12 +593,14 @@ class NanoMuseApp:
                 self.tools.remove(name)
 
     def trigger_kinds(self) -> dict[str, bool]:
-        """Which trigger kinds have their connector: mail needs the mailbox, event the calendar."""
+        """Which trigger kinds have their connector: mail needs the mailbox, event the
+        calendar, device a Cloud account with this computer joining the hub."""
         s = self.settings
         return {
             "mail": bool(s.connectors.email.enabled and s.connectors.email.imap_host),
             "event": bool(s.connectors.calendar.enabled and s.connectors.calendar.feeds),
             "hook": True,
+            "device": bool(s.hub.enabled and self.cloud_signed_in()),
         }
 
     async def start(self) -> NanoMuseApp:
@@ -476,6 +611,7 @@ class NanoMuseApp:
         return self
 
     async def close(self) -> None:
+        await self.reviewer.close()
         await self.tools.cleanup()
         if self.mcp is not None:
             await self.mcp.close()
@@ -485,6 +621,7 @@ class NanoMuseApp:
         if self.memory is not None:
             self.memory.close()
         self.goals.close()
+        self.shadow_goals.close()
         self.reminders.close()
         self.triggers.close()
 
@@ -494,18 +631,129 @@ class NanoMuseApp:
     async def __aexit__(self, *exc: object) -> None:
         await self.close()
 
+    def resolve_goal_contract(self, goal: Goal) -> Contract | None:
+        if self.goal_contract_provider is None:
+            return None
+        try:
+            contract = self.goal_contract_provider(goal)
+            if contract is not None and contract.goal_id != goal.id:
+                raise ValueError(f"contract goal_id {contract.goal_id!r} != {goal.id!r}")
+            return contract
+        except Exception as exc:  # noqa: BLE001 - shadow contract failure must stay isolated
+            logger.warning("goal contract provider failed for {}: {}", goal.id, exc)
+            return None
+
+    def collect_goal_evidence(
+        self, goal: Goal, contract: Contract | None, run_id: str, attempt: int
+    ) -> list[Evidence]:
+        if self.goal_evidence_collector is None:
+            return []
+        try:
+            return list(self.goal_evidence_collector(goal, contract, run_id, attempt))
+        except Exception as exc:  # noqa: BLE001 - shadow evidence failure must stay isolated
+            logger.warning("goal evidence collector failed for {}: {}", goal.id, exc)
+            return []
+
+    async def collect_goal_evidence_async(
+        self, goal: Goal, contract: Contract | None, run_id: str, attempt: int
+    ) -> list[Evidence]:
+        """Collect goal evidence off the event loop thread for async callers."""
+        if self.goal_evidence_collector is None:
+            return []
+        return await asyncio.to_thread(self.collect_goal_evidence, goal, contract, run_id, attempt)
+
     # ------------------------------------------------------------------ high-level ops
     async def run(self, task: str) -> str:
         return await self.agent.run(task)
 
-    async def advance_goal(self, goal_id: str) -> str:
+    async def advance_goal(self, goal_id: str, *, source: str = "cli_run") -> str:
         goal = self.goals.get(goal_id)
         if goal is None:
             raise ValueError(f"no goal {goal_id}")
         if goal.status != "active":
             raise ValueError(f"goal {goal_id} is {goal.status}")
-        self.agent.reset()
-        return await self.agent.run(prompts.ADVANCE_GOAL_PROMPT.format(goal=goal.render()))
+        run_id = f"{source}:{uuid.uuid4().hex}"
+        attempt = 1
+        host_id = f"cli:{os.getpid()}:{run_id}"
+        shadow_active = False
+        contract: Contract | None = None
+        if self.shadow_goals.enabled:
+            self.shadow_goals.recover_stale_runs(is_host_alive=is_host_alive)
+            register_live_host(host_id)
+            contract = self.resolve_goal_contract(goal)
+            rec = self.shadow_goals.begin_run(
+                run_id,
+                goal_id=goal.id,
+                source=source,
+                attempt=attempt,
+                host_id=host_id,
+                contract=contract,
+                goal_store_status=goal.status,
+            )
+            shadow_active = rec is not None and rec.created and rec.host_id == host_id
+        outcome: str = "failed"
+        stop_reason = "error"
+        evidence: list[Evidence] = []
+        try:
+            self.agent.reset()
+            surfacing = prompts.SURFACING.get("default", "")
+            reply = await self.agent.run(
+                prompts.ADVANCE_GOAL_PROMPT.format(goal=goal.render(), surfacing=surfacing),
+                run="goal",
+            )
+            budget_stopped = str(self.agent.last_budget.get("stopped") or "")
+            if budget_stopped:
+                outcome = "failed"
+                stop_reason = f"budget:{budget_stopped}"
+            elif self.agent.last_stop_reason in ("step_limit", "terminate_failure"):
+                outcome = "failed"
+                stop_reason = self.agent.last_stop_reason
+            else:
+                outcome = "completed"
+                stop_reason = self.agent.last_stop_reason or "normal"
+            if shadow_active:
+                evidence = await self.collect_goal_evidence_async(goal, contract, run_id, attempt)
+            return reply
+        except asyncio.CancelledError:
+            outcome = "interrupted"
+            stop_reason = "cli_interrupt"
+            evidence = []
+            raise
+        except Exception as exc:
+            outcome = "failed"
+            stop_reason = type(exc).__name__
+            if shadow_active:
+                try:
+                    evidence = await self.collect_goal_evidence_async(
+                        goal, contract, run_id, attempt
+                    )
+                except asyncio.CancelledError:
+                    outcome = "interrupted"
+                    stop_reason = "cli_interrupt"
+                    evidence = []
+                    raise
+            raise
+        finally:
+            try:
+                if shadow_active:
+                    try:
+                        latest = self.goals.get(goal.id)
+                        store_status = latest.status if latest is not None else goal.status
+                    except Exception as exc:  # noqa: BLE001
+                        self.shadow_goals.note_external_loss(exc)
+                        store_status = ""
+                    self.shadow_goals.finish_run(
+                        run_id,
+                        attempt,
+                        state=outcome,
+                        stop_reason=stop_reason,
+                        evidence=evidence,
+                        key_calls=self.agent.last_turn_calls,
+                        goal_store_status=store_status,
+                    )
+            finally:
+                if self.shadow_goals.enabled:
+                    unregister_live_host(host_id)
 
 
 __all__ = ["NanoMuseApp"]

@@ -180,6 +180,10 @@ class LLMResponse(BaseModel):
     finish_reason: str | None = None
     usage: dict[str, Any] = Field(default_factory=dict)
     model: str | None = None
+    # the id nanoMuse Cloud gave the turn it kept (``cloud``), or the id this runtime sent
+    # the turn up under from the person's own key (``own``); "" when neither
+    request_id: str = ""
+    turn_source: str = ""
 
     def to_message(self) -> Message:
         return Message.assistant(
@@ -196,6 +200,8 @@ class ToolResult(BaseModel):
     system: str | None = None
     # Set by control tools (terminate) to stop the loop.
     stop: bool = False
+    # Set by Sentinel when a call is denied or refused before execution.
+    blocked: bool = False
     # Pictures that go with the output (absolute paths in the workspace): a phone screenshot.
     # The agent shows them to the model when it takes images; the text stands alone otherwise.
     images: list[str] | None = None

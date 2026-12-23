@@ -9,14 +9,230 @@ from nanomuse.llm import catalogue
 from nanomuse.llm.factory import create_llm
 
 
-def test_the_packaged_file_is_read_once_and_has_the_twenty_one_providers():
+def test_the_packaged_file_is_read_once_and_has_the_thirty_one_providers():
     cat = catalogue.load()
     assert cat.source.endswith("providers.json")
-    assert len(cat.providers) == 21
+    assert len(cat.providers) == 31
     assert cat.get("bailian").capabilities == ["chat", "vision", "image", "video"]
     assert cat.get("nowhere") is None
     # the same object on every call
     assert catalogue.load() is cat
+
+
+def test_api_route_uses_openai_chat_without_advertising_unverified_capabilities():
+    cat = catalogue.load()
+    provider = cat.get("api-route")
+    assert provider is not None
+    assert provider.auth == ["key"]
+    assert provider.key_url == "https://www.api-route.com/api-keys"
+    assert provider.capabilities == ["chat"]
+    assert provider.defaults == {"chat": "gpt-6.1-sol"}
+    assert provider in cat.providers_for("chat", "global")
+    for capability in ("vision", "image", "video"):
+        assert provider not in cat.providers_for(capability, "global")
+    assert check_provider("api-route") == "api-route"
+    assert resolve_provider("api-route", None) == (
+        "openai",
+        "https://global.api-route.com/v1",
+    )
+    settings = LLMSettings(provider="api-route")
+    assert settings.protocol == "openai"
+    assert settings.endpoint == provider.base_url
+    assert settings.model == "gpt-6.1-sol"
+    assert LLMSettings(provider="api-route", model="custom-model").model == "custom-model"
+
+
+def test_opper_uses_openai_chat_without_advertising_unverified_capabilities():
+    cat = catalogue.load()
+    provider = cat.get("opper")
+    assert provider is not None
+    assert provider.auth == ["key"]
+    assert provider.key_url == "https://platform.opper.ai"
+    assert provider.capabilities == ["chat"]
+    assert provider.defaults == {"chat": "claude-sonnet-4-6"}
+    assert provider in cat.providers_for("chat", "global")
+    for capability in ("vision", "image", "video"):
+        assert provider not in cat.providers_for(capability, "global")
+    assert check_provider("opper") == "opper"
+    assert resolve_provider("opper", None) == (
+        "openai",
+        "https://api.opper.ai/v3/compat",
+    )
+    settings = LLMSettings(provider="opper")
+    assert settings.protocol == "openai"
+    assert settings.endpoint == provider.base_url
+    assert settings.model == "claude-sonnet-4-6"
+    assert LLMSettings(provider="opper", model="gpt-5.4-mini").model == "gpt-5.4-mini"
+
+
+def test_atmorouter_uses_openai_chat_without_advertising_unverified_capabilities():
+    cat = catalogue.load()
+    provider = cat.get("atmorouter")
+    assert provider is not None
+    assert provider.auth == ["key"]
+    assert provider.key_url == "https://atmorouter.dev/dashboard/keys"
+    assert provider.capabilities == ["chat"]
+    assert provider.defaults == {"chat": "cc/claude-sonnet-4-6"}
+    assert provider in cat.providers_for("chat", "global")
+    for capability in ("vision", "image", "video"):
+        assert provider not in cat.providers_for(capability, "global")
+    assert check_provider("atmorouter") == "atmorouter"
+    assert resolve_provider("atmorouter", None) == (
+        "openai",
+        "https://atmorouter.dev/v1",
+    )
+    settings = LLMSettings(provider="atmorouter")
+    assert settings.protocol == "openai"
+    assert settings.endpoint == provider.base_url
+    assert settings.model == "cc/claude-sonnet-4-6"
+    assert LLMSettings(provider="atmorouter", model="zai/glm-5.3").model == "zai/glm-5.3"
+
+
+def test_uberllm_uses_openai_chat_without_advertising_unverified_capabilities():
+    cat = catalogue.load()
+    provider = cat.get("uberllm")
+    assert provider is not None
+    assert provider.name == "MartLLM"
+    assert provider.auth == ["key"]
+    assert provider.key_url == "https://martllm.com/signup"
+    assert provider.capabilities == ["chat"]
+    assert provider.defaults == {"chat": "openai/gpt-5.4-mini"}
+    assert provider in cat.providers_for("chat", "global")
+    for capability in ("vision", "image", "video"):
+        assert provider not in cat.providers_for(capability, "global")
+    assert check_provider("uberllm") == "uberllm"
+    # Existing profiles can resolve the saved key by provider ID without storing a URL.
+    assert resolve_provider("uberllm", None) == (
+        "openai",
+        "https://api.uberllm.dev/v1",
+    )
+    settings = LLMSettings(provider="uberllm")
+    assert settings.protocol == "openai"
+    assert settings.endpoint == provider.base_url
+    assert settings.model == "openai/gpt-5.4-mini"
+    assert LLMSettings(provider="uberllm", model="qwen/qwen3-32b").model == "qwen/qwen3-32b"
+
+
+def test_trustedrouter_uses_openai_chat_without_advertising_unverified_capabilities():
+    cat = catalogue.load()
+    provider = cat.get("trustedrouter")
+    assert provider is not None
+    assert provider.auth == ["key"]
+    assert provider.key_url == "https://trustedrouter.com/console/api-keys"
+    assert provider.capabilities == ["chat"]
+    assert provider.defaults == {"chat": "deepseek/deepseek-v4-flash"}
+    assert provider in cat.providers_for("chat", "global")
+    for capability in ("vision", "image", "video"):
+        assert provider not in cat.providers_for(capability, "global")
+    assert check_provider("trustedrouter") == "trustedrouter"
+    assert resolve_provider("trustedrouter", None) == (
+        "openai",
+        "https://api.trustedrouter.com/v1",
+    )
+    settings = LLMSettings(provider="trustedrouter")
+    assert settings.protocol == "openai"
+    assert settings.endpoint == provider.base_url
+    assert settings.model == "deepseek/deepseek-v4-flash"
+    assert (
+        LLMSettings(provider="trustedrouter", model="anthropic/claude-sonnet-4.5").model
+        == "anthropic/claude-sonnet-4.5"
+    )
+
+
+def test_synap_uses_openai_chat_without_advertising_unverified_capabilities():
+    cat = catalogue.load()
+    provider = cat.get("synap")
+    assert provider is not None
+    assert provider.auth == ["key"]
+    assert provider.key_url == "https://synap402.com/account.html#keys"
+    assert provider.capabilities == ["chat"]
+    assert provider.defaults == {"chat": "qwen3-coder-30b"}
+    assert provider in cat.providers_for("chat", "global")
+    for capability in ("vision", "image", "video"):
+        assert provider not in cat.providers_for(capability, "global")
+    assert check_provider("synap") == "synap"
+    assert resolve_provider("synap", None) == (
+        "openai",
+        "https://synap402.com/v1",
+    )
+    settings = LLMSettings(provider="synap")
+    assert settings.protocol == "openai"
+    assert settings.endpoint == provider.base_url
+    assert settings.model == "qwen3-coder-30b"
+    assert LLMSettings(provider="synap", model="gpt-oss-20b").model == "gpt-oss-20b"
+
+
+def test_llmtr_uses_openai_chat_without_advertising_unverified_capabilities():
+    cat = catalogue.load()
+    provider = cat.get("llmtr")
+    assert provider is not None
+    assert provider.auth == ["key"]
+    assert provider.key_url == "https://llmtr.com/dashboard/keys"
+    assert provider.capabilities == ["chat"]
+    assert provider.defaults == {"chat": "qwen/qwen3.8-flash"}
+    assert provider in cat.providers_for("chat", "global")
+    for capability in ("vision", "image", "video"):
+        assert provider not in cat.providers_for(capability, "global")
+    assert check_provider("llmtr") == "llmtr"
+    assert resolve_provider("llmtr", None) == (
+        "openai",
+        "https://llmtr.com/v1",
+    )
+    settings = LLMSettings(provider="llmtr")
+    assert settings.protocol == "openai"
+    assert settings.endpoint == provider.base_url
+    assert settings.model == "qwen/qwen3.8-flash"
+    assert LLMSettings(provider="llmtr", model="mistral/devstral-medium-latest").model == (
+        "mistral/devstral-medium-latest"
+    )
+
+
+def test_worldrouter_uses_openai_chat_without_advertising_unverified_capabilities():
+    cat = catalogue.load()
+    provider = cat.get("worldrouter")
+    assert provider is not None
+    assert provider.auth == ["key"]
+    assert provider.key_url == "https://www.worldrouter.ai/dashboard/api-keys"
+    assert provider.capabilities == ["chat"]
+    assert provider.defaults == {"chat": "deepseek-v4-flash"}
+    assert provider in cat.providers_for("chat", "global")
+    for capability in ("vision", "image", "video"):
+        assert provider not in cat.providers_for(capability, "global")
+    assert check_provider("worldrouter") == "worldrouter"
+    assert resolve_provider("worldrouter", None) == (
+        "openai",
+        "https://inference-api.worldrouter.ai/v1",
+    )
+    settings = LLMSettings(provider="worldrouter")
+    assert settings.protocol == "openai"
+    assert settings.endpoint == provider.base_url
+    assert settings.model == "deepseek-v4-flash"
+    assert LLMSettings(provider="worldrouter", model="claude-sonnet-5-5").model == (
+        "claude-sonnet-5-5"
+    )
+
+
+def test_aimlapi_uses_openai_chat_without_advertising_unverified_capabilities():
+    cat = catalogue.load()
+    provider = cat.get("aimlapi")
+    assert provider is not None
+    assert provider.name == "AI/ML API"
+    assert provider.auth == ["key"]
+    assert provider.key_url == "https://aimlapi.com/app/keys"
+    assert provider.capabilities == ["chat"]
+    assert provider.defaults == {"chat": "deepseek/deepseek-v4-flash"}
+    assert provider in cat.providers_for("chat", "global")
+    for capability in ("vision", "image", "video"):
+        assert provider not in cat.providers_for(capability, "global")
+    assert check_provider("aimlapi") == "aimlapi"
+    assert resolve_provider("aimlapi", None) == ("openai", "https://api.aimlapi.com/v1")
+    settings = LLMSettings(provider="aimlapi")
+    assert settings.protocol == "openai"
+    assert settings.endpoint == provider.base_url
+    assert settings.model == "deepseek/deepseek-v4-flash"
+    assert LLMSettings(provider="aimlapi", model="openai/gpt-4.1-mini").model == (
+        "openai/gpt-4.1-mini"
+    )
 
 
 def test_providers_for_a_capability_in_a_region_keeps_the_catalogue_order():
@@ -59,6 +275,15 @@ def test_by_base_url_finds_the_entry_for_a_host_or_nothing():
     assert cat.by_base_url("https://api.deepseek.com").id == "deepseek"
     assert cat.by_base_url("https://dashscope.aliyuncs.com/compatible-mode/v1").id == "bailian"
     assert cat.by_base_url("https://gateway.example.net/v1") is None
+    # a vendor on a domain of its own never stands for its whole top-level domain
+    assert cat.by_base_url("https://gateway.example.com/v1") is None
+    assert cat.by_base_url("https://gateway.example.ai/v1") is None
+    assert cat.by_base_url("https://gateway.example.dev/v1") is None
+    assert cat.by_base_url("https://eu.openrouter.ai/api/v1").id == "openrouter"
+    assert cat.by_base_url("https://llmtr.com/v1").id == "llmtr"
+    assert cat.by_base_url("https://inference-api.worldrouter.ai/v1").id == "worldrouter"
+    assert cat.by_base_url("https://api.aimlapi.com/v1").id == "aimlapi"
+    assert cat.by_base_url("https://api.aimlapi.com.example.net/v1") is None
     assert cat.by_base_url("") is None
     # two editions on one host are told apart by the whole address, the host is only the fallback
     assert cat.by_base_url("https://opencode.ai/zen/v1").id == "opencode-zen"

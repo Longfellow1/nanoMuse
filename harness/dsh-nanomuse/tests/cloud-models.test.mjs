@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { Service } from '@deepseek-ai/cordis'
-import NanomuseCloud, { API_PREFIX, LLM_ROW, PROVIDER_ID, TOKEN_REF } from '../lib/cloud.js'
+import NanomuseCloud, { API_PREFIX, LLM_ROW, PROVIDER_ID, TOKEN_REF, relayMediaEnabled } from '../lib/cloud.js'
 import { editImage, generateImage, imageShapeOf } from '../lib/images.js'
 import { clientConfig } from '../lib/hands-tools.js'
 
@@ -72,7 +72,7 @@ const ACCOUNT_MODELS = [
   { id: 'wan2.2-i2v-flash', name: 'Wan', kind: 'video' },
 ]
 
-async function cloud({ signedIn = false, defaultModel } = {}) {
+async function cloud({ signedIn = false, defaultModel, baseURL = 'https://relay.invalid' } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'nm-models-'))
   const statePath = join(home, 'cloud.json')
   const fake = fakeContext({ defaultModel })
@@ -82,7 +82,7 @@ async function cloud({ signedIn = false, defaultModel } = {}) {
   } else {
     await writeFile(statePath, JSON.stringify({ update: { checkedAt: Date.now() } }))
   }
-  const svc = new NanomuseCloud(fake.ctx, { baseURL: 'https://relay.invalid', deviceName: 'test-desktop', statePath })
+  const svc = new NanomuseCloud(fake.ctx, { baseURL, deviceName: 'test-desktop', statePath })
   svc.hub.start = () => undefined
   svc.refresh = async () => svc.status()
   await svc[Service.init]()
@@ -100,6 +100,97 @@ async function cloud({ signedIn = false, defaultModel } = {}) {
 }
 
 const BAILIAN_MODELS = ['deepseek-v4.1-flash', 'qwen3.8-27b', 'qwen3-vl-plus', 'qwen-image-3.0', 'wan2.2-i2v-flash']
+
+test('Cloud refresh persists capacity-only changes and preserves editable model limits', async () => {
+  const out = await cloud({ signedIn: true })
+  try {
+    out.svc.state.models = out.svc.state.models.map((m) => ({ ...m, inputModalities: ['text'] }))
+    let models = ACCOUNT_MODELS.filter((m) => m.kind === 'chat').map((m) => ({
+      ...m, inputModalities: ['text'], contextWindow: 98304, maxTokens: 4096,
+    }))
+    out.svc.relay.me = async () => (await out.state()).account
+    out.svc.relay.models = async () => models
+    out.svc.profile.pull = async () => undefined
+    out.settings[LLM_ROW].providers[PROVIDER_ID] = {
+      models: [{ id: models[0].id, contextWindow: 32000, maxTokens: 1024 }],
+    }
+    await NanomuseCloud.prototype.refresh.call(out.svc)
+    assert.equal(out.svc.capacityModels()[0].contextWindow, 98304)
+    assert.equal(out.settings[LLM_ROW].providers[PROVIDER_ID].models[0].contextWindow, 32000)
+    assert.equal(out.settings[LLM_ROW].providers[PROVIDER_ID].models[0].maxTokens, 1024)
+    assert.equal((await out.state()).models[0].contextWindow, 98304)
+    const raw = { nanomuse: { models: [{ id: models[0].id }] } }
+    const first = out.svc.providerDefaults(raw)
+    assert.equal(first.nanomuse.models[0].contextWindow, 98304)
+    assert.equal(out.svc.providerDefaults(raw), first)
+    models = models.map((m, i) => i === 0 ? { ...m, contextWindow: 65536 } : m)
+    await NanomuseCloud.prototype.refresh.call(out.svc)
+    assert.equal((await out.state()).models[0].contextWindow, 65536)
+    assert.equal(out.svc.providerDefaults(raw).nanomuse.models[0].contextWindow, 65536)
+    assert.notEqual(out.svc.providerDefaults(raw), first)
+    assert.equal(out.settings[LLM_ROW].providers[PROVIDER_ID].models[0].contextWindow, 32000)
+  } finally { await out.done() }
+})
+
+test('the public Cloud ignores retired media models left in an older local snapshot', async () => {
+  assert.equal(relayMediaEnabled('https://cloud.nanomuse.cn/'), false)
+  assert.equal(relayMediaEnabled('https://relay.example/v1'), true)
+  const out = await cloud({ signedIn: true, baseURL: 'https://cloud.nanomuse.cn' })
+  try {
+    const view = (await out.api('GET', '/models')).body
+    assert.deepEqual(view.slots.image.options, [])
+    assert.deepEqual(view.slots.video.options, [])
+    assert.equal(await out.svc.imageEndpoint(), undefined)
+    assert.equal(await out.svc.imageEndpoint({ cloud: true }), undefined)
+    assert.equal(await out.svc.videoEndpoint(), undefined)
+    assert.equal(await out.svc.videoEndpoint({ cloud: true }), undefined)
+    assert.doesNotMatch(out.svc.capabilities().join(','), /image|video/)
+    await out.svc.profile.wearLocal({ avatar: 'face', faceId: 'abcdef' })
+    const animate = await out.api('POST', '/media/animate', { cloud: true })
+    assert.equal(animate.status, 409)
+    assert.equal(animate.body.error.code, 'no_video_model', 'signed in without video is not signed out')
+  } finally {
+    await out.done()
+  }
+})
+
+test('public Cloud keeps current media from the menu and routes Wizshot to the material form', async () => {
+  const out = await cloud({ signedIn: true, baseURL: 'https://cloud.nanomuse.cn' })
+  try {
+    const image = 'musesteamer-air-image'
+    const video = 'ernie-wizshot-me'
+    out.svc.state.models.push({ id: image, kind: 'image' }, { id: video, kind: 'video' })
+    out.svc.state.media = { imageProvider: PROVIDER_ID, imageModel: 'qwen-image-3.0', videoProvider: PROVIDER_ID, videoModel: 'wan2.2-i2v-flash' }
+    const view = (await out.api('GET', '/models')).body
+    assert.deepEqual(view.slots.image.options.map((m) => m.id), [image])
+    assert.deepEqual(view.slots.video.options.map((m) => m.id), [video])
+    assert.equal((await out.svc.imageEndpoint()).model, image)
+    assert.equal((await out.svc.videoEndpoint()).model, video)
+    const url = 'https://cloud.nanomuse.cn/app/?video=wizshot'
+    assert.equal((await out.svc.media()).video.studioUrl, url)
+    await out.svc.profile.wearLocal({ avatar: 'face', faceId: 'abcdef' })
+    const animate = await out.api('POST', '/media/animate', { cloud: true })
+    assert.equal(animate.body.error.code, 'wizshot_materials_required')
+    assert.equal(animate.body.error.open, url)
+  } finally {
+    await out.done()
+  }
+})
+
+test('the public Cloud asks for a media provider, not an account sign-in', async () => {
+  const out = await cloud({ baseURL: 'https://cloud.nanomuse.cn' })
+  try {
+    const estimate = await out.api('GET', '/studio/estimate')
+    assert.equal(estimate.status, 409)
+    assert.equal(estimate.body.error.code, 'no_image_model')
+    await out.svc.profile.wearLocal({ avatar: 'face', faceId: 'abcdef' })
+    const animate = await out.api('POST', '/media/animate', { cloud: true })
+    assert.equal(animate.status, 409)
+    assert.equal(animate.body.error.code, 'no_video_model')
+  } finally {
+    await out.done()
+  }
+})
 
 test('GET /models: the four slots; signed in with nothing else, every row is the account and the recommended model is marked and first', async () => {
   const out = await cloud({ signedIn: true, defaultModel: { provider: PROVIDER_ID, model: 'deepseek-v4.1-flash' } })
@@ -142,6 +233,21 @@ test('signed out with nothing configured, every slot is empty and lists nothing;
     assert.equal(est.body.error.code, 'signed_out')
   } finally {
     await out.done()
+  }
+})
+
+test('asking the relay for clips distinguishes signed out from a signed-in relay with no video model', async () => {
+  for (const [signedIn, status, code] of [[false, 401, 'signed_out'], [true, 409, 'no_video_model']]) {
+    const out = await cloud({ signedIn })
+    try {
+      out.svc.faceId = () => 'face-1'
+      out.svc.videoEndpoint = async () => undefined
+      const res = await out.api('POST', '/media/animate', { cloud: true })
+      assert.equal(res.status, status)
+      assert.equal(res.body.error.code, code)
+    } finally {
+      await out.done()
+    }
   }
 })
 
@@ -552,7 +658,7 @@ function fakeSessions(selections) {
       selections[sessionId] = { provider, model }
     },
   }
-  return { moved, ctx: { sessionController, get() { return undefined } } }
+  return { moved, ctx: { sessionController, sessions: { get() { return undefined } }, get() { return undefined } } }
 }
 
 test('picking the chat model moves the main chat and only it; the same pick twice writes nothing; without a main chat nothing moves', async () => {
@@ -563,7 +669,7 @@ test('picking the chat model moves the main chat and only it; the same pick twic
     // no main chat known yet: the slot moves, no session does
     assert.equal((await out.api('POST', '/chat-model', { model: 'deepseek-v4.1-flash', provider: PROVIDER_ID })).status, 200)
     assert.deepEqual(sessions.moved, [])
-    out.svc.sync = { state: { mainSession: 's-main' } }
+    out.svc.sync = { state: { mainSession: 's-main' }, isCleared: () => false }
     assert.equal((await out.api('POST', '/chat-model', { model: 'deepseek-v4.1', provider: PROVIDER_ID })).status, 200)
     // the main chat already answers through deepseek-v4.1: nothing written
     assert.deepEqual(sessions.moved, [])
@@ -586,7 +692,7 @@ test('the "Use it for" card moves the main chat to the own key too; a main chat 
   try {
     const sessions = fakeSessions({ 's-main': { provider: PROVIDER_ID, model: 'deepseek-v4.1-flash' } })
     out.svc.sessionCtx = sessions.ctx
-    out.svc.sync = { state: { mainSession: 's-main' } }
+    out.svc.sync = { state: { mainSession: 's-main' }, isCleared: () => false }
     await out.api('POST', '/providers/save', { id: 'bailian', apiKey: 'sk-own', baseURL: server.url })
     assert.deepEqual(sessions.moved, [])
     const adopted = await out.api('POST', '/providers/adopt', { id: 'bailian', slots: ['chat'] })
@@ -603,4 +709,15 @@ test('the "Use it for" card moves the main chat to the own key too; a main chat 
     await server.close()
     await out.done()
   }
+})
+
+
+test('an unreadable account state cannot silently discard cleared-session rules', async () => {
+  const out = await cloud()
+  try {
+    await rm(`${out.statePath}.bak`, { force: true })
+    await writeFile(out.statePath, '{invalid-json')
+    await assert.rejects(out.svc.readState(), /refusing to discard saved conversation access rules/)
+    assert.equal(await readFile(out.statePath, 'utf8'), '{invalid-json')
+  } finally { await out.done() }
 })

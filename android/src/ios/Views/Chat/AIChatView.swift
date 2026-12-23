@@ -330,11 +330,13 @@ struct AIChatView: View {
     /// Populated lazily on first appearance.
     @State private var totalSessionCount: Int? = nil
     @State private var showBrowserSheet = false
+    @ObservedObject private var nmBrowserHandOver = NanoMuseBrowserHandOver.shared
     @State private var showTerminal = false
     @State private var terminalInitCommand: String?
     @State private var showAttachmentMenu = false
     @State private var isDropTargeted = false
     @State private var showCamera = false
+    @State private var nmShowFullscreenComposer = false // nanoMuse: expanded long-prompt editor
     @State private var showPhotoPicker = false
     @State private var showDocumentPicker = false
     @State private var showMoveToSheet = false
@@ -370,6 +372,7 @@ struct AIChatView: View {
     // new `String(localized:)` result through to `updateUIView`, which
     // already syncs the placeholder UILabel via its viewWithTag(999) path.
     @AppStorage("appLanguage") private var observedAppLanguage: String = ""
+    @AppStorage(NanoMuseVoicePrefs.showVoiceInputKey) private var nmShowVoiceInput: Bool = NanoMuseVoicePrefs.defaultShowVoiceInput // nanoMuse:
     @State private var isForcePulling = false
     @State private var forcePullToast: String?
     @State private var compactConfirmMessageId: UUID?
@@ -807,7 +810,7 @@ struct AIChatView: View {
         .alert(AppLocalized("Task Running"), isPresented: $showNewChatStopConfirm) {
             Button(AppLocalized("Stop & New Chat"), role: .destructive) {
                 vm.cancel()
-                NotificationCenter.default.post(name: .newChatRequested, object: nil)
+                NotificationCenter.default.post(name: .newChatRequested, object: "menu") // nanoMuse: offer the destination picker
             }
             Button(AppLocalized("Cancel"), role: .cancel) {}
         } message: {
@@ -1305,6 +1308,12 @@ struct AIChatView: View {
         .onChange(of: vm.sessionId) { _ in
             refreshTitlePillSession()
         }
+        // nanoMuse: refresh the visible history and model context when the assistant checks in.
+        .onReceive(NotificationCenter.default.publisher(for: .nmChatOutreachDelivered)) { note in
+            if let sid = note.object as? String, sid == vm.sessionId {
+                Task { @MainActor in await vm.reloadMessagesFromDB(reason: "assistantOutreach") }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .sessionDidUpdate)) { note in
             guard let sid = vm.sessionId,
                   let updatedId = note.object as? String,
@@ -1502,6 +1511,15 @@ struct AIChatView: View {
                 showTerminal = true
                 deepLink.showTerminal = false
                 deepLink.terminalInitCommand = nil
+            }
+        }
+        .nmOnChange(of: nmBrowserHandOver.pending) { pending in
+            guard let pending, pending.sessionKey == vm.nmSessionKey else { return }
+            nmPresentBrowserForHandOver()
+        }
+        .onAppear {
+            if let pending = nmBrowserHandOver.pending, pending.sessionKey == vm.nmSessionKey {
+                nmPresentBrowserForHandOver()
             }
         }
         // [T-ios-voiceover-announce] Announce the end of a turn to VoiceOver.
@@ -1912,13 +1930,31 @@ struct AIChatView: View {
         switch action { // nanoMuse:
         case .newChat: requestNewChatFromMenu() // nanoMuse:
         case .model: showModelPicker = true // nanoMuse:
+        case .thinking: break // nanoMuse: NanoMuseChatHooks presents the session picker
         case .clearChat: showClearChatConfirm = true // nanoMuse:
         case .terminal: showTerminal = true // nanoMuse:
-        case .browser: showBrowserSheet = true // nanoMuse:
+        case .browser: nmPresentBrowserForHandOver() // nanoMuse:
         case .files: showFileBrowser = true // nanoMuse:
         case .tokenUsage: showTokenUsage = true // nanoMuse:
         } // nanoMuse:
     } // nanoMuse:
+
+    private func nmPresentBrowserForHandOver() { // nanoMuse: auto-present browser even if another sheet was open
+        guard !showBrowserSheet else { return }
+        let hadCompetingSheet = showFileBrowser || showTerminal || showModelPicker || showTokenUsage || showMoveToSheet
+        if hadCompetingSheet {
+            showFileBrowser = false
+            showTerminal = false
+            showModelPicker = false
+            showTokenUsage = false
+            showMoveToSheet = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                showBrowserSheet = true
+            }
+        } else {
+            showBrowserSheet = true
+        }
+    }
 
     // MARK: - New Chat (menu entry)
 
@@ -1932,7 +1968,7 @@ struct AIChatView: View {
         if vm.isProcessing {
             showNewChatStopConfirm = true
         } else {
-            NotificationCenter.default.post(name: .newChatRequested, object: nil)
+            NotificationCenter.default.post(name: .newChatRequested, object: "menu") // nanoMuse: offer the destination picker
         }
     }
 
@@ -2020,7 +2056,8 @@ struct AIChatView: View {
         if NanoMuseShellPrefs.museHeader { // nanoMuse: face · name · status line instead of the title stack
             NanoMuseHeaderTitle( // nanoMuse:
                 vm: vm, soulName: soulName, // nanoMuse:
-                modelName: SessionModelDisplay(store: configStore, draftGroupId: vm.initialGroupId).displayName(for: vm.sessionId) // nanoMuse:
+                modelName: SessionModelDisplay(store: configStore, draftGroupId: vm.initialGroupId).displayName(for: vm.sessionId), // nanoMuse:
+                isReadOnly: isReadOnly // nanoMuse: remote transcripts cannot change inference settings
             ) { showModelPicker = true } // nanoMuse: the text column keeps the model picker reachable
             .frame(maxWidth: cap) // nanoMuse:
         } else if #available(iOS 19, *) { // nanoMuse: upstream title unchanged below
@@ -3235,7 +3272,9 @@ struct AIChatView: View {
                 readAloudToolbarToggle
                 Spacer()
             }
-            micButtonContainer
+            if NanoMuseVoicePrefs.shouldShowComposerMic(showButton: nmShowVoiceInput, isVoiceActive: voiceInputActive) { // nanoMuse:
+                micButtonContainer
+            } // nanoMuse:
             sendButton
         }
         return AnyView(row)
@@ -3599,9 +3638,22 @@ struct AIChatView: View {
                 onMic: { nmEnterVoice() }, // nanoMuse:
                 onSend: { performSend() }, // nanoMuse:
                 onEnqueue: { performEnqueue() }, // nanoMuse:
-                onStop: { vm.cancel() } // nanoMuse:
+                onStop: { vm.cancel() }, // nanoMuse:
+                showMicButton: nmShowVoiceInput, // nanoMuse:
+                showExpand: NanoMuseComposerField.overflows(vm.inputText, lines: 2), // nanoMuse:
+                onExpand: { nmShowFullscreenComposer = true } // nanoMuse:
             ) { // nanoMuse:
                 nmPillField // nanoMuse:
+            } // nanoMuse:
+            .fullScreenCover(isPresented: $nmShowFullscreenComposer) { // nanoMuse:
+                NanoMuseFullscreenComposerView(
+                    text: inputTextBinding,
+                    isProcessing: vm.isProcessing,
+                    canSend: canSend,
+                    canEnqueue: canEnqueue,
+                    onSend: { performSend() },
+                    onEnqueue: { performEnqueue() }
+                )
             } // nanoMuse:
         } // nanoMuse:
     } // nanoMuse:
@@ -4527,6 +4579,7 @@ struct AIChatView: View {
         }
 
         private var iconName: String {
+            if let device = entry.nmDevice { return device.symbol } // nanoMuse: a phone or a computer of the account
             if entry.isDirectory { return "folder" }
             switch entry.scope {
             case .workspace:   return "doc.text"
@@ -4767,7 +4820,7 @@ struct AIChatView: View {
         // onChange binding, so doing it before send() left send() with empty text
         // → "send() GUARD FAILED" and nothing was sent. send() consumes and clears
         // inputText itself; we re-arm voice listening only AFTER it has run.
-        vm.send()
+        vm.send(fromFeedComposer: true) // nanoMuse: positive provenance for optional preparation from chat
         // [inline-voice] Stay in voice mode after sending — clear the recognized
         // text and re-arm listening for the next utterance (close with ✕).
         if voiceInputActive {

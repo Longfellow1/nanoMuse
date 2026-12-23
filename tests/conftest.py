@@ -19,7 +19,19 @@ EXAMPLE_HOST_ADDRESS = "93.184.216.34"
 
 
 def _is_example_host(host: bytes | str | None) -> bool:
-    return isinstance(host, str) and (host == "example" or host.endswith(".example"))
+    if not isinstance(host, str):
+        return False
+    h = host.lower()
+    return (
+        h == "example"
+        or h.endswith(".example")
+        or h == "example.com"
+        or h.endswith(".example.com")
+        or h == "example.org"
+        or h.endswith(".example.org")
+        or h == "example.net"
+        or h.endswith(".example.net")
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +69,32 @@ def _own_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
         if name.startswith("NANOMUSE_") or name in ("DEEPSEEK_API_KEY", "OPENAI_API_KEY"):
             monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture()
+def dead_proxy(monkeypatch: pytest.MonkeyPatch) -> str:
+    """A proxy nothing answers on, in the variables a proxy client reads.
+
+    The requests these tests make are to ``127.0.0.1``, and a client that consults the
+    environment's proxy sends them there instead: with this one every such call fails, so a
+    test that passes proves the call went straight to the loopback. ``NO_PROXY`` is cleared
+    first, since a developer's shell may carry one that would hide the bug again.
+    """
+    names = (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    )
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    return "http://127.0.0.1:9"
 
 
 @pytest.fixture()

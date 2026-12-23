@@ -48,8 +48,6 @@ export interface DesktopPrefs {
   proxyMasked?: string
   /** The proxy the running Host was started with; differs from `proxy` until a restart. */
   proxyApplied?: string
-  /** The relay hosts the shell keeps off the proxy (the plugin's `config.baseURL`), besides the default relay and loopback. */
-  relayHosts?: string[]
   supports: { openAtLogin: boolean; menuBar: boolean; quickChat: boolean }
 }
 
@@ -87,12 +85,13 @@ export interface HarnessBridge {
   setTheme(theme: 'light' | 'dark'): Promise<void>
   // since 0.1.30 — absent in older shells
   prefs?(): Promise<DesktopPrefs>
-  setPrefs?(patch: Partial<Pick<DesktopPrefs, 'openAtLogin' | 'menuBar' | 'quickChat' | 'quickChatKey' | 'proxy'> & { relayHosts: string[] }>): Promise<DesktopPrefs>
+  setPrefs?(patch: Partial<Pick<DesktopPrefs, 'openAtLogin' | 'menuBar' | 'quickChat' | 'quickChatKey' | 'proxy'>>): Promise<DesktopPrefs>
   reportBug?(): Promise<{ screenshot: string; url: string }>
   reveal?(path: string): Promise<void>
   onQuickChat?(listener: () => void): () => void
   // since 0.1.33
-  relaunch?(): Promise<void>
+  // New shells report whether the restart completed; older shells return void.
+  relaunch?(): Promise<boolean | void>
   // since 0.1.34
   guidePermissions?(): Promise<Record<PermissionKind, PermissionState>>
   setContentProtection?(on: boolean): Promise<void>
@@ -112,8 +111,9 @@ export function gatedPermissions(): boolean {
   return bridge()?.platform === 'darwin'
 }
 
-/** Open a link the way the shell prefers: the person's browser, never a window of ours. */
+/** Open a link the way the shell prefers: the person's browser, never a window of ours. Web addresses only; the shell checks again on its side. */
 export function openLink(url: string): void {
+  if (!/^https?:\/\/[^/\s]/.test(url)) return
   const b = bridge()
   if (b) void b.openExternal(url)
   else window.open(url, '_blank', 'noopener')

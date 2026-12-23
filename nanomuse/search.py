@@ -2,8 +2,9 @@
 
 DuckDuckGo needs no key and is the default, but it is scraped, not served: it rate-limits
 and breaks now and then. When that matters, pick a provider with an API — Brave, Tavily or
-Serply with a key, You.com with or without one (keyless, 100 searches a day), or a
-SearXNG instance you run yourself — in ``[connectors.search]`` or from *Connections →
+Serply, SpecStream or AI/ML API with a key, You.com with or without one (keyless, 100 searches a day), Keenable
+with or without one (keyless, 1,000 searches an hour), Parallel's
+Search MCP with or without one, or a SearXNG instance you run yourself — in ``[connectors.search]`` or from *Connections →
 Web search*. Whatever is picked, a failed search falls back to DuckDuckGo once, with a
 note in the result, so a lapsed key does not stop a task.
 """
@@ -11,6 +12,8 @@ note in the result, so a lapsed key does not stop a task.
 from __future__ import annotations
 
 import asyncio
+import json
+import uuid
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -51,11 +54,52 @@ PROVIDERS: dict[str, dict[str, Any]] = {
         "keyed_host": "ydc-index.io",
         "keys_url": "https://you.com/platform/api-keys",
     },
+    # Parallel's Search MCP: anonymous (free, Fast mode, lower limits) or with a key as a
+    # Bearer token for higher ones; the same endpoint either way.
+    "parallel": {
+        "label": "Parallel",
+        "needs_key": False,
+        "optional_key": True,
+        "host": "search.parallel.ai",
+        "keys_url": "https://platform.parallel.ai/",
+    },
+    # Keenable: the same host with or without a key. Keyless allows 1,000 searches an hour per
+    # address; a key in `X-API-Key` lifts the hourly cap.
+    "keenable": {
+        "label": "Keenable",
+        "needs_key": False,
+        "optional_key": True,
+        "host": "api.keenable.ai",
+        "keys_url": "https://keenable.ai/console",
+    },
+    # SpecStream: the fast tier with page passages, so a result's snippet is the part of its page
+    # that answers the query. A key from specstream.ai/workspace, sent as a Bearer token.
+    "specstream": {
+        "label": "SpecStream",
+        "needs_key": True,
+        "host": "api.specstream.ai",
+        "keys_url": "https://specstream.ai/workspace",
+    },
+    # AI/ML API: the `web/search` tool of its Toolbox, run with the same key as its models (a
+    # Bearer token), billed per search to that account.
+    "aimlapi": {
+        "label": "AI/ML API",
+        "needs_key": True,
+        "host": "tools.aimlapi.com",
+        "keys_url": "https://aimlapi.com/app/keys",
+    },
     "searxng": {"label": "SearXNG", "needs_key": False, "host": ""},
 }
 TIMEOUT = 20.0
 # On You.com requests only, at the vendor's request, so they can tell nanoMuse's traffic apart.
 YOU_USER_AGENT = "youdotcom-integration/nano-muse-nanomuse"
+PARALLEL_MCP_URL = "https://search.parallel.ai/mcp"
+# Keenable's keyless endpoint wants the calling app's name; it goes on every Keenable request.
+KEENABLE_TITLE = "nanoMuse"
+MCP_PROTOCOL_VERSION = "2025-06-18"
+AIMLAPI_RUN_URL = "https://tools.aimlapi.com/v1/tools/run"
+# The most one search may cost; `web/search` quotes less than this for up to 20 results.
+AIMLAPI_MAX_COST_USD = 0.05
 
 
 def _client() -> httpx.AsyncClient:
@@ -92,6 +136,8 @@ class WebSearchProvider:
     def __init__(self, settings: SearchSettings, vault: CredentialVault | None = None):
         self.settings = settings
         self.vault = vault
+        # Parallel counts its free tier per session: one id for the life of this provider.
+        self.session_id = uuid.uuid4().hex
 
     @property
     def name(self) -> str:
@@ -134,6 +180,10 @@ class WebSearchProvider:
             return f"SearXNG at {self.settings.base_url or '(no URL set)'}"
         if self.name == "you" and not self.api_key():
             return "You.com (no key: 100 searches a day)"
+        if self.name == "parallel" and not self.api_key():
+            return "Parallel (no key: free, lower limits)"
+        if self.name == "keenable" and not self.api_key():
+            return "Keenable (no key: 1,000 searches an hour)"
         return f"{self.label} ({'key set' if self.api_key() else 'no key'})"
 
     async def search(
@@ -204,6 +254,14 @@ class WebSearchProvider:
             return await self._serply(query, max_results, region)
         if self.name == "you":
             return await self._you(query, max_results, region)
+        if self.name == "parallel":
+            return await self._parallel(query, max_results)
+        if self.name == "keenable":
+            return await self._keenable(query, max_results)
+        if self.name == "specstream":
+            return await self._specstream(query, max_results, region)
+        if self.name == "aimlapi":
+            return await self._aimlapi(query, max_results)
         if self.name == "searxng":
             return await self._searxng(query, max_results, region)
         return await self._ddg(query, max_results, region)
@@ -331,6 +389,213 @@ class WebSearchProvider:
             for r in rows[:max_results]
         ]
 
+    async def _parallel(self, query: str, max_results: int) -> list[SearchResult]:
+        """Parallel: the ``web_search`` tool of its Search MCP, one ``tools/call`` over
+        Streamable HTTP. The server takes a call without the ``initialize`` handshake, so a
+        search is one request. A tool error comes back as ``isError`` with a sentence."""
+        key = self.api_key()
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+        }
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        call = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "web_search",
+                "arguments": {
+                    "objective": query,
+                    "search_queries": [query],
+                    "session_id": self.session_id,
+                },
+            },
+        }
+        async with _client() as client:
+            resp = await client.post(PARALLEL_MCP_URL, json=call, headers=headers)
+        if not key and resp.status_code == 429:
+            raise SearchError("the free limit is reached for now (HTTP 429)")
+        if resp.status_code >= 400:
+            _raise_for(resp)
+        reply = _mcp_reply(resp)
+        if error := reply.get("error"):
+            raise SearchError(f"MCP error: {str(error.get('message') or error)[:160]}")
+        result = reply.get("result") or {}
+        text = "".join(
+            c.get("text") or "" for c in result.get("content") or [] if c.get("type") == "text"
+        )
+        if result.get("isError"):
+            raise SearchError(text.strip()[:160] or "the search tool reported an error")
+        found = result.get("structuredContent")
+        if not isinstance(found, dict):
+            try:
+                found = json.loads(text)
+            except ValueError as exc:
+                raise SearchError("the reply carried no search results") from exc
+        rows = found.get("results") if isinstance(found, dict) else None
+        if not isinstance(rows, list):
+            raise SearchError("the reply carried no search results")
+        return [
+            SearchResult(
+                title=r.get("title") or "",
+                url=r.get("url") or "",
+                # Excerpts are markdown over several lines; one line keeps the list readable.
+                snippet=" ".join(" ".join(_strings(r.get("excerpts"))).split())[:400],
+            )
+            for r in rows[:max_results]
+            if isinstance(r, dict)
+        ]
+
+    async def _keenable(self, query: str, max_results: int) -> list[SearchResult]:
+        """Keenable: ``/v1/search/public`` without a key (1,000 searches an hour per address),
+        ``/v1/search`` with one in ``X-API-Key``; the same host and body either way. A
+        result's text is its ``snippet``, page text over several lines."""
+        key = self.api_key()
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Keenable-Title": KEENABLE_TITLE,
+        }
+        if key:
+            headers["X-API-Key"] = key
+        url = "https://api.keenable.ai/v1/search" + ("" if key else "/public")
+        async with _client() as client:
+            resp = await client.post(
+                url, json={"query": query, "max_results": min(max_results, 20)}, headers=headers
+            )
+        if not key and resp.status_code == 429:
+            raise SearchError("the keyless limit is reached for now (HTTP 429)")
+        _raise_for(resp)
+        rows = resp.json().get("results") or []
+        return [
+            SearchResult(
+                title=r.get("title") or "",
+                url=r.get("url") or "",
+                # The snippet is page text over several lines; one line keeps the list readable.
+                snippet=" ".join((r.get("snippet") or "").split())[:400],
+            )
+            for r in rows[:max_results]
+        ]
+
+    async def _specstream(self, query: str, max_results: int, region: str) -> list[SearchResult]:
+        """SpecStream: ``GET /v1/web-search`` at ``api.specstream.ai`` with a Bearer key, on the
+        fast tier with ``passages=true``. A source's ``highlights`` are the passages of its page
+        closest to the query; they make the snippet, and the page summary stands in without them."""
+        country, lang = _region(region)
+        params: dict[str, Any] = {
+            "q": query,
+            "num": min(max_results, 20),
+            "speed": "fast",
+            "passages": "true",
+        }
+        if country:
+            params["country"] = country
+        if lang:
+            params["language"] = lang
+        api_key = self.api_key()
+        async with _client() as client:
+            resp = await client.get(
+                "https://api.specstream.ai/v1/web-search",
+                params=params,
+                headers={
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {api_key}",
+                    "User-Agent": "nanoMuse",
+                },
+            )
+        if resp.status_code == 402:
+            raise SearchError("credit or spending limit reached (HTTP 402)")
+        if resp.status_code == 503:
+            raise SearchError("SpecStream is busy or rate limited (HTTP 503)")
+        _raise_for(resp)
+        data = resp.json().get("data") or {}
+        passages: dict[str, list[str]] = {}
+        for passage in data.get("passages") or []:
+            if isinstance(passage, dict) and isinstance(passage.get("text"), str):
+                passages.setdefault(passage.get("url", ""), []).append(passage["text"])
+        results = []
+        for r in data.get("sources") or []:
+            if not isinstance(r, dict):
+                continue
+            excerpts = r.get("highlights") or passages.get(r.get("url", ""), [])
+            text = " ".join(h for h in excerpts if isinstance(h, str))
+            results.append(
+                SearchResult(
+                    title=r.get("title") or "",
+                    url=r.get("url") or "",
+                    snippet=" ".join((text or r.get("snippet") or "").split())[:400],
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+    async def _aimlapi(self, query: str, max_results: int) -> list[SearchResult]:
+        """AI/ML API: ``POST /v1/tools/run`` at ``tools.aimlapi.com`` with a Bearer key, running
+        the ``web/search`` tool and waiting for it. A run that is still queued when the wait ends,
+        or that failed, is an error, so DuckDuckGo answers instead. Redirects are not followed:
+        the key goes to this one host only."""
+        async with _client() as client:
+            resp = await client.post(
+                AIMLAPI_RUN_URL,
+                json={
+                    "tool": "web/search",
+                    "input": {"query": query, "max_results": max(1, min(max_results, 20))},
+                    "max_cost_usd": AIMLAPI_MAX_COST_USD,
+                    "wait_ms": int((TIMEOUT - 5) * 1000),
+                },
+                headers={
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {self.api_key()}",
+                    "Content-Type": "application/json",
+                },
+                follow_redirects=False,
+            )
+        if resp.status_code == 402:
+            raise SearchError("not enough balance (HTTP 402)")
+        if resp.status_code == 403:
+            try:
+                detail = resp.json()
+            except ValueError:
+                detail = None
+            if isinstance(detail, dict):
+                error = detail.get("error", detail)
+                if isinstance(error, dict) and error.get("code") == "insufficient_funds":
+                    raise SearchError("not enough balance (HTTP 403)")
+        if 300 <= resp.status_code < 400:
+            raise SearchError(f"unexpected redirect (HTTP {resp.status_code})")
+        _raise_for(resp)
+        run = resp.json()
+        if not isinstance(run, dict):
+            raise SearchError("the reply was not a tool run")
+        if run.get("is_error") or run.get("status") != "completed":
+            error = run.get("error")
+            if not isinstance(error, dict):
+                error = {}
+            raise SearchError(
+                str(error.get("message") or f"the search run is {run.get('status') or 'failed'}")
+            )
+        output = run.get("output")
+        if not isinstance(output, dict) or not isinstance(output.get("results"), list):
+            raise SearchError("the completed search had no result list")
+        results = []
+        for r in output["results"]:
+            if not isinstance(r, dict):
+                continue
+            results.append(
+                SearchResult(
+                    title=r.get("title") or "",
+                    url=r.get("url") or "",
+                    snippet=" ".join((r.get("snippet") or "").split())[:400],
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
     async def _searxng(self, query: str, max_results: int, region: str) -> list[SearchResult]:
         country, lang = _region(region)
         params: dict[str, Any] = {"q": query, "format": "json"}
@@ -353,11 +618,33 @@ class WebSearchProvider:
         ]
 
 
+def _strings(items: Any) -> list[str]:
+    """The strings of a list, else none."""
+    return [i for i in items if isinstance(i, str)] if isinstance(items, list) else []
+
+
 def _first(snippets: Any) -> str:
     """The first entry of a list of strings, else nothing."""
     if isinstance(snippets, list) and snippets and isinstance(snippets[0], str):
         return snippets[0]
     return ""
+
+
+def _mcp_reply(resp: httpx.Response) -> dict[str, Any]:
+    """The JSON-RPC answer of a Streamable HTTP reply: a JSON body, or the last ``data:``
+    message of an event stream."""
+    if resp.headers.get("content-type", "").startswith("text/event-stream"):
+        data = [ln[5:].strip() for ln in resp.text.splitlines() if ln.startswith("data:")]
+        body = data[-1] if data else ""
+    else:
+        body = resp.text
+    try:
+        reply = json.loads(body)
+    except ValueError as exc:
+        raise SearchError("the reply was not JSON-RPC (is the URL an MCP server?)") from exc
+    if not isinstance(reply, dict):
+        raise SearchError("the reply was not JSON-RPC (is the URL an MCP server?)")
+    return reply
 
 
 def _raise_for(resp: httpx.Response) -> None:

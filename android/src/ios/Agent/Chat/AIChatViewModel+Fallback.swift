@@ -8,7 +8,7 @@ extension AIChatViewModel {
 
     // MARK: - Auto-Retry on Network Errors
 
-    static let retryDelays = [3, 5, 10, 15, 30]
+    static let retryDelays = [2, 4, 8, 12, 16]
 
     func streamWithAutoRetry(
         provider initialProvider: any AgentProvider,
@@ -24,11 +24,8 @@ extension AIChatViewModel {
             if attempt > 0 {
                 let delay = Self.retryDelays[attempt - 1]
                 self.autoRetryAttempt = attempt
-                // Show the network error on the message during countdown
-                if let lastError {
-                    let desc = (lastError as? LocalizedError)?.errorDescription ?? String(describing: lastError)
-                    chatMessage?.error = desc
-                }
+                // Keep UI calm via NanoMuseWaitLine rather than flashing a red error banner.
+                chatMessage?.error = nil
                 for remaining in stride(from: delay, through: 1, by: -1) {
                     self.autoRetryCountdown = remaining
                     try await Task.sleep(nanoseconds: 1_000_000_000)
@@ -96,6 +93,7 @@ extension AIChatViewModel {
         provider initialProvider: any AgentProvider,
         messages: [AgentMessage],
         baseSystemPrompt: String,
+        volatileSystemPromptSuffix: NanoMusePromptCacheLayout.VolatileSuffix,
         systemPrompt initialSystemPrompt: String?,
         tools: [AgentToolDefinition],
         model: LLMModel,
@@ -211,14 +209,15 @@ extension AIChatViewModel {
                 currentEntryId = nextEntryId
                 currentProvider = await makeAgentProvider(for: nextEntry)
                 // Rebuild system prompt for the new model's capabilities
-                var rebuiltPrompt = baseSystemPrompt
-                if let capFragment = nextEntry.model.capabilityPromptFragment {
-                    rebuiltPrompt += "\n\n" + capFragment
-                }
-                if let behaviorFragment = nextEntry.model.agentBehaviorPromptFragment {
-                    rebuiltPrompt += "\n\n" + behaviorFragment
-                }
-                currentSystemPrompt = rebuiltPrompt
+                // nanoMuse: model metadata and session state remain after the cache-stable base.
+                currentSystemPrompt = NanoMusePromptCacheLayout.buildWithSuffix(
+                    stableSections: [baseSystemPrompt],
+                    leadingVolatileSections: [
+                        nextEntry.model.capabilityPromptFragment,
+                        nextEntry.model.agentBehaviorPromptFragment,
+                    ],
+                    suffix: volatileSystemPromptSuffix
+                ).prompt
                 // continue loop — will try next entry immediately
             } catch {
                 // Check if group uses "always" fallback strategy — if so, treat all
@@ -264,14 +263,15 @@ extension AIChatViewModel {
                     triedEntries.insert(nextEntryId)
                     currentEntryId = nextEntryId
                     currentProvider = await makeAgentProvider(for: nextEntry)
-                    var rebuiltPrompt = baseSystemPrompt
-                    if let capFragment = nextEntry.model.capabilityPromptFragment {
-                        rebuiltPrompt += "\n\n" + capFragment
-                    }
-                    if let behaviorFragment = nextEntry.model.agentBehaviorPromptFragment {
-                        rebuiltPrompt += "\n\n" + behaviorFragment
-                    }
-                    currentSystemPrompt = rebuiltPrompt
+                    // nanoMuse: preserve the stable-prefix / volatile-suffix boundary on fallback.
+                    currentSystemPrompt = NanoMusePromptCacheLayout.buildWithSuffix(
+                        stableSections: [baseSystemPrompt],
+                        leadingVolatileSections: [
+                            nextEntry.model.capabilityPromptFragment,
+                            nextEntry.model.agentBehaviorPromptFragment,
+                        ],
+                        suffix: volatileSystemPromptSuffix
+                    ).prompt
                     continue
                 }
 
@@ -346,14 +346,15 @@ extension AIChatViewModel {
                     triedEntries.insert(nextEntryId)
                     currentEntryId = nextEntryId
                     currentProvider = await makeAgentProvider(for: nextEntry)
-                    var rebuiltPrompt = baseSystemPrompt
-                    if let capFragment = nextEntry.model.capabilityPromptFragment {
-                        rebuiltPrompt += "\n\n" + capFragment
-                    }
-                    if let behaviorFragment = nextEntry.model.agentBehaviorPromptFragment {
-                        rebuiltPrompt += "\n\n" + behaviorFragment
-                    }
-                    currentSystemPrompt = rebuiltPrompt
+                    // nanoMuse: preserve the stable-prefix / volatile-suffix boundary on fallback.
+                    currentSystemPrompt = NanoMusePromptCacheLayout.buildWithSuffix(
+                        stableSections: [baseSystemPrompt],
+                        leadingVolatileSections: [
+                            nextEntry.model.capabilityPromptFragment,
+                            nextEntry.model.agentBehaviorPromptFragment,
+                        ],
+                        suffix: volatileSystemPromptSuffix
+                    ).prompt
                     // continue loop — will try next entry
                 }
             }
@@ -371,6 +372,7 @@ extension AIChatViewModel {
         provider: any AgentProvider,
         messages: [AgentMessage],
         baseSystemPrompt: String,
+        volatileSystemPromptSuffix: NanoMusePromptCacheLayout.VolatileSuffix,
         systemPrompt: String?,
         tools: [AgentToolDefinition],
         model: LLMModel,
@@ -388,6 +390,7 @@ extension AIChatViewModel {
                 provider: provider,
                 messages: messages,
                 baseSystemPrompt: baseSystemPrompt,
+                volatileSystemPromptSuffix: volatileSystemPromptSuffix,
                 systemPrompt: systemPrompt,
                 tools: tools,
                 model: model,

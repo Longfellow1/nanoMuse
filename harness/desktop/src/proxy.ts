@@ -52,8 +52,8 @@ function hostOf(text: string): string {
 }
 
 /**
- * The NO_PROXY list: loopback, the relay every build knows, and the relay hosts the plugin
- * reported (its `config.baseURL` — a self-hosted or showcase relay), each once, in order.
+ * The NO_PROXY list: loopback, the relay every build knows, and relay hosts from trusted
+ * shell launch configuration, each once, in order.
  */
 export function noProxyList(relayHosts: readonly string[]): string[] {
   const out = [...LOOPBACK, DEFAULT_RELAY_HOST];
@@ -62,6 +62,12 @@ export function noProxyList(relayHosts: readonly string[]): string[] {
     if (host && !out.includes(host)) out.push(host);
   }
   return out;
+}
+
+/** Relay exceptions come from the shell's trusted launch configuration, never renderer input. */
+export function trustedRelayHosts(env: NodeJS.ProcessEnv = process.env): string[] {
+  const configured = env.NANOMUSE_CLOUD_URL;
+  return configured ? [configured] : [];
 }
 
 /**

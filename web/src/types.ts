@@ -54,6 +54,8 @@ export interface AssistantEvent extends BaseEvent {
   /** a synced reply written on another device of the account */
   via_device?: string;
   via_device_name?: string;
+  /** the person's thumb on this reply (`POST /api/threads/{id}/feedback`), "" or absent when none */
+  feedback?: "up" | "down" | "";
 }
 
 export interface ToolEvent extends BaseEvent {
@@ -87,6 +89,7 @@ export interface ApprovalEvent extends BaseEvent {
   args: Record<string, unknown>;
   status: "pending" | "approved" | "denied" | "expired";
   scope?: string | null;
+  decline_reason?: string | null;
   /** raised by another device's Muse (a chat addressed to it); answered here, carried back over the hub */
   remote?: { device: string; name: string; approval_id: string };
 }
@@ -101,6 +104,7 @@ export interface Grant {
   granted_at: string;
   expires_at: string | null;
   task_id?: string | null;
+  conversation_id?: string | null;
 }
 
 export interface QuestionEvent extends BaseEvent {
@@ -324,6 +328,10 @@ export interface WorkingPresence {
   cid: string;
   device: string;
   device_name: string;
+  /** what the run is doing right now (0.31): working, or waiting on the person */
+  state?: "working" | "waiting";
+  /** the step's own words ("打开携程网站"), as the run reported it last */
+  detail?: string;
   at: number;
 }
 
@@ -409,6 +417,8 @@ export interface CloudConfig {
   privacy_url?: string;
   repo_url?: string;
   improve_default?: boolean;
+  /** Relay policy; absent on older relays, whose minimum was eight. */
+  password_min_len?: number;
 }
 
 /** `/api/cloud/me`: the account as the relay sees it. */
@@ -785,11 +795,11 @@ export interface MemoryItem {
   updated_at?: string;
 }
 
-/** One entry of the memory log: a tidy-up merge or drop, or an update the agent made. Undoable. */
+/** One entry of the memory log: a tidy-up merge or drop, a forget, or an update the agent made. Undoable. */
 export interface MemoryChange {
   id: string;
   at: string;
-  action: "merge" | "rewrite" | "drop";
+  action: "merge" | "rewrite" | "drop" | "forget";
   before: MemoryItem[];
   after: MemoryItem | null;
   reason: string;
@@ -822,6 +832,9 @@ export interface Idea {
 }
 
 export interface FeedPost {
+  form?: "brief" | "draft" | "checklist" | "question";
+  why_now?: string;
+  sources?: { kind: "calendar" | "goal" | "memory" | "profile" | "conversation"; quote: string }[];
   id: string;
   ts: string;
   title: string;
@@ -832,7 +845,59 @@ export interface FeedPost {
   prompt: string;
 }
 
+export type PublicSourceKind =
+  | "github_repo" | "github_user" | "research_author" | "research_work" | "research_topic" | "feed";
+
+export interface PublicWatch {
+  origin?: "chat" | "recurring" | "connected" | "manual" | null;
+  id: string;
+  kind: PublicSourceKind | "scholar_profile";
+  target: string;
+  label: string;
+  status: "suggested" | "active" | "paused";
+  last_checked: string | null;
+  unavailable: boolean;
+}
+
+export interface PublicWatchView {
+  enabled: boolean;
+  can_share?: boolean;
+  share_public_updates?: boolean;
+  revision: string;
+  watches: PublicWatch[];
+}
+
+export interface PublicWatchChange {
+  revision: string;
+  action: "confirm" | "pause" | "dismiss" | "resume";
+  kind?: PublicSourceKind;
+  target?: string;
+}
+
+export interface ContextResource {
+  id: string;
+  label: string;
+}
+
+export interface ContextWatchSettings {
+  on_connect?: { mail: boolean; calendar: boolean; mcp: boolean } | null;
+  local_goals: boolean;
+  checked_at: string | null;
+  unavailable: boolean;
+  revision: string;
+  available_mail: boolean;
+  available_calendar: boolean;
+  mail: boolean;
+  calendar: boolean;
+  local_context: boolean;
+  resources: ContextResource[];
+}
+
 export interface FeedPostsData {
+  on_change?: boolean;
+  followups_enabled?: boolean;
+  followup_push?: boolean;
+  chat_followups?: boolean;
   instructions: string;
   generated_at: string | null;
   posts: FeedPost[];
@@ -881,16 +946,35 @@ export interface NudgesView {
   error: string | null;
 }
 
+export interface SentinelReviewView {
+  mode: "off" | "observe";
+  provider: string;
+  model: string;
+  base_url: string;
+  has_api_key: boolean;
+}
+
+export interface SentinelReviewUpdate {
+  mode: "off" | "observe";
+  provider?: string;
+  model?: string;
+  base_url?: string;
+  /** Omit to keep the saved key; an empty string explicitly clears it. */
+  api_key?: string;
+}
+
 export interface SettingsView {
   version: string;
   profile: Profile;
   sentinel: {
-    mode: "ask" | "strict" | "auto";
+    mode: "ask" | "strict" | "auto" | "unattended" | "unattended_local";
     always_ask_tools: string[];
     always_allow_tools: string[];
     deny_tools: string[];
     taint_tracking: boolean;
     egress_allowlist: string[];
+    /** Optional while connecting to a runtime without model review settings. */
+    review?: SentinelReviewView;
   };
   /** Each shell / python call in its own bubblewrap namespace (Linux); status says why not. */
   sandbox: { mode: "auto" | "bwrap" | "off"; active: boolean; status: string };
@@ -1052,7 +1136,17 @@ export interface ConnectionsData {
     status: string;
   };
   search: {
-    provider: "duckduckgo" | "brave" | "tavily" | "serply" | "you" | "searxng";
+    provider:
+      | "duckduckgo"
+      | "brave"
+      | "tavily"
+      | "serply"
+      | "you"
+      | "parallel"
+      | "keenable"
+      | "specstream"
+      | "aimlapi"
+      | "searxng";
     /** SearXNG instance */
     base_url: string;
     key_source: "none" | "vault" | "config" | "missing";
@@ -1063,7 +1157,7 @@ export interface ConnectionsData {
       id: string;
       label: string;
       needs_key: boolean;
-      /** works without a key; one raises the limit (You.com) */
+      /** works without a key; one raises the limit (You.com, Parallel, Keenable) */
       optional_key?: boolean;
       keys_url: string;
     }>;
@@ -1314,6 +1408,15 @@ export interface AuditEntry {
   duration_ms?: number;
   content?: string;
   tool_calls?: string[];
+  /** Observation-only review records never replace a tool call's actual decision. */
+  status?: string;
+  recommendation?: "allow" | "ask" | "deny";
+  actual_decision?: string;
+  decision_source?: string;
+  provider?: string;
+  model?: string;
+  reason?: string;
+  call_hash?: string;
   [key: string]: unknown;
 }
 
@@ -1336,7 +1439,18 @@ export interface FeedItem {
   quiet?: boolean;
 }
 
+export interface WaitingFollowup {
+  kind: "waiting"; id: string; quote: string; subject: string; sender?: string; due: string; time?: string; correction: string;
+}
+
+export type FeedFollowup =
+  | { kind: "review"; id: string; goal_id: string; title: string; reason: "blocked" | "proposal"; detail: string; note: string; observed_on: string }
+  | { kind: "goal"; id: string; goal_id: string; title: string; due: string; days_until: number; next_step: string | null }
+  | { kind: "overlap"; id: string; titles: [string, string]; start: string; end: string };
+
 export interface UpcomingData {
+  followups?: FeedFollowup[];
+  waiting_followup?: WaitingFollowup | null;
   proactive: boolean;
   proactivity: Proactivity;
   interval_minutes: number;
@@ -1364,13 +1478,13 @@ export interface UpcomingData {
   busy: boolean;
 }
 
-export type TriggerKind = "mail" | "event" | "hook";
+export type TriggerKind = "mail" | "event" | "hook" | "device";
 export type TriggerStatus = "active" | "cancelled";
 
 export interface Trigger {
   id: string;
   kind: TriggerKind;
-  /** Words that must all appear in the sender/subject (mail) or title/place (event); a hook's name. */
+  /** Words that must all appear in the sender/subject (mail), title/place (event) or the device's name and kind (device); a hook's name. */
   match: string;
   /** What to do when it fires. */
   text: string;
@@ -1389,7 +1503,7 @@ export interface Trigger {
 
 export interface TriggersData {
   items: Trigger[];
-  /** Which kinds have their connector: mail needs the mailbox, event the calendar. */
+  /** Which kinds have their connector: mail needs the mailbox, event the calendar, device this computer being on the hub. */
   available: Record<TriggerKind, boolean>;
   /** When the inbox was last looked at for mail triggers (ISO), and the last error if any. */
   mail_checked_at: string | null;
@@ -1437,6 +1551,7 @@ export type WsMessage =
   | { kind: "update"; event: TimelineEvent }
   | { kind: "stream_start"; thread: string; id: string; ts: string }
   | { kind: "delta"; thread: string; id: string; text: string }
+  | { kind: "reasoning_delta"; thread: string; id: string; text: string }
   | { kind: "stream_end"; thread: string; id: string; discard?: boolean }
   | { kind: "status"; status: Status }
   | { kind: "thread"; thread: ThreadMeta }

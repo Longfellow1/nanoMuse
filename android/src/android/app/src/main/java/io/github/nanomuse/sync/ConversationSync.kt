@@ -7,8 +7,10 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.openminis.app.BuildConfig
 import com.openminis.app.MinisApp
 import com.openminis.app.logging.AppLogger
+import com.openminis.app.service.SessionActivityTracker
 import io.github.nanomuse.account.AccountData
 import io.github.nanomuse.cloud.NanoMuseCloud
+import io.github.nanomuse.guard.RiskGate
 import io.github.nanomuse.hub.Hub
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +23,10 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -54,11 +60,14 @@ object ConversationSync {
     private const val TAG = "ConversationSync"
     private const val PREFS = "nanomuse_sync"
     private const val KEY_ENABLED = "enabled"
+    private const val KEY_MEDIA_ENABLED = "media_enabled"
     private const val KEY_SIDE_CHATS = "side_chats"
     private const val PUSH_DELAY_MS = 2_000L
     private const val PULL_EVERY_MS = 60_000L
     /** The turn's last rows are still being written when the stream flag drops; the reply goes a breath later. */
     private const val TURN_END_SETTLE_MS = 1_500L
+    /** The quietest gap between two step posts of one turn (relay 0.31): a step that changes faster is told when the gap ends. */
+    private const val STEP_GAP_MS = 2_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Mutex()
@@ -69,10 +78,16 @@ object ConversationSync {
     @Volatile private var ticker: Job? = null
     /** Chats this phone said `working: true` for and has not cleared yet. */
     private val workingSent = java.util.Collections.synchronizedSet(HashSet<String>())
+    /** Per chat whose turn runs here, the coroutine telling the relay the run's steps (0.31). */
+    private val stepJobs = HashMap<String, Job>()
 
     private val _enabled = MutableStateFlow(true)
     /** The switch as this phone knows it (the relay's word wins when it differs). */
     val enabled: StateFlow<Boolean> = _enabled.asStateFlow()
+
+    private val _mediaEnabled = MutableStateFlow(true)
+    /** Multi-device media/screenshot sync switch, default ON. */
+    val mediaEnabled: StateFlow<Boolean> = _mediaEnabled.asStateFlow()
 
     private val _sideChats = MutableStateFlow(false)
     /** "Also sync side chats" (C9): this phone's setting, off until the person turns it on. */
@@ -112,6 +127,7 @@ object ConversationSync {
         val ctx = context.applicationContext
         app = ctx
         _enabled.value = prefs(ctx).getBoolean(KEY_ENABLED, true)
+        _mediaEnabled.value = prefs(ctx).getBoolean(KEY_MEDIA_ENABLED, true)
         _sideChats.value = prefs(ctx).getBoolean(KEY_SIDE_CHATS, false)
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             LifecycleEventObserver { _, event ->
@@ -154,7 +170,16 @@ object ConversationSync {
      */
     suspend fun <T> exclusive(block: suspend () -> T): T {
         pushJob?.cancel()
-        return lock.withLock { block() }
+        return withStableChats(block)
+    }
+
+    /** Keep the current account and its chats stable without cancelling a queued push. */
+    internal suspend fun <T> withStableChats(block: suspend () -> T): T = lock.withLock { block() }
+
+    /** An assistant message was added by the local reminder while a chat could be open. */
+    internal fun localAssistantAppended(session: String) {
+        _pulled.tryEmit(setOf(session))
+        changed()
     }
 
     /** Every chat has an owner and the hidden set is current (C12); after a sign-in, a sign-out, a restore. */
@@ -170,6 +195,7 @@ object ConversationSync {
     private fun accountChanged() {
         _working.value = emptyMap()
         workingSent.clear()
+        stopSteps()
         _captions.value = emptyMap()
         _remoteRows.value = emptyMap()
         // the hub's device list went with Hub.restart() at sign-in; the cursor and the home
@@ -214,7 +240,59 @@ object ConversationSync {
         scope.launch {
             run(ctx) {
                 it.push()
-                if (sessionId != null && runCatching { it.working(sessionId, true) }.getOrDefault(false)) workingSent += sessionId
+                if (sessionId != null && runCatching { it.working(sessionId, true) }.getOrDefault(false)) {
+                    workingSent += sessionId
+                    watchSteps(ctx, sessionId)
+                }
+            }
+        }
+    }
+
+    /**
+     * While this phone's turn in [sessionId] runs, the account's other devices hear what it is
+     * doing (relay 0.31): the running tool's own words — the line the header shows — as
+     * `working`, `waiting` while a risk card holds the run, plain working between two steps.
+     * The latest change goes once per [STEP_GAP_MS]; the same words twice go once; nothing
+     * before the first step, nothing after [turnEnded]. Best effort, like the start and the end.
+     */
+    private fun watchSteps(ctx: Context, sessionId: String) {
+        synchronized(stepJobs) { stepJobs.remove(sessionId)?.cancel() }
+        val job = scope.launch {
+            var lastAt = 0L
+            var posted = false
+            combine(
+                SessionActivityTracker.currentSessionId,
+                SessionActivityTracker.currentToolTitle,
+                SessionActivityTracker.isToolRunning,
+                SessionActivityTracker.lastToolTitle,
+                RiskGate.pending,
+            ) { current, title, running, last, risk ->
+                when {
+                    risk?.sessionId == sessionId -> WorkingPresence.STATE_WAITING to ""
+                    current != sessionId -> null
+                    running && !title.isNullOrBlank() -> WorkingPresence.STATE_WORKING to title.trim()
+                    else -> WorkingPresence.STATE_WORKING to last.orEmpty().trim()
+                }
+            }.filterNotNull().distinctUntilChanged().conflate().collect { (state, detail) ->
+                // the start already said plain working; the first step worth a post has words or a card
+                if (!posted && state == WorkingPresence.STATE_WORKING && detail.isEmpty()) return@collect
+                val wait = lastAt + STEP_GAP_MS - System.currentTimeMillis()
+                if (wait > 0) delay(wait)
+                lastAt = System.currentTimeMillis()
+                posted = true
+                run(ctx) { runCatching { it.step(sessionId, state, detail.take(WorkingPresence.DETAIL_CAP)) } }
+            }
+        }
+        synchronized(stepJobs) { stepJobs[sessionId] = job }
+    }
+
+    private fun stopSteps(sessionId: String? = null) {
+        synchronized(stepJobs) {
+            if (sessionId == null) {
+                stepJobs.values.forEach { it.cancel() }
+                stepJobs.clear()
+            } else {
+                stepJobs.remove(sessionId)?.cancel()
             }
         }
     }
@@ -225,6 +303,7 @@ object ConversationSync {
      */
     fun turnEnded(sessionId: String) {
         val ctx = app ?: return
+        stopSteps(sessionId)
         if (!workingSent.remove(sessionId)) return
         pushJob?.cancel()
         scope.launch {
@@ -316,7 +395,10 @@ object ConversationSync {
                 it.accountSignedIn()
                 _hidden.value = it.hidden() + AccountData.reconcile(ctx)
                 val state = runCatching { it.state() }.getOrNull()
-                if (state != null) setLocalEnabled(ctx, state.enabled)
+                if (state != null) {
+                    setLocalEnabled(ctx, state.enabled)
+                    setLocalMediaEnabled(ctx, state.mediaEnabled)
+                }
                 if (_enabled.value) {
                     applyPull(it.pull())
                     if (state != null) seedPresence(it, state.working)
@@ -337,13 +419,15 @@ object ConversationSync {
         val ctx = context.applicationContext
         halted = false
         pushJob?.cancel()
-        prefs(ctx).edit().remove(KEY_ENABLED).remove(KEY_SIDE_CHATS).apply()
+        prefs(ctx).edit().remove(KEY_ENABLED).remove(KEY_MEDIA_ENABLED).remove(KEY_SIDE_CHATS).apply()
         _enabled.value = true
+        _mediaEnabled.value = true
         _sideChats.value = false
         _captions.value = emptyMap()
         _remoteRows.value = emptyMap()
         _working.value = emptyMap()
         workingSent.clear()
+        stopSteps()
         scope.launch { lock.withLock { reconcileOwners(ctx) } }
     }
 
@@ -365,6 +449,7 @@ object ConversationSync {
         val e = engine(ctx) ?: return@withContext null
         val state = lock.withLock { e.state() }
         setLocalEnabled(ctx, state.enabled)
+        setLocalMediaEnabled(ctx, state.mediaEnabled)
         state
     }
 
@@ -401,6 +486,14 @@ object ConversationSync {
         }
     }
 
+    /** Toggle multi-device media/screenshot sync without disturbing synced text. */
+    suspend fun setMediaEnabled(context: Context, on: Boolean) = withContext(Dispatchers.IO) {
+        val ctx = context.applicationContext
+        val e = engine(ctx) ?: throw SyncException(401, "bad_key", "Not signed in")
+        val state = lock.withLock { e.setMediaEnabled(on) }
+        setLocalMediaEnabled(ctx, state.mediaEnabled)
+    }
+
     /** "Delete synced conversations": the relay's store goes; the switch and every device's chats stay. Throws [SyncException]. */
     suspend fun deleteSynced(context: Context) = withContext(Dispatchers.IO) {
         val ctx = context.applicationContext
@@ -411,6 +504,11 @@ object ConversationSync {
     private fun setLocalEnabled(ctx: Context, on: Boolean) {
         prefs(ctx).edit().putBoolean(KEY_ENABLED, on).apply()
         _enabled.value = on
+    }
+
+    private fun setLocalMediaEnabled(ctx: Context, on: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_MEDIA_ENABLED, on).apply()
+        _mediaEnabled.value = on
     }
 
     // ── internals ─────────────────────────────────────────────────────────
@@ -427,6 +525,7 @@ object ConversationSync {
             deviceId = Hub.deviceId(ctx),
             account = account,
             sideChats = { _sideChats.value },
+            mediaEnabled = { _mediaEnabled.value },
             onAccountChanged = { accountChanged() },
         )
     }

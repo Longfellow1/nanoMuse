@@ -72,7 +72,7 @@ import secrets
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -88,7 +88,7 @@ from nanomuse.fences import MAX_NAME
 from nanomuse.hub.client import HubError
 from nanomuse.llm.chatgpt import ChatGPTError
 from nanomuse.logger import logger
-from nanomuse.server import tickets
+from nanomuse.server import data_export, tickets
 from nanomuse.server.channels_api import install_channels
 from nanomuse.server.events import MAIN_THREAD
 from nanomuse.server.service import MuseService, goal_to_dict
@@ -98,6 +98,21 @@ if TYPE_CHECKING:
     from starlette.types import Scope
 
 STATIC_DIR = Path(__file__).parent / "static"
+ARTIFACT_CSP = (
+    "sandbox; "
+    "default-src 'none'; "
+    "script-src 'none'; "
+    "style-src 'unsafe-inline'; "
+    "img-src data: blob:; "
+    "font-src data:; "
+    "media-src data: blob:; "
+    "connect-src 'none'; "
+    "object-src 'none'; "
+    "frame-src 'none'; "
+    "worker-src 'none'; "
+    "form-action 'none'; "
+    "base-uri 'none'"
+)
 # Said to a client that still puts the token in the URL (taken until 0.1.32).
 LEGACY_TOKEN_MESSAGE = (
     "the token no longer travels in the URL: send it as 'Authorization: Bearer …' "
@@ -122,13 +137,56 @@ class ThreadBody(BaseModel):
     title: str = ""
 
 
+class FeedbackBody(BaseModel):
+    """A thumb on a reply (``event`` + ``vote`` ``up``/``down``/"" to take it back, and
+    ``reason`` when the person said: ``wrong``, ``unhelpful``, ``unsafe``, ``slow``,
+    ``other``), or why Stop was pressed (``stop_reason``: ``wrong``, ``slow``,
+    ``changed_mind``, ``done``, ``other``, ``skipped``). Either, not both."""
+
+    event: str = Field("", max_length=64)
+    vote: str = Field("", max_length=8)
+    reason: str = Field("", max_length=16)
+    stop_reason: str = Field("", max_length=16)
+
+
 class FeedInstructionsBody(BaseModel):
     """The feed's preferences; only the fields given change (``daily``/``time`` are the
     daily routine, see ``MuseService.feed_posts``)."""
 
     instructions: str | None = None
+    followups: bool | None = None
+    followup_push: bool | None = None
+    chat_followups: bool | None = None
+    on_change: bool | None = None
     daily: bool | None = None
     time: str | None = None
+
+
+class PublicWatchToggle(BaseModel):
+    revision: str
+    enabled: bool | None = None
+    share_public_updates: bool | None = None
+
+
+class PublicWatchAdd(BaseModel):
+    revision: str
+    kind: str = Field(max_length=32)
+    target: str = Field(min_length=1, max_length=512)
+
+
+class PublicWatchAction(BaseModel):
+    revision: str
+    action: str = Field(max_length=16)
+    kind: str = Field("", max_length=32)
+    target: str = Field("", max_length=512)
+
+
+class ContextWatchBody(BaseModel):
+    revision: str
+    mail: bool
+    calendar: bool
+    resources: list[str] = Field(max_length=6)
+    local_context: bool
 
 
 class ApprovalBody(BaseModel):
@@ -173,7 +231,7 @@ class ReminderBody(BaseModel):
 
 
 class TriggerBody(BaseModel):
-    kind: str = Field(pattern="^(mail|event|hook)$")
+    kind: str = Field(pattern="^(mail|event|hook|device)$")
     text: str = Field(min_length=1, max_length=2000)
     match: str = Field(default="", max_length=200)
     lead_minutes: int = Field(default=30, ge=0, le=1440)
@@ -185,9 +243,21 @@ class MemoryBody(BaseModel):
     category: str = "profile"
 
 
+class SentinelReviewBody(BaseModel):
+    """An optional observer. It cannot grant or deny permission to execute tools."""
+
+    mode: Literal["off", "observe"] | None = None
+    provider: str | None = Field(default=None, max_length=200)
+    model: str | None = Field(default=None, max_length=200)
+    base_url: str | None = Field(default=None, max_length=2000)
+    # Omitted / null keeps the saved key, and an empty string removes it.
+    api_key: str | None = Field(default=None, max_length=4000)
+
+
 class SettingsBody(BaseModel):
     profile: dict[str, Any] | None = None
     sentinel_mode: str | None = None
+    sentinel_review: SentinelReviewBody | None = None
     show_thinking: bool | None = None
     language: str | None = None
 
@@ -276,12 +346,20 @@ class EmbeddingsBody(BaseModel):
 
 
 class SearchBody(BaseModel):
-    provider: str | None = None  # duckduckgo | brave | tavily | serply | you | searxng
+    # duckduckgo | brave | tavily | serply | you | parallel | keenable | specstream | aimlapi
+    # | searxng
+    provider: str | None = None
     api_key: str | None = None  # into the vault; "" removes it; None keeps it
     base_url: str | None = None  # SearXNG instance
 
 
+class ConnectReviewChoice(BaseModel):
+    revision: str
+    enabled: bool
+
+
 class EmailBody(BaseModel):
+    review: ConnectReviewChoice | None = None
     enabled: bool | None = None
     address: str | None = None
     password: str | None = None
@@ -297,6 +375,7 @@ class BrowserBody(BaseModel):
 
 
 class CalendarFeedBody(BaseModel):
+    review: ConnectReviewChoice | None = None
     name: str = Field(min_length=1, max_length=40)
     url: str = Field(min_length=1, max_length=2000)
 
@@ -330,6 +409,7 @@ class CalendarBody(BaseModel):
 
 
 class MCPBody(BaseModel):
+    review: ConnectReviewChoice | None = None
     name: str = Field(min_length=1, max_length=60, pattern=r"^[A-Za-z0-9_.-]+$")
     command: str | None = None
     args: list[str] = Field(default_factory=list)
@@ -599,6 +679,24 @@ def create_app(settings: Settings, service: MuseService | None = None) -> FastAP
         _thread_or_404(thread_id)
         return {"ok": svc.stop_thread(thread_id)}
 
+    @app.post("/api/threads/{thread_id}/feedback", dependencies=dep)
+    async def thread_feedback(thread_id: str, body: FeedbackBody) -> dict[str, Any]:
+        """The lightest feedback: a thumb up or down beside a reply, or the reason for a
+        Stop. Kept with the conversation; told to the account's record when signed in."""
+        _thread_or_404(thread_id)
+        try:
+            if body.stop_reason:
+                svc.stop_reason(thread_id, body.stop_reason)
+                return {"ok": True}
+            if not body.event:
+                raise HTTPException(400, "event or stop_reason")
+            ev = svc.feedback(thread_id, body.event, body.vote, body.reason)
+            return {"ok": True, "event": ev}
+        except KeyError:
+            raise HTTPException(404, "no such event") from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
     @app.post("/api/threads/{thread_id}/clear", dependencies=dep)
     async def clear_thread(thread_id: str) -> dict[str, Any]:
         _thread_or_404(thread_id)
@@ -636,10 +734,10 @@ def create_app(settings: Settings, service: MuseService | None = None) -> FastAP
     async def decide_approval(approval_id: str, body: ApprovalBody) -> dict[str, Any]:
         if approval_id in svc.hub.remote_approvals:
             # a card raised by another device's run, shown in its side chat here
-            if not await svc.hub.decide_remote(approval_id, body.approved):
+            if not await svc.hub.decide_remote(approval_id, body.approved, reason=body.reason):
                 raise HTTPException(502, "the device did not take the answer")
             return {"ok": True}
-        if not svc.decide(approval_id, body.approved, body.scope, body.reason):
+        if not svc.decide(approval_id, body.approved, body.scope, body.reason, user_entered=True):
             raise HTTPException(404, "no pending approval with that id")
         return {"ok": True}
 
@@ -831,7 +929,8 @@ def create_app(settings: Settings, service: MuseService | None = None) -> FastAP
             "mail": "A test: you pressed Run now, as if a matching mail had just arrived (none did)",
             "event": "A test: you pressed Run now, as if a matching event were about to start",
             "hook": "A test: you pressed Run now, as if the webhook had been called (empty body)",
-        }[item.kind]
+            "device": "A test: you pressed Run now, as if the device had just come online (it did not)",
+        }.get(item.kind, "A test: you pressed Run now")
         try:
             fired = svc.fire_trigger(
                 trigger_id, what=what, key=f"test:{secrets.token_hex(4)}", title="test run"
@@ -884,7 +983,7 @@ def create_app(settings: Settings, service: MuseService | None = None) -> FastAP
     async def list_memory() -> list[dict[str, Any]]:
         if svc.app.memory is None:
             return []
-        return [m.__dict__ for m in svc.app.memory.all()]
+        return [m.__dict__ for m in svc.app.memory.all(include_approval_feedback=True)]
 
     @app.post("/api/memory", dependencies=dep)
     async def add_memory(body: MemoryBody) -> dict[str, Any]:
@@ -950,7 +1049,10 @@ def create_app(settings: Settings, service: MuseService | None = None) -> FastAP
 
     @app.put("/api/settings", dependencies=dep)
     async def put_settings(body: SettingsBody) -> dict[str, Any]:
-        return svc.update_settings(body.model_dump(exclude_none=True))
+        try:
+            return svc.update_settings(body.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     # ------------------------------------------------------------------ files
     # ------------------------------------------------------------------ connections
@@ -1092,8 +1194,15 @@ def create_app(settings: Settings, service: MuseService | None = None) -> FastAP
     async def test_search() -> dict[str, Any]:
         return await conn.test_search()
 
+    def check_connect_review(choice: ConnectReviewChoice | None) -> None:
+        if choice is not None:
+            view = svc.context_watch.view()
+            if view["on_connect"] is None or choice.revision != view["revision"]:
+                raise HTTPException(409, "Account or review settings changed. Reopen the form.")
+
     @app.put("/api/connections/email", dependencies=dep)
     async def put_email(body: EmailBody) -> dict[str, Any]:
+        check_connect_review(body.review)
         return conn.set_email(body.model_dump(exclude_none=True))
 
     @app.delete("/api/connections/email", dependencies=dep)
@@ -1588,6 +1697,7 @@ def create_app(settings: Settings, service: MuseService | None = None) -> FastAP
 
     @app.post("/api/connections/calendar/feeds", dependencies=dep)
     async def add_calendar_feed(body: CalendarFeedBody) -> dict[str, Any]:
+        check_connect_review(body.review)
         try:
             return await conn.add_calendar_feed(body.model_dump())
         except ValueError as exc:
@@ -1626,10 +1736,20 @@ def create_app(settings: Settings, service: MuseService | None = None) -> FastAP
     async def import_contacts(
         request: Request, name: str = Query("", max_length=40)
     ) -> dict[str, Any]:
-        """The text of a ``.vcf`` file as the request body (no multipart needed; 16 MB max)."""
-        raw = await request.body()
-        if len(raw) > 16 * 1024 * 1024:
+        """The text of a ``.vcf`` file as the request body (no multipart needed; 16 MB max,
+        checked as it arrives: a larger file is refused before it is all in memory)."""
+        limit = 16 * 1024 * 1024
+        declared = request.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > limit:
             raise HTTPException(413, "the file is larger than 16 MB")
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > limit:
+                raise HTTPException(413, "the file is larger than 16 MB")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
         try:
             return await conn.import_contacts(name, raw.decode("utf-8", errors="replace"))
         except ValueError as exc:
@@ -1709,6 +1829,7 @@ def create_app(settings: Settings, service: MuseService | None = None) -> FastAP
 
     @app.post("/api/connections/mcp", dependencies=dep)
     async def add_mcp(body: MCPBody) -> dict[str, Any]:
+        check_connect_review(body.review)
         try:
             return await conn.add_mcp(body.model_dump())
         except ValueError as exc:
@@ -1855,23 +1976,82 @@ def create_app(settings: Settings, service: MuseService | None = None) -> FastAP
 
     @app.get("/api/feed/posts", dependencies=dep)
     async def feed_posts() -> dict[str, Any]:
-        return svc.feed_posts()
+        return svc.feed_view()
+
+    @app.get("/api/feed/watches", dependencies=dep)
+    async def public_watches() -> dict[str, Any]:
+        return svc.context_watch.watches.view()
+
+    def change_watch(body: BaseModel, watch_id: str = "") -> dict[str, Any]:
+        try:
+            return svc.context_watch.watches.configure(watch_id=watch_id, **body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.put("/api/feed/watches", dependencies=dep)
+    async def toggle_watches(body: PublicWatchToggle) -> dict[str, Any]:
+        if body.enabled is None and body.share_public_updates is None:
+            raise HTTPException(400, "Choose a setting to change.")
+        return change_watch(body)
+
+    @app.post("/api/feed/watches", dependencies=dep)
+    async def add_watch(body: PublicWatchAdd) -> dict[str, Any]:
+        return change_watch(body)
+
+    @app.patch("/api/feed/watches/{watch_id}", dependencies=dep)
+    async def edit_watch(watch_id: str, body: PublicWatchAction) -> dict[str, Any]:
+        return change_watch(body, watch_id)
+
+    @app.get("/api/feed/context", dependencies=dep)
+    async def context_watch() -> dict[str, Any]:
+        return svc.context_watch.view()
+
+    @app.get("/api/feed/context/resources", dependencies=dep)
+    async def context_resources() -> list[dict[str, str]]:
+        return await svc.context_watch.resources()
+
+    @app.put("/api/feed/context", dependencies=dep)
+    async def set_context_watch(body: ContextWatchBody) -> dict[str, Any]:
+        try:
+            return svc.context_watch.configure(**body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.put("/api/feed/instructions", dependencies=dep)
     async def feed_instructions(body: FeedInstructionsBody) -> dict[str, Any]:
         try:
-            return svc.set_feed_instructions(body.instructions, daily=body.daily, time=body.time)
+            data = svc.set_feed_instructions(
+                body.instructions,
+                daily=body.daily,
+                time=body.time,
+                followups=body.followups,
+                followup_push=body.followup_push,
+                chat_followups=body.chat_followups,
+                on_change=body.on_change,
+            )
+            return svc.feed_view(data)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @app.put("/api/feed/followups/{key}", dependencies=dep)
+    async def hide_followup(key: str, choice: Literal["tomorrow", "dismiss"]) -> dict[str, bool]:
+        svc.hide_followup(key, choice == "tomorrow")
+        return {"ok": True}
+
     @app.post("/api/feed/posts/refresh", dependencies=dep)
-    async def feed_refresh() -> dict[str, Any]:
+    async def feed_refresh(prepare_only: bool = False) -> dict[str, Any]:
         try:
-            return await svc.write_feed_posts()
+            return svc.feed_view(await svc.write_feed_posts(prepare_only=prepare_only))
         except Exception as exc:  # noqa: BLE001 — the model may be down; the app shows why
             data = svc.feed_posts()
             data["error"] = f"{type(exc).__name__}: {exc}"
-            return data
+            return svc.feed_view(data)
+
+    @app.put("/api/feed/posts/{post_id}/handled", dependencies=dep)
+    async def feed_handled(post_id: str) -> dict[str, bool]:
+        if not svc.handle_preparation(post_id):
+            raise HTTPException(404, "no such preparation")
+        return {"ok": True}
 
     @app.delete("/api/feed/posts/{post_id}", dependencies=dep)
     async def feed_delete(post_id: str) -> dict[str, Any]:
@@ -1925,6 +2105,25 @@ def create_app(settings: Settings, service: MuseService | None = None) -> FastAP
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @app.get("/api/data/export", dependencies=dep_or_signed)
+    async def export_data() -> Response:
+        """The agent's data as one zip (parity note 37): what the runtime keeps about the
+        person and about its own work, and never a credential. The reply is the file itself,
+        so a browser on another machine gets it. Private snapshot files are removed first."""
+        data = await asyncio.to_thread(
+            data_export.agent_data_zip,
+            svc.settings.data_dir,
+            databases=svc.data_export_sources(),
+        )
+        return Response(
+            data,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{data_export.filename()}"',
+                "Cache-Control": "private, no-store",
+            },
+        )
+
     @app.get("/api/files/{path:path}", dependencies=dep_or_signed)
     async def get_file(path: str, download: bool = False) -> Response:
         try:
@@ -1949,8 +2148,10 @@ def create_app(settings: Settings, service: MuseService | None = None) -> FastAP
             )
         headers: dict[str, str] = {}
         if media.startswith("text/html") or media == "image/svg+xml":
-            # Files the agent wrote never run with the app's origin: no token, no API.
-            headers["Content-Security-Policy"] = "sandbox allow-scripts allow-popups"
+            # Agent-written pages get an opaque origin and stay static: allowing script would
+            # let it exfiltrate through a self-navigation, which CSP cannot reliably block.
+            headers["Content-Security-Policy"] = ARTIFACT_CSP
+            headers["Referrer-Policy"] = "no-referrer"
         # ``filename=`` lets Starlette write the Content-Disposition header itself, which
         # encodes a name that is not ASCII (报告.txt) instead of failing on it.
         return FileResponse(
@@ -2114,7 +2315,9 @@ async def _handle_ws_message(
             approval_id = str(data.get("id", ""))
             if approval_id in svc.hub.remote_approvals:
                 # nanoMuse: a card raised by another device's run — the answer goes back over the hub
-                ok = await svc.hub.decide_remote(approval_id, bool(data.get("approved")))
+                ok = await svc.hub.decide_remote(
+                    approval_id, bool(data.get("approved")), reason=str(data.get("reason") or "")
+                )
                 if not ok:
                     await reply({"kind": "error", "error": "the device did not take the answer"})
                 return
@@ -2123,6 +2326,7 @@ async def _handle_ws_message(
                 bool(data.get("approved")),
                 str(data.get("scope", "once")),
                 str(data.get("reason", "")),
+                user_entered=True,
             )
             if not ok:
                 await reply({"kind": "error", "error": "no pending approval with that id"})
