@@ -1,5 +1,5 @@
 import { Brain, Loader2, Plus, Sparkles, Trash2, Undo2 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { PageBar } from "../components/BackBar";
 import { LoadError } from "../components/LoadError";
@@ -24,12 +24,33 @@ export function MemoryScreen() {
   const name = state.profile?.name ?? "nanoMuse";
   const t = useT();
 
-  const load = () =>
-    Promise.all([api.memory().then(setItems), api.memoryChanges().then(setChanges)])
-      .then(() => setLoadError(null))
-      .catch((e: Error) => (items === null ? setLoadError(e.message) : toast(e.message)));
+  // saves arrive together (one turn can store several memories): a slower earlier load
+  // must not land over a newer one's answer
+  const loadGen = useRef(0);
+  const active = useRef(false);
+  const load = () => {
+    if (!active.current) return Promise.resolve();
+    const mine = ++loadGen.current;
+    return Promise.all([api.memory(), api.memoryChanges()])
+      .then(([nextItems, nextChanges]) => {
+        if (loadGen.current !== mine) return;
+        setItems(nextItems);
+        setChanges(nextChanges);
+        setLoadError(null);
+      })
+      .catch((e: Error) => {
+        if (loadGen.current !== mine) return;
+        if (items === null) setLoadError(e.message);
+        else toast(e.message);
+      });
+  };
   useEffect(() => {
+    active.current = true;
     void load();
+    return () => {
+      active.current = false;
+      loadGen.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.memoryVersion]);
 
@@ -58,6 +79,8 @@ export function MemoryScreen() {
     try {
       await api.forgetMemory(m.id);
       setItems((prev) => prev?.filter((x) => x.id !== m.id) ?? prev);
+      // Retire reads from before the deletion and refresh its undo entry as well.
+      await load();
     } catch (e) {
       toast((e as Error).message);
     }
@@ -179,7 +202,7 @@ export function MemoryScreen() {
         {grouped.map(([cat, list]) => (
           <section key={cat}>
             <div className="px-1 mb-2 text-[12px] font-semibold uppercase tracking-wide text-muted">
-              {t(cat)} · {list.length}
+              {t(cat === "approval_feedback" ? "Approval notes" : cat)} · {list.length}
             </div>
             <ul className="rounded-3xl bg-surface border border-border/70 shadow-sm divide-y divide-border/70 overflow-hidden">
               {list.map((m) => (
@@ -187,7 +210,7 @@ export function MemoryScreen() {
                   <div className="flex-1 min-w-0">
                     <div className="text-[14.5px] leading-snug break-words">{m.content}</div>
                     <div className="mt-0.5 text-[11.5px] text-muted">
-                      {m.source === "user" ? t("added by you") : t("saved by {name}", { name })} · {relativeTime(m.created_at)}
+                      {m.source === "user" || m.category === "approval_feedback" ? t("added by you") : t("saved by {name}", { name })} · {relativeTime(m.created_at)}
                       {m.updated_at ? ` · ${t("updated {when}", { when: relativeTime(m.updated_at) })}` : ""}
                     </div>
                   </div>
@@ -209,7 +232,7 @@ export function MemoryScreen() {
                   <div className="flex items-start gap-3">
                     <div className="flex-1 min-w-0 text-[13.5px] leading-snug">
                       <div className="text-muted">
-                        {c.action === "merge" ? t("Merged") : c.action === "drop" ? t("Dropped") : t("Updated")}
+                        {c.action === "merge" ? t("Merged") : c.action === "drop" ? t("Dropped") : c.action === "forget" ? t("Forgot") : t("Updated")}
                         {c.reason ? ` · ${c.reason}` : ""} · {relativeTime(c.at)}
                         {c.restored ? ` · ${t("restored")}` : ""}
                       </div>

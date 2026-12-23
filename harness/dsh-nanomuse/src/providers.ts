@@ -23,6 +23,7 @@
  */
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
+import { cliSpawnCommand } from './coding-readers.ts'
 import { CAPABILITIES, reasoningFor, REASONING_WIRES, THINKING_LEVELS, type Auth, type Capability, type ModelReasoning, type Protocol, type ProviderEntry, type ReasoningHint, type ReasoningRule, type ReasoningWire, type Region, type ThinkingLevel } from './catalogue.ts'
 
 // The shapes and the pure rules (the groups, the region, the gate) live in `catalogue.ts`, which the browser half imports too.
@@ -51,7 +52,7 @@ export function parseCatalogue(raw: unknown): ProviderEntry[] {
         if (typeof v === 'string' && v) defaults[k] = v
       }
     }
-    const isAuth = (a: string): a is Auth => ['key', 'oauth-chatgpt', 'oauth-claude', 'oauth-openrouter', 'device-kimi', 'none'].includes(a)
+    const isAuth = (a: string): a is Auth => ['key', 'oauth-chatgpt', 'oauth-claude', 'oauth-gemini', 'oauth-openrouter', 'device-kimi', 'none'].includes(a)
     const isCap = (x: string): x is Capability => (CAPABILITIES as readonly string[]).includes(x)
     const authCapabilities: ProviderEntry['auth_capabilities'] = {}
     if (r.auth_capabilities && typeof r.auth_capabilities === 'object') {
@@ -197,6 +198,17 @@ export interface OwnProvider {
    * vendor wants and speaks each model's own shape, so the row names no `api` and no base URL.
    */
   catalogRoute?: boolean
+  /**
+   * The chat model list was trimmed or edited in the model adapter's settings (`llm-pi-ai`
+   * `providers.<id>.models`) or saved with `catalogOnly`: a later save without new `models`
+   * keeps these chat models instead of merging the endpoint's full `/models` list back in.
+   */
+  customModels?: boolean
+  /**
+   * Canonical identifier for nanoMuse Cloud multi-device API provider sync (`/v1/me/providers/{id}`).
+   * Stored in `cloud.json` alongside metadata; never contains credentials.
+   */
+  syncId?: string
 }
 
 export interface OwnModel {
@@ -397,8 +409,9 @@ async function fetchSameOrigin(fetchImpl: typeof fetch, url: string, init: Reque
 
 /**
  * The models an endpoint lists, by protocol: `GET /models` with the key (OpenAI's shape, which
- * the compatible providers speak), `/v1/models` with `x-api-key` for Anthropic, `/models?key=`
- * for Gemini. Empty when it does not answer in time — the catalogue's defaults stand in.
+ * the compatible providers speak), `/v1/models` with `x-api-key` for Anthropic, `/models` with
+ * `x-goog-api-key` for Gemini (the key rides in a header, never in the address, so it stays out
+ * of proxy and access logs). Empty when it does not answer in time — the catalogue's defaults stand in.
  */
 export async function listModels(protocol: Protocol, baseURL: string, apiKey: string, fetchImpl: typeof fetch = fetch, timeoutMs = 8000): Promise<string[]> {
   return (await listModelRows(protocol, baseURL, apiKey, fetchImpl, timeoutMs)).map((m) => m.id)
@@ -420,7 +433,7 @@ export async function listModelRows(protocol: Protocol, baseURL: string, apiKey:
     if (protocol === 'anthropic') {
       request = fetchSameOrigin(fetchImpl, `${base}/v1/models?limit=200`, { headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }, signal }, Boolean(apiKey))
     } else if (protocol === 'gemini' && apiOf(protocol, base) === 'google-generative-ai') {
-      request = fetchSameOrigin(fetchImpl, `${base}/models?pageSize=200&key=${encodeURIComponent(apiKey)}`, { signal }, Boolean(apiKey))
+      request = fetchSameOrigin(fetchImpl, `${base}/models?pageSize=200`, { headers: apiKey ? { 'x-goog-api-key': apiKey } : {}, signal }, Boolean(apiKey))
     } else {
       request = fetchSameOrigin(fetchImpl, `${base}/models`, { headers: apiKey ? { authorization: `Bearer ${apiKey}` } : {}, signal }, Boolean(apiKey))
     }
@@ -543,7 +556,11 @@ export class ChatGptDesk {
   }
 
   private spawn(): SpawnLike {
-    return this.options.spawn ?? ((command, args, options) => nodeSpawn(command, args, options))
+    // an npm-installed runtime is a `.cmd` on Windows, which a bare spawn cannot start at all
+    return this.options.spawn ?? ((command, args, options) => {
+      const [file, argv] = cliSpawnCommand(process.platform, command, args)
+      return nodeSpawn(file, argv, options)
+    })
   }
 
   /**
@@ -612,7 +629,12 @@ export class ChatGptDesk {
       child.on('exit', (code) => {
         if (this.loginChild !== child) return
         this.loginChild = undefined
-        if (this.view.status === 'waiting') fail(code === 0 ? 'no_result' : (stderr.join('').trim().split('\n').pop() ?? `exit ${code}`).slice(0, 200))
+        if (this.view.status !== 'waiting') return
+        // stderr is what the runtime prints for a person (the terms notice first), not the failure:
+        // it goes to the log, and the row gets a code the client words itself
+        const tail = stderr.join('').trim().split('\n').slice(-3).join(' ').slice(0, 300)
+        if (tail) this.log('warn', `nanomuse chatgpt: the sign-in exited (${code ?? 'signal'}): ${tail}`)
+        fail(code === 0 ? 'no_result' : 'exited')
       })
     })
   }

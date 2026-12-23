@@ -4,8 +4,10 @@ pass calls; a second account sees nothing of it."""
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hashlib
 import json
+import threading
 import time
 
 import pytest
@@ -22,7 +24,14 @@ from nanomuse_cloud.service import Cloud
 
 @pytest.fixture
 def client():
-    settings = Settings(database=":memory:", secret="test-secret", public_base="http://cloud.test", hub_frame_limit=4096)
+    settings = Settings(
+        database=":memory:",
+        secret="test-secret",
+        public_base="http://cloud.test",
+        hub_frame_limit=4096,
+        code_per_identifier_10m=100,
+        code_per_ip_hour=1000,
+    )
     sender = LogSender()
     cloud = Cloud(settings, Database(":memory:"), sender)
     app = create_app(settings, cloud)
@@ -31,10 +40,19 @@ def client():
         yield c
 
 
-def sign_up(client: TestClient, identifier: str) -> str:
+def sign_up(
+    client: TestClient,
+    identifier: str,
+    *,
+    device_id: str = "",
+    device_kind: str = "",
+) -> str:
     assert client.post("/v1/auth/code", json={"identifier": identifier}).status_code == 204
     _, code = client.sender.sent[-1]
-    r = client.post("/v1/auth/verify", json={"identifier": identifier, "code": code, "device": "test"})
+    body = {"identifier": identifier, "code": code, "device": "test"}
+    if device_id or device_kind:
+        body.update({"device_id": device_id, "device_kind": device_kind})
+    r = client.post("/v1/auth/verify", json=body)
     assert r.status_code == 200, r.text
     return r.json()["api_key"]
 
@@ -56,7 +74,8 @@ def connect(client: TestClient, key: str | None, **kw):
 
 def test_two_devices_route_calls_and_results(client):
     key = sign_up(client, "13800138000")
-    with connect(client, key) as phone, connect(client, key) as pc:
+    pc_key = sign_up(client, "13800138000")
+    with connect(client, key) as phone, connect(client, pc_key) as pc:
         phone.send_json(hello("phone", "phone-1", "Pixel"))
         w1 = phone.receive_json()
         assert w1["type"] == "welcome" and w1["device_id"] == "phone-1"
@@ -121,7 +140,8 @@ def test_two_devices_route_calls_and_results(client):
 
 def test_target_leaving_fails_the_pending_call(client):
     key = sign_up(client, "someone@example.com")
-    with connect(client, key) as phone, connect(client, key) as pc:
+    pc_key = sign_up(client, "someone@example.com")
+    with connect(client, key) as phone, connect(client, pc_key) as pc:
         phone.send_json(hello("phone", "phone-1", "Pixel"))
         phone.receive_json()
         phone.receive_json()
@@ -146,7 +166,8 @@ def test_a_lone_pending_call_times_out_on_the_callers_ping(client):
     from nanomuse_cloud import hub as hub_mod
 
     key = sign_up(client, "someone@example.com")
-    with connect(client, key) as phone, connect(client, key) as pc:
+    pc_key = sign_up(client, "someone@example.com")
+    with connect(client, key) as phone, connect(client, pc_key) as pc:
         phone.send_json(hello("phone", "phone-1", "Pixel"))
         phone.receive_json()
         phone.receive_json()
@@ -173,10 +194,21 @@ def test_a_lone_pending_call_times_out_on_the_callers_ping(client):
         pc.send_json({"type": "result", "id": "c1", "ok": True, "body": {}})
         assert pc.receive_json()["code"] == "unknown_call"
 
+        # A recovery query is a new Hub call. It is independent of the expired
+        # transport id and carries the stable turn identity unchanged.
+        ids = {"conversation": "conversation-fixture", "turn_id": "turn-fixture"}
+        phone.send_json({"type": "call", "id": "status", "to": "pc-1", "action": "task.status", "args": ids})
+        query = pc.receive_json()
+        assert query["action"] == "task.status" and query["args"] == ids
+        recovered = {"state": "completed", "text": "result from the target journal"}
+        pc.send_json({"type": "result", "id": "status", "ok": True, "body": recovered})
+        assert phone.receive_json()["body"] == recovered
+
 
 def test_web_tab_authenticates_in_hello_and_cannot_be_called(client):
     key = sign_up(client, "13800138000")
-    with connect(client, None) as web, connect(client, key) as pc:
+    pc_key = sign_up(client, "13800138000")
+    with connect(client, None) as web, connect(client, pc_key) as pc:
         web.send_json(hello("web", "", "Chrome", key=key))
         w = web.receive_json()
         assert w["type"] == "welcome" and w["device_id"].startswith("web-")
@@ -334,6 +366,258 @@ def test_accounts_are_separate_and_frames_are_capped(client):
         assert pa.receive_json()["code"] == "device_offline"
         pa.send_text(json.dumps({"type": "ping", "pad": "x" * 5000}))
         assert pa.receive_json()["code"] == "too_large"
+        # the cap is in bytes on the wire: 1500 Chinese characters are 4500 bytes of UTF-8
+        pa.send_text(json.dumps({"type": "ping", "pad": "文" * 1500}, ensure_ascii=False))
+        assert pa.receive_json()["code"] == "too_large"
+        pa.send_text(json.dumps({"type": "ping", "pad": "文" * 1000}, ensure_ascii=False))
+        assert pa.receive_json()["type"] == "pong"
+
+
+def test_a_call_id_still_waiting_is_not_taken_twice(client):
+    key = sign_up(client, "13800138000")
+    pc_key = sign_up(client, "13800138000")
+    with connect(client, key) as phone, connect(client, pc_key) as pc:
+        phone.send_json(hello("phone", "phone-1", "Pixel"))
+        phone.receive_json()
+        phone.receive_json()
+        pc.send_json(hello("computer", "pc-1", "desk"))
+        pc.receive_json()
+        pc.receive_json()
+        phone.receive_json()
+        phone.send_json({"type": "call", "id": "c1", "to": "pc-1", "action": "info", "args": {}})
+        assert pc.receive_json()["id"] == "c1"
+        phone.send_json({"type": "call", "id": "c1", "to": "pc-1", "action": "shell", "args": {"command": "rm"}})
+        dup = phone.receive_json()
+        assert dup["type"] == "error" and dup["code"] == "duplicate_call" and dup["id"] == "c1"
+        # the first call is still the one waiting: its answer reaches the phone
+        pc.send_json({"type": "result", "id": "c1", "ok": True, "body": {"os": "linux"}})
+        res = phone.receive_json()
+        assert res["type"] == "result" and res["body"] == {"os": "linux"}
+        # and once it is answered the id is free again
+        phone.send_json({"type": "call", "id": "c1", "to": "pc-1", "action": "info", "args": {}})
+        assert pc.receive_json()["action"] == "info"
+
+
+def test_device_credentials_are_bound_and_older_keys_cannot_claim_them(client):
+    """A new client binds at sign-in. Its key cannot announce another installation or
+    kind, and unbound compatibility keys cannot take an identity a bound key owns,
+    whether the unbound key was issued before or after it."""
+    older_legacy = sign_up(client, "bound@example.com")
+    a = sign_up(client, "bound@example.com", device_id="phone-a", device_kind="phone")
+    b = sign_up(client, "bound@example.com", device_id="pc-b", device_kind="computer")
+    later_legacy = sign_up(client, "bound@example.com")
+
+    for frame in (
+        hello("phone", "pc-b", "not B"),
+        hello("computer", "phone-a", "not a phone"),
+    ):
+        with connect(client, a) as ws:
+            ws.send_json(frame)
+            err = ws.receive_json()
+            assert err["type"] == "error" and err["code"] == "bad_device"
+
+    for legacy in (older_legacy, later_legacy):
+        with connect(client, legacy) as ws:
+            ws.send_json(hello("computer", "pc-b", "old client"))
+            assert ws.receive_json()["code"] == "bad_device"
+
+    with connect(client, a) as phone, connect(client, b) as pc:
+        phone.send_json(hello("phone", "phone-a", "Pixel"))
+        assert phone.receive_json()["device_id"] == "phone-a"
+        phone.receive_json()
+        pc.send_json(hello("computer", "pc-b", "Desk"))
+        assert pc.receive_json()["device_id"] == "pc-b"
+
+
+def test_old_client_binds_on_first_hello_and_reconnects(client):
+    """The one-release migration path keeps an existing unbound credential working.
+    Its first accepted hello registers the id and later reconnects retain it."""
+    key = sign_up(client, "legacy@example.com")
+    for _ in range(2):
+        with connect(client, key) as ws:
+            ws.send_json(hello("computer", "legacy-pc", "Desk"))
+            assert ws.receive_json()["device_id"] == "legacy-pc"
+
+
+def test_a_later_sign_in_on_the_same_installation_takes_the_identity_over(client):
+    """A phone that signs in again without signing out (or whose sign-out never reached
+    the relay) keeps its device id when the fresh sign-in binds that id. The older key
+    stays a valid account key but no longer speaks for the device and cannot take it
+    back through the compatibility path."""
+    old = sign_up(client, "again@example.com")
+    with connect(client, old) as ws:
+        ws.send_json(hello("phone", "phone-same", "Pixel"))
+        assert ws.receive_json()["device_id"] == "phone-same"
+    new = sign_up(client, "again@example.com", device_id="phone-same", device_kind="phone")
+    with connect(client, new) as ws:
+        ws.send_json(hello("phone", "phone-same", "Pixel"))
+        assert ws.receive_json()["device_id"] == "phone-same"
+    with connect(client, old) as ws:
+        ws.send_json(hello("phone", "phone-same", "Pixel"))
+        assert ws.receive_json()["code"] == "bad_device"
+    with connect(client, old) as ws:
+        ws.send_json(hello("phone", "phone-other", "Pixel"))
+        assert ws.receive_json()["device_id"] == "phone-other"
+    auth = {"Authorization": f"Bearer {old}"}
+    assert client.get("/v1/me", headers=auth).status_code == 200, "the older key still opens the account"
+
+
+def test_a_revoked_owner_releases_its_device_id(client):
+    """Sign out, sign in again on the same installation: the revoked key no longer holds
+    the id, and the fresh key registers it at its first hello."""
+    first = sign_up(client, "signout@example.com")
+    with connect(client, first) as ws:
+        ws.send_json(hello("computer", "pc-same", "Desk"))
+        assert ws.receive_json()["device_id"] == "pc-same"
+    assert client.post("/v1/auth/sign-out", headers={"Authorization": f"Bearer {first}"}).status_code == 204
+    second = sign_up(client, "signout@example.com")
+    with connect(client, second) as ws:
+        ws.send_json(hello("computer", "pc-same", "Desk"))
+        assert ws.receive_json()["device_id"] == "pc-same"
+
+
+def test_a_session_key_claims_one_free_runtime_computer_identity(client):
+    """The gateway gets a bound reservation before its container has an installation id.
+    The runtime may claim one free computer id, after which only that identity reconnects."""
+    standing = sign_up(
+        client,
+        "web-session@example.com",
+        device_id="pc-mine",
+        device_kind="computer",
+    )
+    phone_key = sign_up(
+        client,
+        "web-session@example.com",
+        device_id="phone-mine",
+        device_kind="phone",
+    )
+    r = client.post(
+        "/v1/auth/session-key",
+        headers={"Authorization": f"Bearer {standing}"},
+        json={"device": "Web", "ttl_s": 3600},
+    )
+    assert r.status_code == 200
+    session = r.json()
+    assert set(session) == {"api_key", "expires_at"}
+    issued = client.app.state.cloud.authenticate(session["api_key"])
+    assert issued.via == "session"
+    assert issued.hub_device_kind == "computer"
+    assert issued.hub_device_id.startswith("session-")
+
+    with connect(client, session["api_key"]) as ws:
+        ws.send_json(hello("computer", "pc-mine", "fake"))
+        assert ws.receive_json()["code"] == "bad_device"
+    with connect(client, session["api_key"]) as ws:
+        ws.send_json(hello("phone", "phone-mine", "fake"))
+        assert ws.receive_json()["code"] == "bad_device"
+    with connect(client, session["api_key"]) as ws:
+        ws.send_json(hello("phone", "phone-container", "Web"))
+        assert ws.receive_json()["code"] == "bad_device"
+    with connect(client, session["api_key"]) as ws:
+        ws.send_json(hello("computer", "pc-container", "Web"))
+        assert ws.receive_json()["device_id"] == "pc-container"
+
+    claimed = client.app.state.cloud.authenticate(session["api_key"])
+    assert claimed.hub_device_id == "pc-container"
+    assert claimed.hub_device_kind == "computer"
+    with connect(client, phone_key) as phone, connect(client, session["api_key"]) as runtime:
+        phone.send_json(hello("phone", "phone-mine", "Pixel"))
+        assert phone.receive_json()["device_id"] == "phone-mine"
+        phone.receive_json()
+        runtime.send_json(hello("computer", "pc-container", "Web"))
+        assert runtime.receive_json()["device_id"] == "pc-container"
+        runtime.receive_json()
+        phone.receive_json()
+        phone.send_json(
+            {
+                "type": "call",
+                "id": "web-info",
+                "to": "pc-container",
+                "action": "info",
+                "args": {},
+            }
+        )
+        call = runtime.receive_json()
+        assert call["type"] == "call" and call["id"] == "web-info"
+        runtime.send_json({"type": "result", "id": "web-info", "ok": True, "body": {}})
+        assert phone.receive_json()["type"] == "result"
+    with connect(client, session["api_key"]) as ws:
+        ws.send_json(hello("computer", "pc-someone-else", "Web"))
+        assert ws.receive_json()["code"] == "bad_device"
+
+
+def test_an_upgrade_session_key_can_claim_only_a_free_computer_id(client):
+    """A pre-upgrade session key has no reservation. For one compatibility release it
+    may bind once, but cannot take an existing id or announce another device kind."""
+    standing = sign_up(
+        client,
+        "legacy-web-session@example.com",
+        device_id="pc-owned",
+        device_kind="computer",
+    )
+    cloud = client.app.state.cloud
+    owner = cloud.authenticate(standing)
+    legacy, issued = cloud._issue_key(
+        owner.account_id,
+        "Web",
+        via="session",
+        expires_at=int(time.time()) + 3600,
+    )
+    assert issued.hub_device_id == "" and issued.hub_device_kind == ""
+
+    with connect(client, legacy) as ws:
+        ws.send_json(hello("computer", "pc-owned", "Web"))
+        assert ws.receive_json()["code"] == "bad_device"
+    with connect(client, legacy) as ws:
+        ws.send_json(hello("phone", "phone-free", "Web"))
+        assert ws.receive_json()["code"] == "bad_device"
+    for _ in range(2):
+        with connect(client, legacy) as ws:
+            ws.send_json(hello("computer", "pc-legacy-web", "Web"))
+            assert ws.receive_json()["device_id"] == "pc-legacy-web"
+    with connect(client, legacy) as ws:
+        ws.send_json(hello("computer", "pc-other", "Web"))
+        assert ws.receive_json()["code"] == "bad_device"
+
+
+def test_forged_hello_cannot_settle_invite_but_spend_threshold_settles_once(client):
+    """A remembered Hub row is not proof of real use. Only cumulative successful
+    provider cost reaches the threshold, and concurrent/repeated checks pay once."""
+    inviter_key = sign_up(client, "inviter@example.com")
+    invitee_key = sign_up(client, "invitee@example.com")
+    cloud = client.app.state.cloud
+    inviter = cloud.authenticate(inviter_key).account_id
+    invitee = cloud.authenticate(invitee_key).account_id
+    cloud.db.link_invite(inviter, invitee)
+    before_inviter = int(cloud.db.account(inviter)["grant_uy"])
+    before_invitee = int(cloud.db.account(invitee)["grant_uy"])
+
+    cloud.db.charge(invitee, "chat", "test", 0, 0, 0, "tiny", cost_uy=199)
+    assert cloud.settle_invite(invitee) is False
+    with connect(client, invitee_key) as forged:
+        forged.send_json(hello("phone", "forged-phone", "forged"))
+        assert forged.receive_json()["type"] == "welcome"
+    assert cloud.settle_invite(invitee) is False
+
+    cloud.db.charge(invitee, "chat", "test", 0, 0, 0, "enough", cost_uy=1)
+    barrier = threading.Barrier(8)
+
+    def settle() -> bool:
+        barrier.wait()
+        return cloud.settle_invite(invitee)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        settled = list(pool.map(lambda _: settle(), range(8)))
+    assert settled.count(True) == 1
+    assert settled.count(False) == 7
+    assert cloud.settle_invite(invitee) is False
+    bonus = cloud.s.cny_to_uy(cloud.s.invite_bonus_cny)
+    assert int(cloud.db.account(inviter)["grant_uy"]) == before_inviter + bonus
+    assert int(cloud.db.account(invitee)["grant_uy"]) == before_invitee + bonus
+    credits = cloud.db._conn.execute(
+        "SELECT COUNT(*) FROM ledger WHERE kind='credit' AND json_extract(extra, '$.from') IN ('invite', 'invited')"
+    ).fetchone()[0]
+    assert credits == 2
 
 
 def test_reconnect_replaces_the_older_socket(client):
@@ -345,11 +629,281 @@ def test_reconnect_replaces_the_older_socket(client):
         with connect(client, key) as second:
             second.send_json(hello("computer", "pc-1", "desk"))
             w = second.receive_json()
-            assert [d["id"] for d in w["devices"]] == ["pc-1"]
+            assert [(d["id"], d["online"]) for d in w["devices"]] == [("pc-1", True)]
             second.send_json({"type": "devices"})
             frames = [second.receive_json(), second.receive_json()]
             assert all(f["type"] == "devices" for f in frames)
-            assert all(len(f["devices"]) == 1 for f in frames)
+            assert all([(d["id"], d["online"]) for d in f["devices"]] == [("pc-1", True)] for f in frames)
+
+
+def test_reconnect_keeps_replacement_online_when_old_socket_detaches_during_close():
+    """Closing the previous socket yields to the event loop. If its serve() task runs
+    _detach(old) before _attach(new) resumes, the replacement must stay registered in
+    hub.online so presence, call replies and later sign-out/account drops still reach it."""
+    from nanomuse_cloud.hub import Hub
+    from nanomuse_cloud.identifiers import parse
+
+    class _FakeWS:
+        def __init__(self) -> None:
+            self.closed = asyncio.Event()
+            self.close_codes: list[tuple[int, str]] = []
+            self.sent: list[str] = []
+
+        async def send_text(self, text: str) -> None:
+            self.sent.append(text)
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.close_codes.append((code, reason))
+            self.closed.set()
+            await asyncio.sleep(0)
+
+    async def scenario() -> None:
+        settings = Settings(database=":memory:", secret="test-secret", public_base="http://cloud.test")
+        sender = LogSender()
+        cloud = Cloud(settings, Database(":memory:"), sender)
+        ident = parse("reconnect@example.com")
+        cloud.request_code(ident, "127.0.0.1")
+        _, code = sender.sent[-1]
+        api_key = cloud.sign_in(ident, code, "desk")[0]
+        caller = cloud.authenticate(api_key)
+        hub = Hub(cloud)
+
+        ws1, ws2 = _FakeWS(), _FakeWS()
+        c1 = Connection(ws=ws1, account_id=caller.account_id, key_hash=caller.key_hash, device_id="pc-1", name="desk", kind="computer")
+        c2 = Connection(ws=ws2, account_id=caller.account_id, key_hash=caller.key_hash, device_id="pc-1", name="desk", kind="computer")
+
+        await hub._attach(c1)
+
+        async def old_serve_cleanup() -> None:
+            await ws1.closed.wait()
+            await hub._detach(c1)
+
+        cleanup = asyncio.create_task(old_serve_cleanup())
+        await asyncio.sleep(0)
+        await hub._attach(c2)
+        await cleanup
+
+        assert hub.online.get(caller.account_id, {}).get("pc-1") is c2
+        assert [(d["id"], d["online"]) for d in hub.devices(caller.account_id)] == [("pc-1", True)]
+        assert ws1.close_codes == [(4003, "replaced by a newer connection")]
+
+        cloud.sign_out(caller)
+        assert await hub.drop_signed_out(caller.account_id) == 1
+        assert ws2.close_codes == [(4001, "bad_key")]
+        assert hub.online == {}
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_reconnects_leave_only_the_newest_socket_online():
+    """Two reconnects arriving while the previous socket is still closing must serialize
+    cleanly so only the newest connection stays live in hub.online."""
+    from nanomuse_cloud.hub import Hub
+    from nanomuse_cloud.identifiers import parse
+
+    class _SlowCloseWS:
+        def __init__(self, gate: asyncio.Event | None = None) -> None:
+            self.gate = gate
+            self.close_started = asyncio.Event()
+            self.close_codes: list[tuple[int, str]] = []
+
+        async def send_text(self, text: str) -> None:
+            pass
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.close_codes.append((code, reason))
+            self.close_started.set()
+            if self.gate is not None:
+                await self.gate.wait()
+
+    async def scenario() -> None:
+        settings = Settings(database=":memory:", secret="test-secret", public_base="http://cloud.test")
+        sender = LogSender()
+        cloud = Cloud(settings, Database(":memory:"), sender)
+        ident = parse("concurrent@example.com")
+        cloud.request_code(ident, "127.0.0.1")
+        _, code = sender.sent[-1]
+        api_key = cloud.sign_in(ident, code, "desk")[0]
+        caller = cloud.authenticate(api_key)
+        hub = Hub(cloud)
+
+        gate = asyncio.Event()
+        ws1, ws2, ws3 = _SlowCloseWS(gate), _SlowCloseWS(), _SlowCloseWS()
+        c1 = Connection(ws=ws1, account_id=caller.account_id, key_hash=caller.key_hash, device_id="pc-1", name="desk", kind="computer")
+        c2 = Connection(ws=ws2, account_id=caller.account_id, key_hash=caller.key_hash, device_id="pc-1", name="desk", kind="computer")
+        c3 = Connection(ws=ws3, account_id=caller.account_id, key_hash=caller.key_hash, device_id="pc-1", name="desk", kind="computer")
+
+        await hub._attach(c1)
+        attach2 = asyncio.create_task(hub._attach(c2))
+        await ws1.close_started.wait()
+        await hub._attach(c3)
+        gate.set()
+        await attach2
+        await hub._detach(c1)
+        await hub._detach(c2)
+
+        assert hub.online.get(caller.account_id, {}).get("pc-1") is c3
+        assert c1.closed and c2.closed and not c3.closed
+        assert ws1.close_codes == [(4003, "replaced by a newer connection")]
+        assert ws2.close_codes == [(4003, "replaced by a newer connection")]
+        await hub._detach(c3)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("replace_again", [False, True])
+def test_cancelled_reconnect_cleans_up_without_removing_a_newer_connection(replace_again: bool) -> None:
+    """Cancellation during the old socket's close still ends the new socket's lifetime."""
+    from nanomuse_cloud.hub import Hub
+    from nanomuse_cloud.identifiers import parse
+
+    class _Socket:
+        def __init__(self, close_gate: asyncio.Event | None = None) -> None:
+            self.close_gate = close_gate
+            self.close_started = asyncio.Event()
+            self.hello_sent = False
+
+        async def accept(self) -> None:
+            pass
+
+        async def receive_text(self) -> str:
+            if not self.hello_sent:
+                self.hello_sent = True
+                return json.dumps(hello("computer", "pc-1", "desk"))
+            await asyncio.Event().wait()
+            raise AssertionError("the cancelled connection must not receive another frame")
+
+        async def send_text(self, text: str) -> None:
+            pass
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.close_started.set()
+            if self.close_gate is not None:
+                await self.close_gate.wait()
+
+    async def scenario() -> None:
+        settings = Settings(database=":memory:", secret="test-secret", public_base="http://cloud.test")
+        sender = LogSender()
+        cloud = Cloud(settings, Database(":memory:"), sender)
+        ident = parse("cancelled-reconnect@example.com")
+        cloud.request_code(ident, "127.0.0.1")
+        _, code = sender.sent[-1]
+        caller = cloud.authenticate(cloud.sign_in(ident, code, "desk")[0])
+        hub = Hub(cloud)
+        old_ws = _Socket(asyncio.Event())
+        old = Connection(ws=old_ws, account_id=caller.account_id, key_hash=caller.key_hash, device_id="pc-1", name="desk", kind="computer")
+        await hub._attach(old)
+        serving = asyncio.create_task(hub.serve(_Socket(), caller))
+        await asyncio.wait_for(old_ws.close_started.wait(), timeout=2)
+        cancelled = hub.online[caller.account_id]["pc-1"]
+        assert cancelled is not old and cancelled.writer is not None
+        newest = None
+        if replace_again:
+            newest = Connection(
+                ws=_Socket(), account_id=caller.account_id, key_hash=caller.key_hash, device_id="pc-1", name="desk", kind="computer"
+            )
+            await hub._attach(newest)
+
+        serving.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(serving, timeout=2)
+        await asyncio.sleep(0)
+        assert cancelled.closed
+        assert cancelled.writer.done()
+        await hub._detach(old)
+        if newest is None:
+            assert hub.online == {}
+            assert [(d["id"], d["online"]) for d in hub.devices(caller.account_id)] == [("pc-1", False)]
+        else:
+            assert hub.online[caller.account_id]["pc-1"] is newest
+            assert not newest.closed
+            assert [(d["id"], d["online"]) for d in hub.devices(caller.account_id)] == [("pc-1", True)]
+            await hub._detach(newest)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("frame_type", ["call", "result"])
+def test_replaced_connection_cannot_route_late_frames(frame_type: str) -> None:
+    """Queued input from the stopped socket cannot act as its replacement."""
+    from nanomuse_cloud.hub import Hub
+    from nanomuse_cloud.identifiers import parse
+
+    class _Socket:
+        def __init__(self, close_gate: asyncio.Event | None = None) -> None:
+            self.close_gate = close_gate
+            self.close_started = asyncio.Event()
+            self.welcome = asyncio.Event()
+            self.incoming: asyncio.Queue[dict | None] = asyncio.Queue()
+            self.sent: list[dict] = []
+
+        async def accept(self) -> None:
+            pass
+
+        async def receive_text(self) -> str:
+            frame = await self.incoming.get()
+            if frame is None:
+                raise WebSocketDisconnect()
+            return json.dumps(frame)
+
+        async def send_text(self, text: str) -> None:
+            frame = json.loads(text)
+            self.sent.append(frame)
+            if frame["type"] == "welcome":
+                self.welcome.set()
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.close_started.set()
+            if self.close_gate is not None:
+                await self.close_gate.wait()
+
+    async def scenario() -> None:
+        settings = Settings(database=":memory:", secret="test-secret", public_base="http://cloud.test")
+        sender = LogSender()
+        cloud = Cloud(settings, Database(":memory:"), sender)
+        ident = parse("late-frame@example.com")
+        cloud.request_code(ident, "127.0.0.1")
+        _, code = sender.sent[-1]
+        caller = cloud.authenticate(cloud.sign_in(ident, code, "desk")[0])
+        hub = Hub(cloud)
+        gate = asyncio.Event()
+        old_ws, peer_ws, new_ws = _Socket(gate), _Socket(), _Socket()
+        peer = Connection(
+            ws=peer_ws, account_id=caller.account_id, key_hash=caller.key_hash, device_id="phone-1", name="phone", kind="phone"
+        )
+        newest = Connection(
+            ws=new_ws, account_id=caller.account_id, key_hash=caller.key_hash, device_id="pc-1", name="desk", kind="computer"
+        )
+        await hub._attach(peer)
+        old_ws.incoming.put_nowait(hello("computer", "pc-1", "desk"))
+        serving = asyncio.create_task(hub.serve(old_ws, caller))
+        await asyncio.wait_for(old_ws.welcome.wait(), timeout=2)
+        if frame_type == "result":
+            await hub.route(peer, {"type": "call", "id": "late-frame", "to": "pc-1", "action": "info", "args": {}})
+            frame = {"type": "result", "id": "late-frame", "ok": True, "body": {"status": "done"}}
+        else:
+            frame = {"type": "call", "id": "late-frame", "to": "phone-1", "action": "info", "args": {}}
+        attaching = asyncio.create_task(hub._attach(newest))
+        await asyncio.wait_for(old_ws.close_started.wait(), timeout=2)
+        try:
+            old_ws.incoming.put_nowait(frame)
+            old_ws.incoming.put_nowait(None)
+            await asyncio.wait_for(serving, timeout=2)
+            await asyncio.sleep(0)
+            assert not any(f.get("id") == "late-frame" for f in peer_ws.sent)
+            assert ((caller.account_id, "late-frame") in hub.pending) is (frame_type == "result")
+            assert hub.online[caller.account_id]["pc-1"] is newest
+            # The same frame from the current connection remains valid.
+            await hub.route(newest, frame)
+            await asyncio.sleep(0)
+            assert [f["type"] for f in peer_ws.sent if f.get("id") == "late-frame"] == [frame_type]
+        finally:
+            gate.set()
+            await asyncio.wait_for(attaching, timeout=2)
+            await hub._detach(newest)
+            await hub._detach(peer)
+
+    asyncio.run(scenario())
 
 
 def test_a_sign_out_closes_the_hub_socket_of_the_key_it_revoked(client):
@@ -409,11 +963,12 @@ def test_the_profile_is_shared_and_announced(client):
     import base64
 
     key = sign_up(client, "13800138000")
+    pc_key = sign_up(client, "13800138000")
     auth = {"Authorization": f"Bearer {key}"}
     assert client.get("/v1/me/profile", headers=auth).json()["rev"] == 0
 
     webp = base64.b64encode(b"RIFF\x00\x00\x00\x00WEBPVP8 " + b"\x00" * 40).decode()
-    with connect(client, key) as phone, connect(client, key) as pc:
+    with connect(client, key) as phone, connect(client, pc_key) as pc:
         phone.send_json(hello("phone", "phone-1", "Pixel"))
         phone.receive_json(), phone.receive_json()
         pc.send_json(hello("computer", "pc-1", "desk"))
@@ -508,7 +1063,7 @@ def test_the_profile_is_shared_and_announced(client):
     )
 
 
-def test_a_flooding_socket_is_slowed_then_closed(client):
+def test_a_flooding_socket_is_slowed_then_closed(client, monkeypatch):
     """One socket may send so many frames and bytes a second (hub.FRAMES_PER_S, BYTES_PER_S,
     twice that in a burst); over it frames are dropped with one error a second, and a socket
     that keeps flooding is closed. The bucket itself, with a clock of our own."""
@@ -523,14 +1078,22 @@ def test_a_flooding_socket_is_slowed_then_closed(client):
     clock[0] = 100
     assert sum(1 for _ in range(50) if bucket.take()) == 20  # never more than the burst
 
+    # Only the connection buckets share this fixed instant. TestClient can take long
+    # enough to send a burst that a wall-clock bucket would refill while it is queued.
+    # The explicit-clock assertions above still cover refill and the burst ceiling.
+    def frozen_bucket(rate, burst):
+        return Bucket(rate, burst, clock=lambda: clock[0])
+
+    monkeypatch.setattr(hub_module, "Bucket", frozen_bucket)
+
     a = sign_up(client, "13800138000")
     with connect(client, a) as pa:
         pa.send_json(hello("phone", "phone-1", "A's"))
         pa.receive_json()
         pa.receive_json()
-        # a flood: twice the burst of pings in no time — the burst answered (a few more, for
-        # the tokens that trickle in meanwhile), then one rate_limited error, not one per
-        # dropped frame — and the hub counts the drops
+        # A flood: twice the burst of pings with no bucket time passing. The burst is
+        # answered, then one rate_limited error, not one per dropped frame, and the
+        # hub counts the drops.
         burst = int(2 * hub_module.FRAMES_PER_S)
         for _ in range(burst + 50):
             pa.send_json({"type": "ping"})
@@ -541,7 +1104,7 @@ def test_a_flooding_socket_is_slowed_then_closed(client):
             if r["type"] == "error":
                 break
         pongs = sum(1 for r in got if r["type"] == "pong")
-        assert burst <= pongs <= burst + 10 and got[-1]["code"] == "rate_limited"
+        assert pongs == burst and got[-1]["code"] == "rate_limited"
         hub = client.app.state.hub
         assert hub.dropped_total >= 1 and hub.stats()["dropped_frames"] == hub.dropped_total
         # kept up, the socket goes
@@ -639,6 +1202,10 @@ def test_connectors_are_merged_by_device_and_never_hold_a_secret(client):
         [{"id": "x", "auth": "oauth", "Authorization": "Bearer t"}],
         [{"id": "x", "auth": "open", "extra": {"password": "p"}}],
         [{"id": "x", "auth": "open", "extra": [{"client_secret": "s"}]}],
+        # the address itself: a query, a user info or a fragment is where a key rides
+        [{"id": "x", "auth": "key", "url": "https://mcp.example.net/sse?key=sk-abc"}],
+        [{"id": "x", "auth": "key", "url": "https://user:sk-abc@mcp.example.net/sse"}],
+        [{"id": "x", "auth": "key", "url": "https://mcp.example.net/sse#sk-abc"}],
     ):
         r = client.put("/v1/me/profile", headers=auth, json={"device": "desk-1", "connectors": leak})
         assert r.status_code == 400 and r.json()["error"]["code"] == "no_secrets_in_profile", leak
@@ -683,5 +1250,121 @@ def test_connectors_are_merged_by_device_and_never_hold_a_secret(client):
         "style": "",
         "description": "",
         "face": None,
+        "clips": None,
         "connectors": [],
     }
+
+
+def test_too_many_sockets_are_refused_before_the_hello_is_read(client, monkeypatch):
+    """0.30: an address opening sockets faster than HELLOS_PER_MINUTE, or an account past
+    MAX_ONLINE_PER_ACCOUNT devices, is closed with 4008 `too_many_connections`; a device
+    taking its own place again is not a new one."""
+    from nanomuse_cloud import hub as hub_mod
+    from nanomuse_cloud.service import Pace
+
+    # three sign-ins of one account: a key is one installation's credential
+    pc_key, phone_key, laptop_key = (sign_up(client, "13800138000") for _ in range(3))
+    hub = client.app.state.hub
+    monkeypatch.setattr(hub_mod, "MAX_ONLINE_PER_ACCOUNT", 2)
+    with connect(client, pc_key) as first:
+        first.send_json(hello("computer", "pc-1", "desk"))
+        first.receive_json()
+        with connect(client, phone_key) as second:
+            second.send_json(hello("phone", "ph-1", "pocket"))
+            second.receive_json()
+            with connect(client, laptop_key) as third:
+                third.send_json(hello("computer", "pc-2", "laptop"))
+                err = third.receive_json()
+                assert err["type"] == "error" and err["code"] == "too_many_connections"
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    third.receive_json()
+                assert closed.value.code == 4008
+            # the first device again, under its own id: a replacement, never a third
+            with connect(client, pc_key) as again:
+                again.send_json(hello("computer", "pc-1", "desk"))
+                assert again.receive_json()["type"] == "welcome"
+    assert hub.stats()["refused_connections"] == 1
+    # the pace per address: the third socket in the window is closed with no hello read
+    hub._hellos = Pace(2, 60.0)
+    with connect(client, pc_key) as a, connect(client, phone_key) as b:
+        a.send_json(hello("computer", "pc-1", "desk"))
+        b.send_json(hello("phone", "ph-1", "pocket"))
+        assert a.receive_json()["type"] == "welcome" and b.receive_json()["type"] == "welcome"
+        with connect(client, laptop_key) as c:
+            with pytest.raises(WebSocketDisconnect) as closed:
+                c.receive_json()
+            assert closed.value.code == 4008
+    assert hub.stats()["refused_connections"] == 2
+
+
+def test_session_keys_are_paced(client):
+    from nanomuse_cloud.service import Cloud
+
+    key = sign_up(client, "13800138001")
+    for _ in range(Cloud.SESSION_KEYS_PER_HOUR):
+        assert client.post("/v1/auth/session-key", headers={"Authorization": f"Bearer {key}"}, json={"device": "web"}).status_code == 200
+    r = client.post("/v1/auth/session-key", headers={"Authorization": f"Bearer {key}"}, json={"device": "web"})
+    assert r.status_code == 429 and r.json()["error"]["code"] == "rate_limited"
+
+
+def _skip_devices(ws) -> dict:
+    """The next frame that is not a `devices` broadcast (each arrival sends one to everyone)."""
+    while True:
+        frame = ws.receive_json()
+        if frame["type"] != "devices":
+            return frame
+
+
+def test_a_pushed_event_reaches_the_devices_that_can_answer_it(client, monkeypatch):
+    """0.31: an `event` with no id is a push: only `approval` and `approval_result` pass, only
+    to devices of the account announcing `approve.any`, never back to the sender; each device
+    may push so many a minute, each body so big."""
+    from nanomuse_cloud import hub as hub_module
+    from nanomuse_cloud.service import Pace
+
+    a = sign_up(client, "13800138000")
+    b = sign_up(client, "13900139000")
+    keys = [sign_up(client, "13800138000") for _ in range(2)]
+    with connect(client, a) as pc, connect(client, keys[0]) as phone, connect(client, keys[1]) as old, connect(client, b) as stranger:
+        pc.send_json(hello("computer", "pc-1", "desk", actions=("info", "approve")))
+        welcome = pc.receive_json()
+        assert welcome["server"]["features"] == ["event_push"]
+        phone.send_json(hello("phone", "phone-1", "Pixel", actions=("info", "approve", "approve.any")))
+        assert _skip_devices(phone)["type"] == "welcome"
+        old.send_json(hello("phone", "phone-2", "Old", actions=("info", "approve")))
+        assert _skip_devices(old)["type"] == "welcome"
+        stranger.send_json(hello("phone", "phone-9", "B's", actions=("info", "approve.any")))
+        assert _skip_devices(stranger)["type"] == "welcome"
+
+        card = {"stage": "approval", "approval_id": "ap_1", "preview": "Send the message", "any_device": True}
+        pc.send_json({"type": "event", "to": "*", "body": card})
+        assert _skip_devices(phone) == {"type": "event", "from": {"id": "pc-1", "name": "desk", "kind": "computer"}, "body": card}
+        # the phone without approve.any, the other account and the sender hear nothing
+        for ws in (old, stranger, pc):
+            ws.send_json({"type": "ping"})
+            assert _skip_devices(ws)["type"] == "pong"
+
+        # another stage is dropped; the next push still goes through
+        pc.send_json({"type": "event", "to": "*", "body": {"stage": "tool", "name": "shell"}})
+        done = {"stage": "approval_result", "approval_id": "ap_1", "status": "approved", "by": {"id": "phone-1", "name": "Pixel"}}
+        pc.send_json({"type": "event", "to": "*", "body": done})
+        assert _skip_devices(phone)["body"] == done
+
+        # one device by id: only when it announces approve.any
+        pc.send_json({"type": "event", "to": "phone-2", "body": card})
+        pc.send_json({"type": "event", "to": "phone-1", "body": card})
+        assert _skip_devices(phone)["body"] == card
+        old.send_json({"type": "ping"})
+        assert _skip_devices(old)["type"] == "pong"
+
+        # a body over the cap is refused to its sender
+        monkeypatch.setattr(hub_module, "PUSH_BODY_BYTES", 100)
+        pc.send_json({"type": "event", "to": "*", "body": {**card, "preview": "x" * 200}})
+        assert _skip_devices(pc)["code"] == "too_large"
+
+        # over the rate, a push is dropped with an error to its sender
+        client.app.state.hub._pushes = Pace(1, 60.0)
+        pc.send_json({"type": "event", "to": "*", "body": card})
+        assert _skip_devices(phone)["body"] == card
+        pc.send_json({"type": "event", "to": "*", "body": card})
+        assert _skip_devices(pc)["code"] == "rate_limited"

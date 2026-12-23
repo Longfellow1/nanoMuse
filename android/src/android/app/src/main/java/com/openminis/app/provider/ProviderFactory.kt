@@ -15,7 +15,7 @@ object ProviderFactory {
      * Create a provider, optionally with OAuth support.
      * [context] is needed for OpenAI OAuth to access encrypted storage for token refresh.
      */
-    fun create(instance: ProviderInstance, apiKey: String, model: LLMModel, context: Context? = null): LLMProvider {
+    fun create(instance: ProviderInstance, apiKey: String, model: LLMModel, context: Context? = null, record: Boolean = true): LLMProvider { // nanoMuse: + record (io.github.nanomuse.cloud.OwnTurns)
         // T174: route through ProviderInstance.effectiveBaseURL instead of
         // re-implementing the trim-+-endsWith dance inline. The previous
         // version did `url.endsWith("/v1")` on the raw, untrimmed string,
@@ -40,8 +40,24 @@ object ProviderFactory {
                 else AnthropicProvider(apiKey, model, isOAuth = isOAuth)
             }
             ProviderType.gemini -> {
-                if (basePath != null) GeminiProvider(apiKey, model, basePath)
-                else GeminiProvider(apiKey, model)
+                // nanoMuse: route Gemini OAuth instances through Bearer token + optional Cloud Code Assist
+                if (instance.credentialType == ProviderCredential.oauth && context != null) {
+                    val oauthManager = com.openminis.app.auth.GeminiOAuthManager(context, instance.id)
+                    GeminiProvider(
+                        apiKey = "",
+                        model = model,
+                        basePath = basePath ?: "https://generativelanguage.googleapis.com/v1beta",
+                        oauthTokenProvider = {
+                            oauthManager.validAccessToken()
+                                ?: throw com.openminis.app.data.model.LLMError.InvalidApiKey()
+                        },
+                        gcpProjectId = oauthManager.gcpProjectId,
+                    )
+                } else if (basePath != null) {
+                    GeminiProvider(apiKey, model, basePath)
+                } else {
+                    GeminiProvider(apiKey, model)
+                }
             }
             // [T-android-provider-type-parity] openAIResponses shares this
             // branch: on iOS it is "OpenAI with forceResponsesAPI = true", and
@@ -98,6 +114,8 @@ object ProviderFactory {
                         // azureUrl() can preserve the ?api-version query.
                         isAzure = instance.azureMode,
                         azureBase = instance.customBaseURL,
+                        // nanoMuse: the Cloud's row names this device for the account's record (io.github.nanomuse.cloud.CloudHeaders)
+                        extraHeaders = io.github.nanomuse.cloud.CloudHeaders.forInstance(context, instance),
                     )
                 }
             }
@@ -204,6 +222,7 @@ object ProviderFactory {
         // custom-rule path (Gemini/Anthropic use their own emitters), so this is the
         // only type that needs it.
         (provider as? OpenAIProvider)?.thinkingRuleInstanceId = instance.id
-        return provider
+        // nanoMuse: a turn on a key of the person's own joins the account's record afterwards (io.github.nanomuse.cloud.OwnTurns)
+        return if (record) io.github.nanomuse.cloud.OwnTurns.wrap(context, instance, provider) else provider
     }
 }

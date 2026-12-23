@@ -13,6 +13,8 @@ import type {
   CodingRun,
   CodingSession,
   ConnectionsData,
+  ContextResource,
+  ContextWatchSettings,
   CustomEndpoint,
   Contact,
   FeedItem,
@@ -30,6 +32,9 @@ import type {
   NudgesView,
   ProvidersView,
   PushInfo,
+  PublicSourceKind,
+  PublicWatchChange,
+  PublicWatchView,
   Reminder,
   ReminderKind,
   SettingsView,
@@ -250,6 +255,10 @@ export const api = {
   deleteThread: (id: string) => request<{ ok: boolean }>(`/api/threads/${id}`, { method: "DELETE" }),
   clearThread: (id: string) => request<{ ok: boolean }>(`/api/threads/${id}/clear`, { method: "POST" }),
   stopThread: (id: string) => request<{ ok: boolean }>(`/api/threads/${id}/stop`, { method: "POST" }),
+  /** The lightest feedback (relay 0.31): a thumb on a reply (`event` is its id; `vote` "" takes it back;
+   * `reason` a code with a thumb down), or why a Stop was pressed (`stop_reason`, "skipped" included). */
+  feedback: (id: string, body: { event: string; vote: "up" | "down" | ""; reason?: string } | { stop_reason: string }) =>
+    request<{ ok: boolean }>(`/api/threads/${id}/feedback`, json(body)),
   events: (thread: string, limit = 200, before?: string) =>
     request<{ thread: ThreadMeta; events: TimelineEvent[]; has_more: boolean }>(
       `/api/threads/${thread}/events?limit=${limit}${before ? `&before=${encodeURIComponent(before)}` : ""}`,
@@ -294,9 +303,25 @@ export const api = {
   feed: (limit = 60) => request<FeedItem[]>(`/api/feed?limit=${limit}`),
   feedPosts: () => request<FeedPostsData>("/api/feed/posts"),
   /** The feed's preferences; only the fields given change (`daily`/`time` are the 08:00 routine). */
-  setFeedInstructions: (body: { instructions?: string; daily?: boolean; time?: string }) =>
+  hideFeedFollowup: (id: string, choice: "tomorrow" | "dismiss") =>
+    request<{ ok: boolean }>(`/api/feed/followups/${encodeURIComponent(id)}?choice=${choice}`, { method: "PUT" }),
+  setFeedInstructions: (body: { instructions?: string; daily?: boolean; time?: string; followups?: boolean; followup_push?: boolean; chat_followups?: boolean; on_change?: boolean }) =>
     request<FeedPostsData>("/api/feed/instructions", { method: "PUT", body: JSON.stringify(body) }),
-  refreshFeedPosts: () => request<FeedPostsData>("/api/feed/posts/refresh", { method: "POST" }),
+  publicWatches: () => request<PublicWatchView>("/api/feed/watches"),
+  setPublicWatches: (revision: string, enabled: boolean) =>
+    request<PublicWatchView>("/api/feed/watches", { ...json({ revision, enabled }), method: "PUT" }),
+  sharePublicWatchUpdates: (revision: string, share_public_updates: boolean) =>
+    request<PublicWatchView>("/api/feed/watches", { ...json({ revision, share_public_updates }), method: "PUT" }),
+  addPublicWatch: (revision: string, kind: PublicSourceKind, target: string) =>
+    request<PublicWatchView>("/api/feed/watches", json({ revision, kind, target })),
+  changePublicWatch: (id: string, body: PublicWatchChange) =>
+    request<PublicWatchView>(`/api/feed/watches/${encodeURIComponent(id)}`, { ...json(body), method: "PATCH" }),
+  contextWatch: () => request<ContextWatchSettings>("/api/feed/context"),
+  contextResources: () => request<ContextResource[]>("/api/feed/context/resources"),
+  setContextWatch: (body: Pick<ContextWatchSettings, "revision" | "mail" | "calendar" | "local_context"> & { resources: string[] }) =>
+    request<ContextWatchSettings>("/api/feed/context", { method: "PUT", body: JSON.stringify(body) }),
+  refreshFeedPosts: () => request<FeedPostsData>("/api/feed/posts/refresh?prepare_only=true", { method: "POST" }),
+  handlePreparation: (id: string) => request<{ ok: boolean }>(`/api/feed/posts/${encodeURIComponent(id)}/handled`, { method: "PUT" }),
   deleteFeedPost: (id: string) => request<{ ok: boolean }>(`/api/feed/posts/${id}`, { method: "DELETE" }),
   upcoming: () => request<UpcomingData>("/api/upcoming"),
   reminders: (all = false) => request<Reminder[]>(`/api/reminders${all ? "?all=1" : ""}`),
@@ -321,6 +346,21 @@ export const api = {
     return res.text();
   },
   settings: () => request<SettingsView>("/api/settings"),
+  /**
+   * The agent's data as one zip (parity note 37): the runtime answers with the file itself,
+   * so a browser on another machine gets it too. The name comes from the reply.
+   */
+  exportData: async (): Promise<{ blob: Blob; name: string }> => {
+    const headers: Record<string, string> = {};
+    const token = getToken();
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+    const res = await fetch("/api/data/export", { headers });
+    if (res.status === 401) throw new AuthError();
+    if (!res.ok) throw new Error(failureDetail(res.status, await res.json().catch(() => undefined)));
+    const disposition = res.headers.get("content-disposition") ?? "";
+    const name = /filename="([^"]+)"/.exec(disposition)?.[1] ?? "nanomuse-data.zip";
+    return { blob: await res.blob(), name };
+  },
   /** Installed and latest release (a day's cache on the runtime; `refresh` asks now). */
   update: (refresh = false) => request<UpdateView>(`/api/update${refresh ? "?refresh=1" : ""}`),
   /** When the app may ask for a star (contract C1): the relay's policy, through the runtime. */
@@ -398,8 +438,8 @@ export const api = {
   calendar: () => request<CalendarData>("/api/calendar"),
   setCalendar: (body: Record<string, unknown>) =>
     request<ConnectionsData["calendar"]>("/api/connections/calendar", { method: "PUT", body: JSON.stringify(body) }),
-  addCalendarFeed: (name: string, url: string) =>
-    request<ConnectionsData["calendar"] & { error?: string }>("/api/connections/calendar/feeds", json({ name, url })),
+  addCalendarFeed: (name: string, url: string, review?: { revision: string; enabled: boolean }) =>
+    request<ConnectionsData["calendar"] & { error?: string }>("/api/connections/calendar/feeds", json({ name, url, review })),
   removeCalendarFeed: (name: string) =>
     request<ConnectionsData["calendar"]>(`/api/connections/calendar/feeds/${encodeURIComponent(name)}`, { method: "DELETE" }),
   testCalendar: () => request<TestResult>("/api/connections/calendar/test", { method: "POST" }),

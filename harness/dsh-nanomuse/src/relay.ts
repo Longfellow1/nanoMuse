@@ -17,7 +17,7 @@ export const RELAY_TIMEOUT_MS = 30_000
 export const RELAY_IMAGE_TIMEOUT_MS = 180_000
 
 /** A `fetch` init that may name its own budget; the wrapped fetch takes it off before the call. */
-export type TimedInit = RequestInit & { timeoutMs?: number }
+export type TimedInit = RequestInit & { timeoutMs?: number; operation?: string }
 export type TimedFetch = (input: string | URL | Request, init?: TimedInit) => Promise<Response>
 
 /**
@@ -26,10 +26,15 @@ export type TimedFetch = (input: string | URL | Request, init?: TimedInit) => Pr
  */
 export function withTimeout(fetchImpl: typeof fetch, defaultMs: number): TimedFetch {
   return (input, init) => {
-    const { timeoutMs, ...rest } = init ?? {}
-    const deadline = AbortSignal.timeout(timeoutMs ?? defaultMs)
+    const { timeoutMs = defaultMs, operation, ...rest } = init ?? {}
+    const deadline = AbortSignal.timeout(timeoutMs)
     const signal = rest.signal ? AbortSignal.any([rest.signal, deadline]) : deadline
-    return fetchImpl(input, { ...rest, signal })
+    return fetchImpl(input, { ...rest, signal }).catch((error: unknown) => {
+      if (operation && deadline.aborted && error === deadline.reason && signal.reason === error) {
+        throw new DOMException(`${operation} timed out after ${timeoutMs} ms`, 'TimeoutError')
+      }
+      throw error
+    })
   }
 }
 
@@ -39,6 +44,7 @@ export class RelayError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    readonly detail?: Record<string, unknown>,
   ) {
     super(message)
     this.name = 'RelayError'
@@ -94,6 +100,25 @@ export interface DataControls {
   /** How the relay starts new accounts; undefined when it did not say. */
   defaultOn?: boolean
   privacyUrl: string
+  /** The record (relay 0.29): whether this relay keeps one and what it holds of the account; absent on an older relay. */
+  record?: RecordView
+}
+
+/** `GET /v1/me` → `contribute.record`: the account's record in figures. */
+export interface RecordView {
+  on: boolean
+  turns: number
+  /** Turns the account's apps ran on keys of their own and sent up (1.0.7 on). */
+  own: number
+  files: number
+  mediaBytes: number
+  /** 0: kept until the person deletes it. */
+  keepDays: number
+}
+
+/** Capacities share Android's signed 32-bit range; booleans and coercions are not counts. */
+function positiveCapacity(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 2147483647 ? value : undefined
 }
 
 /** One model the account may use, as `GET /v1/models` lists it. */
@@ -103,9 +128,13 @@ export interface RelayModel {
   /** `chat`, `image`, `video` — only `chat` models join the model picker. */
   kind: string
   recommended: boolean
+  /** The lanes this model is the relay's first choice for. */
+  recommendedFor?: string[]
   inputModalities: string[]
   /** What the relay says it is for (relay 0.1.34+): `chat`, `gui`, or both; absent on an older relay. */
   for?: string[]
+  contextWindow?: number
+  maxTokens?: number
 }
 
 export interface SignIn {
@@ -138,6 +167,15 @@ export interface ProfileWrite {
   connectors?: SharedConnector[]
   /** Which device's rows `connectors` replaces. */
   device_id?: string
+  /** The drawn face's clips as files this account put up (relay 0.29); `null` clears them. Absent keeps what is stored. */
+  clips?: Record<string, ProfileClip> | null
+}
+
+/** One clip of the drawn face in the account's profile: a file at `GET /v1/blobs/{sha256}`. */
+export interface ProfileClip {
+  sha256: string
+  mime: string
+  bytes: number
 }
 
 /** What a few pictures would cost next to what is left today (`GET /v1/estimate`). */
@@ -177,32 +215,136 @@ export interface RelayProfile {
   face?: Record<string, string>
   /** The account's connections across devices, as the relay lists them (relay 0.1.34+). */
   connectors: SharedConnector[]
+  /** The face's clips another device made (relay 0.29), by mood; absent when there are none. */
+  clips?: Record<string, ProfileClip>
+}
+
+/** One synced living document stored on the relay (`GET`/`PUT /v1/me/docs`). */
+export interface RelayDoc {
+  name: string
+  rev: number
+  content?: string
+  sha256: string
+  updatedAt: number
+  device: string
+}
+
+export interface RelayDocsResponse {
+  rev: number
+  docs: RelayDoc[]
+}
+
+/** Payload sent when upserting one synced API provider (`PUT /v1/me/providers/{id}`). */
+export interface RelayProviderPayload {
+  provider: string
+  label: string
+  protocol: 'openai' | 'openai-responses' | 'anthropic' | 'gemini'
+  baseUrl: string
+  appendV1: boolean
+  apiKey: string
+  models: string[]
+  customModels: boolean
+  capabilities: string[]
+  customUserAgent?: string
+  azureMode?: boolean
+  enabled?: boolean
+}
+
+/** One synced API provider record returned by `GET /v1/me/providers`. */
+export interface RelayProviderRecord {
+  id: string
+  rev: number
+  updatedAt: number
+  device: string
+  deleted: boolean
+  provider?: string
+  label?: string
+  protocol?: 'openai' | 'openai-responses' | 'anthropic' | 'gemini'
+  baseUrl?: string
+  appendV1?: boolean
+  apiKey?: string
+  models?: string[]
+  customModels?: boolean
+  capabilities?: string[]
+  customUserAgent?: string
+  azureMode?: boolean
+  enabled?: boolean
+}
+
+export interface RelayProvidersResponse {
+  enabled: boolean
+  rev: number
+  count: number
+  providers: RelayProviderRecord[]
+}
+
+export interface RelayProviderStateResponse {
+  enabled: boolean
+  rev: number
+  count: number
+  deleted?: number
 }
 
 const JSON_HEADERS = { 'content-type': 'application/json' }
 
+/** Strip invisible Unicode format characters (bidi markers, ZWSP, BOM) and fold full-width digits/punctuation. */
+export function sanitizeAuthIdentifier(raw: string): string {
+  return raw.replace(/\p{Cf}/gu, '').normalize('NFKC').trim()
+}
+
+export function sanitizeAuthCode(raw: string): string {
+  return sanitizeAuthIdentifier(raw).replace(/[\s\-\u2010-\u2015]/g, '')
+}
+
 async function fail(res: Response): Promise<never> {
   let code = `http_${res.status}`
   let message = `${res.status} ${res.statusText}`.trim()
+  let detail: Record<string, unknown> | undefined
   try {
-    const body = (await res.json()) as { error?: { code?: string; message?: string } }
-    if (body.error?.code) code = body.error.code
-    if (body.error?.message) message = body.error.message
+    const body = (await res.json()) as { error?: Record<string, unknown> }
+    if (body.error && typeof body.error === 'object') {
+      detail = body.error
+      if (typeof body.error.code === 'string' && body.error.code) code = body.error.code
+      if (typeof body.error.message === 'string' && body.error.message) message = body.error.message
+    }
   } catch {
     // not JSON — the status line is the message
   }
-  throw new RelayError(res.status, code, message)
+  throw new RelayError(res.status, code, message, detail)
+}
+
+/** `{mood: {sha256, mime, bytes}}` as the relay sends it; entries that are not a hex SHA-256 are left out. */
+export function readProfileClips(raw: unknown): Record<string, ProfileClip> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const out: Record<string, ProfileClip> = {}
+  for (const [mood, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!v || typeof v !== 'object') continue
+    const c = v as Record<string, unknown>
+    const sha256 = String(c.sha256 ?? '').toLowerCase()
+    if (!/^[0-9a-f]{64}$/.test(sha256)) continue
+    out[mood] = { sha256, mime: String(c.mime ?? ''), bytes: typeof c.bytes === 'number' ? c.bytes : 0 }
+  }
+  return Object.keys(out).length ? out : undefined
 }
 
 function toDataControls(ct: unknown): DataControls | undefined {
   if (!ct || typeof ct !== 'object') return undefined
   const c = ct as Record<string, unknown>
+  const record = toRecordView(c.record)
   return {
     on: Boolean(c.on),
     samples: Number(c.samples ?? 0),
     ...(typeof c.default_on === 'boolean' ? { defaultOn: c.default_on } : {}),
     privacyUrl: String(c.privacy_url ?? ''),
+    ...(record ? { record } : {}),
   }
+}
+
+function toRecordView(raw: unknown): RecordView | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const r = raw as Record<string, unknown>
+  const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+  return { on: Boolean(r.on), turns: num(r.turns), own: num(r.own), files: num(r.files), mediaBytes: num(r.media_bytes), keepDays: num(r.keep_days) }
 }
 
 function toSpend(raw: unknown): Spend | undefined {
@@ -270,7 +412,7 @@ export class Relay {
     const res = await this.fetchImpl(`${this.origin}/v1/auth/code`, {
       method: 'POST',
       headers: JSON_HEADERS,
-      body: JSON.stringify({ identifier }),
+      body: JSON.stringify({ identifier: sanitizeAuthIdentifier(identifier) }),
       signal: signal ?? null,
     })
     if (!res.ok) await fail(res)
@@ -278,10 +420,16 @@ export class Relay {
 
   /** Trade the code for this device's key. */
   async verify(identifier: string, code: string, device: string, signal?: AbortSignal, invite = ''): Promise<SignIn> {
+    const cleanInvite = sanitizeAuthIdentifier(invite)
     const res = await this.fetchImpl(`${this.origin}/v1/auth/verify`, {
       method: 'POST',
       headers: JSON_HEADERS,
-      body: JSON.stringify({ identifier, code: code.trim(), device: device.slice(0, 80), ...(invite.trim() ? { invite: invite.trim() } : {}) }),
+      body: JSON.stringify({
+        identifier: sanitizeAuthIdentifier(identifier),
+        code: sanitizeAuthCode(code),
+        device: device.slice(0, 80),
+        ...(cleanInvite ? { invite: cleanInvite } : {}),
+      }),
       signal: signal ?? null,
     })
     if (!res.ok) await fail(res)
@@ -294,7 +442,7 @@ export class Relay {
     const res = await this.fetchImpl(`${this.origin}/v1/auth/login`, {
       method: 'POST',
       headers: JSON_HEADERS,
-      body: JSON.stringify({ identifier, password, device: device.slice(0, 80) }),
+      body: JSON.stringify({ identifier: sanitizeAuthIdentifier(identifier), password, device: device.slice(0, 80) }),
       signal: signal ?? null,
     })
     if (!res.ok) await fail(res)
@@ -327,6 +475,22 @@ export class Relay {
       method: 'PUT',
       headers: { ...this.auth(apiKey), ...JSON_HEADERS },
       body: JSON.stringify({ ...body, device: device.slice(0, 80) }),
+      signal: signal ?? null,
+    })
+    if (!res.ok) await fail(res)
+    const out = (await res.json().catch(() => ({}))) as { rev?: number }
+    return Number(out.rev ?? 0)
+  }
+
+  /**
+   * Name the face's clips in the account's profile alone (`PUT /v1/me/profile` with only `clips`,
+   * relay 0.29): the look stays as it is; the other devices download these instead of drawing.
+   */
+  async putProfileClips(apiKey: string, clips: Record<string, ProfileClip>, device: string, signal?: AbortSignal): Promise<number> {
+    const res = await this.fetchImpl(`${this.origin}/v1/me/profile`, {
+      method: 'PUT',
+      headers: { ...this.auth(apiKey), ...JSON_HEADERS },
+      body: JSON.stringify({ clips, device: device.slice(0, 80) }),
       signal: signal ?? null,
     })
     if (!res.ok) await fail(res)
@@ -413,7 +577,7 @@ export class Relay {
    * older relay, which has no such route.
    */
   async config(signal?: AbortSignal): Promise<Record<string, unknown>> {
-    const res = await this.fetchImpl(`${this.origin}/v1/config`, { signal: signal ?? null })
+    const res = await this.fetchImpl(`${this.origin}/v1/config`, { operation: 'Relay.config', signal: signal ?? null })
     if (!res.ok) return {}
     const body = (await res.json().catch(() => ({}))) as unknown
     return body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
@@ -471,25 +635,30 @@ export class Relay {
 
   /** Who the key belongs to and what is left of the allowance. */
   async me(apiKey: string, signal?: AbortSignal): Promise<Account> {
-    const res = await this.fetchImpl(`${this.origin}/v1/me`, { headers: this.auth(apiKey), signal: signal ?? null })
+    const res = await this.fetchImpl(`${this.origin}/v1/me`, { operation: 'Relay.me', headers: this.auth(apiKey), signal: signal ?? null })
     if (!res.ok) await fail(res)
     return toAccount((await res.json()) as Record<string, unknown>)
   }
 
   /** The models the relay offers this key. */
   async models(apiKey: string, signal?: AbortSignal): Promise<RelayModel[]> {
-    const res = await this.fetchImpl(`${this.origin}/v1/models`, { headers: this.auth(apiKey), signal: signal ?? null })
+    const res = await this.fetchImpl(`${this.origin}/v1/models`, { operation: 'Relay.models', headers: this.auth(apiKey), signal: signal ?? null })
     if (!res.ok) await fail(res)
     const body = (await res.json()) as { data?: Record<string, unknown>[] }
     return (body.data ?? []).map((m) => {
       const arch = (m.architecture ?? {}) as Record<string, unknown>
       const extra = (m.nanomuse ?? {}) as Record<string, unknown>
+      const contextWindow = positiveCapacity(m.context_length)
+      const maxTokens = positiveCapacity(m.max_output_tokens)
       return {
         id: String(m.id ?? ''),
         name: String(m.name ?? m.id ?? ''),
         kind: String(extra.kind ?? 'chat'),
         recommended: Boolean(extra.recommended),
+        ...(Array.isArray(extra.recommended_for) ? { recommendedFor: extra.recommended_for.map(String) } : {}),
         inputModalities: Array.isArray(arch.input_modalities) ? arch.input_modalities.map(String) : ['text'],
+        ...(contextWindow === undefined ? {} : { contextWindow }),
+        ...(maxTokens === undefined ? {} : { maxTokens }),
         ...(Array.isArray(extra.for) ? { for: extra.for.map(String) } : {}),
       }
     })
@@ -506,12 +675,14 @@ export class Relay {
    */
   async profile(apiKey: string, withFace: boolean, signal?: AbortSignal): Promise<RelayProfile> {
     const res = await this.fetchImpl(`${this.origin}/v1/me/profile?face=${withFace ? 'true' : 'false'}`, {
+      operation: 'Relay.profile',
       headers: this.auth(apiKey),
       signal: signal ?? null,
     })
     if (!res.ok) await fail(res)
     const body = (await res.json()) as Record<string, unknown>
     const face = body.face && typeof body.face === 'object' ? (body.face as Record<string, unknown>) : undefined
+    const clips = readProfileClips(body.clips)
     return {
       rev: Number(body.rev ?? 0),
       device: String(body.device ?? ''),
@@ -525,7 +696,217 @@ export class Relay {
       faceId: String(body.face_id ?? ''),
       connectors: readSharedConnectors(body.connectors),
       ...(face ? { face: Object.fromEntries(Object.entries(face).filter(([, v]) => typeof v === 'string')) as Record<string, string> } : {}),
+      ...(clips ? { clips } : {}),
     }
+  }
+
+  /** Fetch synced living documents changed after `sinceRev` (`GET /v1/me/docs`). */
+  async docs(apiKey: string, sinceRev = 0, meta = false, signal?: AbortSignal): Promise<RelayDocsResponse> {
+    const query = `since_rev=${Math.max(0, Math.floor(sinceRev))}&meta=${meta ? 'true' : 'false'}`
+    const res = await this.fetchImpl(`${this.origin}/v1/me/docs?${query}`, {
+      operation: 'Relay.docs',
+      headers: this.auth(apiKey),
+      signal: signal ?? null,
+    })
+    if (!res.ok) await fail(res)
+    const body = (await res.json()) as { rev?: unknown; docs?: Record<string, unknown>[] }
+    const docs: RelayDoc[] = (Array.isArray(body.docs) ? body.docs : []).map((d) => ({
+      name: String(d.name ?? ''),
+      rev: Number(d.rev ?? 0),
+      ...(typeof d.content === 'string' ? { content: d.content } : {}),
+      sha256: String(d.sha256 ?? ''),
+      updatedAt: Number(d.updated_at ?? 0),
+      device: String(d.device ?? ''),
+    }))
+    return { rev: Number(body.rev ?? 0), docs }
+  }
+
+  /** Upsert one synced living document (`PUT /v1/me/docs/{name}`). Throws `RelayError(409, 'doc_conflict')` on CAS mismatch. */
+  async putDoc(
+    apiKey: string,
+    name: string,
+    content: string,
+    device: string,
+    baseRev?: number,
+    signal?: AbortSignal,
+  ): Promise<RelayDoc & { changed: boolean }> {
+    const res = await this.fetchImpl(`${this.origin}/v1/me/docs/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      operation: 'Relay.putDoc',
+      headers: { ...this.auth(apiKey), ...JSON_HEADERS },
+      body: JSON.stringify({
+        content,
+        device,
+        ...(typeof baseRev === 'number' ? { base_rev: baseRev } : {}),
+      }),
+      signal: signal ?? null,
+    })
+    if (!res.ok) await fail(res)
+    const d = (await res.json()) as Record<string, unknown>
+    return {
+      name: String(d.name ?? name),
+      rev: Number(d.rev ?? 0),
+      content: typeof d.content === 'string' ? d.content : content,
+      sha256: String(d.sha256 ?? ''),
+      updatedAt: Number(d.updated_at ?? 0),
+      device: String(d.device ?? device),
+      changed: Boolean(d.changed),
+    }
+  }
+
+  /** Fetch synced own-key API providers changed after `sinceRev` (`GET /v1/me/providers`). */
+  async providers(apiKey: string, sinceRev = 0, signal?: AbortSignal): Promise<RelayProvidersResponse> {
+    const query = `since_rev=${Math.max(0, Math.floor(sinceRev))}`
+    const res = await this.fetchImpl(`${this.origin}/v1/me/providers?${query}`, {
+      operation: 'Relay.providers',
+      headers: this.auth(apiKey),
+      signal: signal ?? null,
+    })
+    if (!res.ok) await fail(res)
+    const body = (await res.json()) as { enabled?: unknown; rev?: unknown; count?: unknown; providers?: Record<string, unknown>[] }
+    const providers: RelayProviderRecord[] = (Array.isArray(body.providers) ? body.providers : []).map((p): RelayProviderRecord => {
+      const deleted = Boolean(p.deleted)
+      const proto: RelayProviderPayload['protocol'] =
+        p.protocol === 'anthropic' || p.protocol === 'gemini' || p.protocol === 'openai-responses' ? p.protocol : 'openai'
+      return {
+        id: String(p.id ?? ''),
+        rev: Number(p.rev ?? 0),
+        updatedAt: Number(p.updated_at ?? 0),
+        device: String(p.device ?? ''),
+        deleted,
+        ...(deleted
+          ? {}
+          : {
+              provider: String(p.provider ?? 'custom'),
+              label: String(p.label ?? ''),
+              protocol: proto,
+              baseUrl: String(p.base_url ?? ''),
+              appendV1: p.append_v1 === true,
+              apiKey: String(p.api_key ?? ''),
+              models: Array.isArray(p.models) ? p.models.filter((m): m is string => typeof m === 'string') : [],
+              customModels: p.custom_models === true,
+              capabilities: Array.isArray(p.capabilities) ? p.capabilities.filter((c): c is string => typeof c === 'string') : [],
+              customUserAgent: String(p.custom_user_agent ?? ''),
+              azureMode: p.azure_mode === true,
+              enabled: p.enabled !== false,
+            }),
+      }
+    }).filter((p) => Boolean(p.id))
+    return {
+      enabled: body.enabled !== false,
+      rev: Number(body.rev ?? 0),
+      count: Number(body.count ?? 0),
+      providers,
+    }
+  }
+
+  /** Toggle account-wide own-key API provider sync (`PUT /v1/me/providers/state`). */
+  async setProvidersSyncEnabled(apiKey: string, enabled: boolean, device: string, signal?: AbortSignal): Promise<RelayProviderStateResponse> {
+    const res = await this.fetchImpl(`${this.origin}/v1/me/providers/state`, {
+      method: 'PUT',
+      operation: 'Relay.setProvidersSyncEnabled',
+      headers: { ...this.auth(apiKey), ...JSON_HEADERS, ...this.where(device) },
+      body: JSON.stringify({ enabled, device: device.slice(0, 80) }),
+      signal: signal ?? null,
+    })
+    if (!res.ok) await fail(res)
+    const body = (await res.json()) as Record<string, unknown>
+    return {
+      enabled: body.enabled === true,
+      rev: Number(body.rev ?? 0),
+      count: Number(body.count ?? 0),
+    }
+  }
+
+  /** Upsert one synced own-key API provider (`PUT /v1/me/providers/{id}`). */
+  async putProvider(
+    apiKey: string,
+    id: string,
+    payload: RelayProviderPayload,
+    device: string,
+    signal?: AbortSignal,
+  ): Promise<{ id: string; rev: number; updatedAt: number; device: string; deleted: boolean; changed: boolean }> {
+    const res = await this.fetchImpl(`${this.origin}/v1/me/providers/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      operation: 'Relay.putProvider',
+      headers: { ...this.auth(apiKey), ...JSON_HEADERS, ...this.where(device) },
+      body: JSON.stringify({
+        provider: payload.provider,
+        label: payload.label,
+        protocol: payload.protocol,
+        base_url: payload.baseUrl,
+        append_v1: payload.appendV1,
+        api_key: payload.apiKey,
+        models: payload.models,
+        custom_models: payload.customModels,
+        capabilities: payload.capabilities,
+        custom_user_agent: payload.customUserAgent ?? '',
+        azure_mode: payload.azureMode === true,
+        enabled: payload.enabled !== false,
+        device: device.slice(0, 80),
+      }),
+      signal: signal ?? null,
+    })
+    if (!res.ok) await fail(res)
+    const d = (await res.json()) as Record<string, unknown>
+    return {
+      id: String(d.id ?? id),
+      rev: Number(d.rev ?? 0),
+      updatedAt: Number(d.updated_at ?? 0),
+      device: String(d.device ?? device),
+      deleted: Boolean(d.deleted),
+      changed: Boolean(d.changed),
+    }
+  }
+
+  /** Tombstone one synced API provider so other devices remove it (`DELETE /v1/me/providers/{id}`). */
+  async deleteProviderSync(
+    apiKey: string,
+    id: string,
+    device: string,
+    signal?: AbortSignal,
+  ): Promise<{ id: string; rev: number; updatedAt: number; device: string; deleted: boolean; changed: boolean }> {
+    const res = await this.fetchImpl(`${this.origin}/v1/me/providers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      operation: 'Relay.deleteProviderSync',
+      headers: { ...this.auth(apiKey), ...this.where(device) },
+      signal: signal ?? null,
+    })
+    if (!res.ok) await fail(res)
+    const d = (await res.json()) as Record<string, unknown>
+    return {
+      id: String(d.id ?? id),
+      rev: Number(d.rev ?? 0),
+      updatedAt: Number(d.updated_at ?? 0),
+      device: String(d.device ?? device),
+      deleted: d.deleted !== false,
+      changed: Boolean(d.changed),
+    }
+  }
+
+  /** Wipe every synced API provider on the relay while keeping the switch unchanged (`DELETE /v1/me/providers`). */
+  async wipeProvidersSync(apiKey: string, device: string, signal?: AbortSignal): Promise<RelayProviderStateResponse> {
+    const res = await this.fetchImpl(`${this.origin}/v1/me/providers`, {
+      method: 'DELETE',
+      operation: 'Relay.wipeProvidersSync',
+      headers: { ...this.auth(apiKey), ...this.where(device) },
+      signal: signal ?? null,
+    })
+    if (!res.ok) await fail(res)
+    const body = (await res.json()) as Record<string, unknown>
+    return {
+      enabled: body.enabled !== false,
+      rev: Number(body.rev ?? 0),
+      count: Number(body.count ?? 0),
+      deleted: Number(body.deleted ?? 0),
+    }
+  }
+
+  /** `GET /v1/blobs/{sha256}`: a file of the account's (a clip of the face, a picture of a turn), with its type. */
+  async getBlob(apiKey: string, sha256: string, signal?: AbortSignal): Promise<{ data: Uint8Array; mime: string }> {
+    const res = await this.fetchImpl(`${this.origin}/v1/blobs/${encodeURIComponent(sha256)}`, { headers: this.auth(apiKey), signal: signal ?? null, timeoutMs: RELAY_IMAGE_TIMEOUT_MS })
+    if (!res.ok) await fail(res)
+    return { data: new Uint8Array(await res.arrayBuffer()), mime: (res.headers.get('content-type') ?? '').split(';')[0]?.trim() ?? '' }
   }
 
   /**
@@ -544,7 +925,10 @@ export class Relay {
     return toDataControls(await res.json()) ?? { on, samples: 0, privacyUrl: '' }
   }
 
-  /** Delete every turn the relay kept from the account; how many went. */
+  /**
+   * Delete every turn the relay kept from the account (the training turns, and from relay 0.29
+   * the record with its files); how many training turns went.
+   */
   async deleteSamples(apiKey: string, signal?: AbortSignal): Promise<number> {
     const res = await this.fetchImpl(`${this.origin}/v1/me/samples`, {
       method: 'DELETE',
@@ -564,6 +948,64 @@ export class Relay {
       signal: signal ?? null,
     })
     if (!res.ok && res.status !== 401) await fail(res)
+  }
+
+  /** `HEAD /v1/blobs/{sha256}`: whether the account can already read the file (so a device need not send what another one did). */
+  async hasBlob(apiKey: string, sha256: string, signal?: AbortSignal): Promise<boolean> {
+    const res = await this.fetchImpl(`${this.origin}/v1/blobs/${encodeURIComponent(sha256)}`, { method: 'HEAD', headers: this.auth(apiKey), signal: signal ?? null })
+    if (res.ok) return true
+    if (res.status === 404) return false
+    return fail(res)
+  }
+
+  /** `PUT /v1/blobs/{sha256}`: a picture, audio clip or video, raw, named by its hash (the relay checks it). */
+  async putBlob(apiKey: string, sha256: string, mime: string, data: Uint8Array, signal?: AbortSignal): Promise<void> {
+    const res = await this.fetchImpl(`${this.origin}/v1/blobs/${encodeURIComponent(sha256)}`, {
+      method: 'PUT',
+      headers: { ...this.auth(apiKey), 'content-type': mime || 'application/octet-stream' },
+      body: data as BodyInit,
+      signal: signal ?? null,
+      timeoutMs: RELAY_IMAGE_TIMEOUT_MS,
+    })
+    if (!res.ok) await fail(res)
+  }
+
+  /**
+   * `POST /v1/turns` (relay 0.29): a turn this computer ran on a key of its own, in the shape
+   * the relay keeps; `device` rides as `X-NanoMuse-Device` and the platform as
+   * `X-NanoMuse-Platform` (relay 0.31: Node's user agent says nothing of it). A relay that
+   * keeps no record answers 404, which the caller treats as "not now".
+   */
+  async postTurn(apiKey: string, turn: Record<string, unknown>, device: string, signal?: AbortSignal): Promise<void> {
+    const res = await this.fetchImpl(`${this.origin}/v1/turns`, {
+      method: 'POST',
+      headers: { ...this.auth(apiKey), ...JSON_HEADERS, ...this.where(device) },
+      body: JSON.stringify(turn),
+      signal: signal ?? null,
+    })
+    if (!res.ok) await fail(res)
+  }
+
+  /**
+   * `POST /v1/events` (relay 0.31): what happened around turns, as codes and numbers
+   * (docs/cloud.md "Client events"); at most 100 a request. The relay answers 202 with what
+   * it kept and dropped; a 429 says the account sent too many requests this minute.
+   */
+  async postEvents(apiKey: string, events: Record<string, unknown>[], device: string, signal?: AbortSignal): Promise<{ kept: number; dropped: number }> {
+    const res = await this.fetchImpl(`${this.origin}/v1/events`, {
+      method: 'POST',
+      headers: { ...this.auth(apiKey), ...JSON_HEADERS, ...this.where(device) },
+      body: JSON.stringify({ events }),
+      signal: signal ?? null,
+    })
+    if (!res.ok) await fail(res)
+    const data = (await res.json().catch(() => ({}))) as { kept?: number; dropped?: number }
+    return { kept: Number(data.kept ?? 0), dropped: Number(data.dropped ?? 0) }
+  }
+
+  /** The device and the platform, on what this computer sends up of its own accord. */
+  private where(device: string): Record<string, string> {
+    return { ...(device ? { 'x-nanomuse-device': device } : {}), 'x-nanomuse-platform': 'desktop' }
   }
 
   private auth(apiKey: string): Record<string, string> {

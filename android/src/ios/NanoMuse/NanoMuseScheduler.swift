@@ -151,6 +151,10 @@ final class NanoMuseScheduler: ObservableObject {
     /// C12: the file changed under the store — another account's routines are in place (or
     /// none). The list and the notifications follow.
     func reload() {
+        // a catch-up under way was the account's that left: the routines still in its list
+        // are not started (a run already talking to the model finishes in its own session)
+        catchUpTask?.cancel()
+        catchUpTask = nil
         routines = []
         load()
         refreshNotifications()
@@ -198,6 +202,8 @@ final class NanoMuseScheduler: ObservableObject {
         save()
     }
 
+    var checkedGoalIDs: Set<String> { Set(routines.compactMap { $0.enabled ? $0.goalId : nil }) }
+
     /// Routines that belong to a goal.
     func forGoal(_ goalId: String) -> [NanoMuseRoutine] { routines.filter { $0.goalId == goalId } }
 
@@ -237,37 +243,52 @@ final class NanoMuseScheduler: ObservableObject {
     }
 
     func scheduleBackgroundRefresh() {
-        guard let next = nextDue() else { return }
+        let now = Date()
+        guard let next = [nextDue(after: now)?.at, NanoMuseChatOutreach.shared.nextRefresh(after: now),
+                          NanoMusePublicWatches.shared.nextRefresh(after: now)].compactMap({ $0 }).min() else { return }
         let request = BGAppRefreshTaskRequest(identifier: Self.backgroundTaskId)
-        request.earliestBeginDate = max(next.at, Date().addingTimeInterval(15 * 60))
+        request.earliestBeginDate = max(next, now.addingTimeInterval(15 * 60))
         try? BGTaskScheduler.shared.submit(request)
     }
 
     /// iOS woke us for a moment: there is no time for a model turn, so the
     /// routines that came due get a notification each, and the next refresh is asked for.
     private func handleBackgroundRefresh(_ task: BGAppRefreshTask) {
-        task.expirationHandler = { }
         let now = Date()
-        for r in routines where r.isDue(at: now) {
+        for r in routines where r.isDue(at: now) && r.id != NanoMuseFeedFlow.routineId {
             postDueNotification(r, at: now)
         }
-        scheduleBackgroundRefresh()
-        task.setTaskCompleted(success: true)
+        let work = Task { @MainActor [self] in
+            await NanoMuseChatOutreach.shared.check(now: now)
+            await NanoMusePublicWatches.shared.check(background: true)
+            scheduleBackgroundRefresh()
+            task.setTaskCompleted(success: !Task.isCancelled)
+        }
+        task.expirationHandler = { work.cancel() }
     }
 
     // MARK: Running
 
     /// Run every routine that is due, one after the other.
     func catchUp(reason: String) {
+        Task {
+            await NanoMuseChatOutreach.shared.check()
+            await NanoMusePublicWatches.shared.check(background: false)
+        }
         guard catchUpTask == nil else { return }
         let now = Date()
         let due = routines.filter { $0.isDue(at: now) && !running.contains($0.id) }
         guard !due.isEmpty else { return }
-        catchUpTask = Task { @MainActor [self] in
-            defer { catchUpTask = nil }
+        let task = Task { @MainActor [self] in
             for r in due {
+                if Task.isCancelled { break }
                 _ = await run(r.id, trigger: reason)
             }
+        }
+        catchUpTask = task
+        Task { @MainActor [self] in
+            await task.value
+            if catchUpTask == task { catchUpTask = nil }
         }
     }
 
@@ -282,7 +303,13 @@ final class NanoMuseScheduler: ObservableObject {
         r.lastFiredAt = startedAt
         update(r)
 
-        let outcome = await NanoMuseHeadless.run(prompt: prompt(for: r), sessionId: r.sessionId, title: r.label, source: "nanomuse-routine", routine: r.label)
+        let outcome: NanoMuseHeadless.Outcome
+        if r.id == NanoMuseFeedFlow.routineId {
+            outcome = await NanoMuseFeedWriter.run(r, manual: trigger == "manual" || trigger == "feed-now")
+        } else {
+            outcome = await NanoMuseHeadless.run(prompt: prompt(for: r), sessionId: r.sessionId, title: r.label,
+                                                source: "nanomuse-routine", routine: r.label, run: runKind(r))
+        }
         guard var fresh = routine(id: id) else { return outcome.ok }
         if fresh.sessionId == nil, let sid = outcome.sessionId { fresh.sessionId = sid }
         fresh.runs.insert(NanoMuseRoutine.Run(at: startedAt, ok: outcome.ok, note: outcome.note), at: 0)
@@ -314,6 +341,7 @@ final class NanoMuseScheduler: ObservableObject {
             let now = Date()
             // iOS keeps 64 pending requests per app; the soonest routines get the slots.
             let soon = self.routines
+                .filter { $0.id != NanoMuseFeedFlow.routineId }
                 .compactMap { r in r.enabled ? r.nextDue(after: now).map { (r, $0) } : nil }
                 .filter { $0.1 > now.addingTimeInterval(30) }
                 .sorted { $0.1 < $1.1 }
@@ -349,11 +377,19 @@ final class NanoMuseScheduler: ObservableObject {
         return content
     }
 
+    /// Who a routine's turn is for the relay's record (NanoMuseProvenance): the feed's, a goal's, or a schedule's.
+    func runKind(_ r: NanoMuseRoutine) -> String {
+        if r.goalId != nil { return NanoMuseProvenance.runGoal }
+        if r.id == NanoMuseFeedFlow.routineId || (r.sessionId.map { NanoMuseFeedFlow.isFeedSession($0) } ?? false) { return NanoMuseProvenance.runFeed }
+        return NanoMuseProvenance.runSchedule
+    }
+
     /// Ask once; iOS keeps the answer.
     func requestNotificationPermission() {
         Task {
             let center = UNUserNotificationCenter.current()
             let settings = await center.notificationSettings()
+            defer { NanoMuseDeadlineNotifications.shared.refresh() }
             guard settings.authorizationStatus == .notDetermined else { return }
             _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
         }
@@ -398,9 +434,10 @@ enum NanoMuseHeadless {
     /// Creates the session when `sessionId` is nil or gone; the turn's last assistant text comes back.
     /// With `routine` (the routine's label) the turn is marked as the routine's, not the person's:
     /// its row is a quiet line in the chat and the model is told so for this one turn
-    /// (`NanoMuseRoutineWakes`).
+    /// (`NanoMuseRoutineWakes`). `run` names who starts the turn for the relay's record
+    /// (`schedule`, `feed`, `goal`, `hub`; NanoMuseProvenance); nil leaves it the person's.
     @MainActor
-    static func run(prompt: String, sessionId: String?, title: String?, source: String, routine: String? = nil, timeout: TimeInterval = 10 * 60) async -> Outcome {
+    static func run(prompt: String, sessionId: String?, title: String?, source: String, routine: String? = nil, run: String? = nil, timeout: TimeInterval = 10 * 60) async -> Outcome {
         guard ProviderConfigStore.shared.defaultPrimaryGroupId != nil || !ProviderConfigStore.shared.modelEntries.isEmpty else {
             return Outcome(ok: false, sessionId: sessionId, text: "", note: AppLocalized("Add a model first; routines are run by your agent."))
         }
@@ -428,8 +465,12 @@ enum NanoMuseHeadless {
         if let wake, let session = sid {
             NanoMuseSessionAddenda.add(session: session, tag: NanoMuseRoutineWakes.addendumTag, text: NanoMuseRoutineWakes.framing(label: wake.label, at: wake.at), turns: 1)
         }
+        // who starts this turn, for every model call it makes, until it ends (relay 0.31)
+        if let run, let session = sid { NanoMuseProvenance.arm(session: session, run: run) }
         vm.inputText = prompt
         vm.send()
+        // a send that did not start (the guard in `send`) leaves the next turn the person's
+        if run != nil, !vm.isProcessing, let session = sid { NanoMuseProvenance.disarm(session: session) }
         // `send` appends the user row before it suspends: mark it now, so it is drawn as the
         // routine's line from its first frame and remembered under its row id once persisted.
         // A send that did not start (the guard in `send`) leaves no mark and no framing.

@@ -50,6 +50,17 @@ after(async () => {
 /** A failed `call`: the Error the client throws, with the relay-style code on it. */
 const failed = (code, message = 'raw text from the wire') => Object.assign(new Error(message), { code })
 
+test('memory import limits explain that nothing was imported in both languages', () => {
+  for (const words of [en, zh]) {
+    for (const [code, key] of [
+      ['memory_import_lines', 'memImportTooMany'],
+      ['memory_import_length', 'memImportTooLong'],
+      ['memory_import_capacity', 'memImportFull'],
+      ['memory_import_save', 'memImportSaveFailed'],
+    ]) assert.equal(failureText(translator(words), failed(code)), words[key])
+  }
+})
+
 test('the wire: the relay out of reach or past its deadline, in both languages', () => {
   const t = translator(en)
   assert.equal(failureText(t, failed('unreachable', 'fetch failed')), en.errUnreachable)
@@ -57,6 +68,17 @@ test('the wire: the relay out of reach or past its deadline, in both languages',
   assert.equal(failureText(t, failed('504')), en.errTimeout)
   assert.equal(failureText(translator(zh), failed('unreachable', 'fetch failed')), zh.errUnreachable)
   assert.doesNotMatch(failureText(t, failed('unreachable', 'fetch failed')), /fetch failed/)
+})
+
+test("a body the wire refuses as too large reads in the person's language, not as a raw 413", () => {
+  const t = translator(en)
+  const z = translator(zh)
+  assert.equal(failureText(t, failed('too_large', 'Request body too large')), en.errTooLarge)
+  assert.equal(failureText(z, failed('too_large', 'Request body too large')), zh.errTooLarge)
+  assert.doesNotMatch(failureText(t, failed('too_large', 'Request body too large')), /Request body too large/)
+  // the same refusal spelled as a bare status lands on the same sentence
+  assert.equal(failureText(t, failed('413', 'Request body too large')), en.errTooLarge)
+  assert.ok(en.errTooLarge && zh.errTooLarge, 'errTooLarge in both languages')
 })
 
 test('the relay: too many requests, a sign-in no longer valid, a 5xx', () => {
@@ -67,6 +89,29 @@ test('the relay: too many requests, a sign-in no longer valid, a 5xx', () => {
   assert.equal(failureText(t, failed('401')), en.errSignedOut)
   assert.equal(failureText(t, failed('http_503')), 'nanoMuse Cloud ran into a problem (503). Try again in a minute.')
   assert.equal(failureText(t, failed('502')), 'nanoMuse Cloud ran into a problem (502). Try again in a minute.')
+})
+
+test("the relay's sign-in refusals read in the person's language, not as the wire's English", () => {
+  const t = translator(en)
+  const z = translator(zh)
+  assert.equal(failureText(t, failed('code_wrong', 'That code is not right')), en.errCodeWrong)
+  assert.equal(failureText(z, failed('code_wrong', 'That code is not right')), zh.errCodeWrong)
+  assert.equal(failureText(t, failed('code_expired')), en.errCodeExpired)
+  assert.equal(failureText(t, failed('send_failed')), en.errSendFailed)
+  assert.equal(failureText(t, failed('bad_identifier', 'not a phone number or an e-mail address')), en.errBadIdentifier)
+  assert.equal(failureText(t, failed('phone_region')), en.errPhoneRegion)
+  assert.equal(failureText(t, failed('not_invited')), en.errNotInvited)
+  assert.equal(failureText(t, failed('signup_closed')), en.errSignupClosed)
+  assert.equal(failureText(t, failed('account_disabled')), en.errAccountDisabled)
+  // a wrong password is a 401 and the carrier's limit a 429: the sign-in sentence, not the generic one
+  assert.equal(failureText(t, failed('bad_credentials')), en.errBadCredentials)
+  assert.equal(failureText(t, failed('locked')), en.errLocked)
+  assert.equal(failureText(t, failed('code_too_often')), en.errCodeTooOften)
+  assert.equal(failureText(z, failed('code_too_often')), zh.errCodeTooOften)
+  for (const key of ['errCodeWrong', 'errCodeExpired', 'errCodeTooOften', 'errSendFailed', 'errBadIdentifier', 'errPhoneRegion', 'errNotInvited', 'errSignupClosed', 'errAccountDisabled', 'errBadCredentials', 'errLocked']) {
+    assert.ok(en[key] && zh[key], `${key} in both languages`)
+    assert.doesNotMatch(en[key] + zh[key], /[!！—–]/, `${key} has no exclamation mark or dash`)
+  }
 })
 
 test('the host itself gone: fetch to loopback failed with no status and no code', () => {

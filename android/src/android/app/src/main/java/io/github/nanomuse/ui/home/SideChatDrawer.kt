@@ -7,11 +7,14 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -23,7 +26,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.Computer
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Edit
@@ -31,19 +35,24 @@ import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Smartphone
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +70,14 @@ import com.openminis.app.R
 import com.openminis.app.data.db.ChatSessionEntity
 import com.openminis.app.data.repository.ChatRepository
 import com.openminis.app.ui.theme.ChatColors
+import io.github.nanomuse.cloud.NanoMuseCloud
+import io.github.nanomuse.hub.DeviceConversations
+import io.github.nanomuse.ui.cloud.deviceConversationColor
+import io.github.nanomuse.ui.cloud.deviceConversationLabel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.text.DateFormat
 import java.util.Date
 
@@ -77,21 +94,42 @@ fun SideChatDrawer(
     chatRepository: ChatRepository,
     mainSessionId: String?,
     currentSessionId: String?,
+    currentDeviceChatId: String? = null,
     onOpenMain: () -> Unit,
     onOpenSession: (String) -> Unit,
+    onOpenDeviceChat: (String) -> Unit = {},
     onNewChat: () -> Unit,
-    onAllChats: () -> Unit,
+    onAllChats: () -> Unit = {},
     onSettings: () -> Unit,
     onSetMain: (String) -> Unit,
+    onDeleteSession: ((String) -> Unit)? = null,
     onSystemFiles: (() -> Unit)? = null,
     onDevices: (() -> Unit)? = null,
     onCoding: (() -> Unit)? = null,
 ) {
+    val scope = rememberCoroutineScope()
+    var renameTarget by remember { mutableStateOf<ChatSessionEntity?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<ChatSessionEntity?>(null) }
     val sessions by chatRepository.observeSessions().collectAsState(initial = emptyList())
     // nanoMuse: the account's other devices, for the row under the main chat
     val hubConnected by io.github.nanomuse.hub.Hub.connected.collectAsState()
     val hubDevices by io.github.nanomuse.hub.Hub.devices.collectAsState()
     val context = androidx.compose.ui.platform.LocalContext.current
+    var query by remember { mutableStateOf("") }
+    val accountId = NanoMuseCloud.account(context)?.accountId?.takeIf { it.isNotBlank() }
+    var deviceChats by remember(accountId) { mutableStateOf(emptyList<JSONObject>()) }
+    LaunchedEffect(accountId, currentDeviceChatId) {
+        deviceChats = if (accountId == null) emptyList() else runCatching {
+            withContext(Dispatchers.IO) { DeviceConversations.open(context, accountId).list() }
+        }.getOrDefault(emptyList())
+    }
+    val visibleDeviceChats = remember(deviceChats, hubDevices, query) {
+        deviceChats.filter { row ->
+            val target = hubDevices.find { it.id == row.optString("device") }
+            query.isBlank() || (target?.name ?: row.optString("name")).contains(query, ignoreCase = true)
+        }
+    }
     val othersOnline = remember(hubDevices) { hubDevices.count { it.online && it.kind != "web" && it.id != io.github.nanomuse.hub.Hub.deviceId(context) } }
     // nanoMuse: computers whose runtime can show and steer coding agents (Cursor, Codex, Claude Code)
     val codingComputers = remember(hubDevices) {
@@ -99,7 +137,6 @@ fun SideChatDrawer(
     }
     // nanoMuse: a chat from another device of the account is the same chat here (contract C8) — no
     // badge per chat; the turns written elsewhere carry "From Pixel 8" in the bubble instead
-    var query by remember { mutableStateOf("") }
     val sideChats = remember(sessions, mainSessionId, query) {
         sessions
             .filter { it.id != mainSessionId }
@@ -147,7 +184,14 @@ fun SideChatDrawer(
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Medium,
                 color = nmInk,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                io.github.nanomuse.ui.chat.ChatRunningIndicator(mainSessionId, nmMuted)
+                io.github.nanomuse.ui.chat.UnreadReplyDot(mainSessionId)
+            }
         }
 
         // nanoMuse: Devices — the account's other Muses, one tap away like a chat (docs/every-device.md)
@@ -210,9 +254,62 @@ fun SideChatDrawer(
             }
         }
 
+        if (visibleDeviceChats.isNotEmpty()) {
+            Text(
+                text = stringResource(R.string.nm_device_chats).uppercase(),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 1.sp,
+                color = nmMuted,
+                modifier = Modifier.padding(start = 26.dp, end = 12.dp, top = 14.dp, bottom = 4.dp),
+            )
+            Column(Modifier.heightIn(max = 200.dp).fillMaxWidth().verticalScroll(rememberScrollState())) {
+                visibleDeviceChats.forEach { row ->
+                    val id = row.getString("id")
+                    val deviceId = row.getString("device")
+                    val target = hubDevices.find { it.id == deviceId }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .padding(horizontal = 12.dp, vertical = 1.dp)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (id == currentDeviceChatId) nmRowSelected else Color.Transparent)
+                            .clickable { onOpenDeviceChat(id) }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Icon(
+                            imageVector = if ((target?.kind ?: row.optString("kind")) == "phone") {
+                                Icons.Outlined.Smartphone
+                            } else {
+                                Icons.Outlined.Computer
+                            },
+                            contentDescription = null,
+                            tint = deviceConversationColor(deviceId),
+                            modifier = Modifier.padding(end = 10.dp).size(18.dp),
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = "${target?.name ?: row.getString("name")} · ${deviceId.takeLast(6)}",
+                                fontSize = 14.sp,
+                                color = deviceConversationColor(deviceId),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = stringResource(if (target?.online == true) R.string.nm_devices_online else R.string.nm_devices_offline),
+                                fontSize = 12.sp,
+                                color = nmMuted,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(start = 26.dp, end = 12.dp, top = 14.dp),
+            modifier = Modifier.padding(start = 26.dp, end = 12.dp, top = 14.dp, bottom = 4.dp),
         ) {
             Text(
                 text = stringResource(R.string.nm_drawer_side_chats).uppercase(),
@@ -222,17 +319,9 @@ fun SideChatDrawer(
                 color = nmMuted,
                 modifier = Modifier.weight(1f),
             )
-            IconButton(onClick = onAllChats) {
-                Icon(
-                    Icons.Outlined.Archive,
-                    contentDescription = stringResource(R.string.nm_drawer_all_chats),
-                    tint = nmMuted,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
         }
 
-        if (sideChats.isEmpty()) {
+        if (sideChats.isEmpty() && visibleDeviceChats.isEmpty()) {
             Column(
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 32.dp),
                 verticalArrangement = Arrangement.Center,
@@ -270,6 +359,11 @@ fun SideChatDrawer(
                         muted = nmMuted,
                         onClick = { onOpenSession(session.id) },
                         onSetMain = { onSetMain(session.id) },
+                        onRename = {
+                            renameTarget = session
+                            renameText = session.title.orEmpty()
+                        },
+                        onDelete = { deleteTarget = session },
                     )
                 }
             }
@@ -348,6 +442,65 @@ fun SideChatDrawer(
             }
         }
     }
+
+    renameTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text(stringResource(R.string.nm_chat_menu_rename)) },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val trimmed = renameText.trim()
+                        renameTarget = null
+                        if (trimmed.isNotEmpty()) {
+                            scope.launch(Dispatchers.IO) {
+                                chatRepository.updateSessionTitle(target.id, trimmed)
+                            }
+                        }
+                    },
+                ) { Text(stringResource(android.R.string.ok)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text(stringResource(android.R.string.cancel)) }
+            },
+        )
+    }
+
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text(stringResource(R.string.delete)) },
+            text = {
+                Text(target.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.nm_drawer_untitled))
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val id = target.id
+                        deleteTarget = null
+                        if (onDeleteSession != null) {
+                            onDeleteSession(id)
+                        } else {
+                            scope.launch(Dispatchers.IO) {
+                                chatRepository.deleteSession(id)
+                            }
+                        }
+                    },
+                ) { Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) { Text(stringResource(android.R.string.cancel)) }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -360,6 +513,8 @@ private fun SideChatRow(
     muted: androidx.compose.ui.graphics.Color,
     onClick: () -> Unit,
     onSetMain: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
     Box {
@@ -374,6 +529,7 @@ private fun SideChatRow(
                 .padding(horizontal = 14.dp, vertical = 11.dp),
         ) {
             Column(modifier = Modifier.weight(1f)) {
+
                 Text(
                     text = session.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.nm_drawer_untitled),
                     fontSize = 15.sp,
@@ -381,6 +537,10 @@ private fun SideChatRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                io.github.nanomuse.ui.chat.ChatRunningIndicator(session.id, muted)
+                io.github.nanomuse.ui.chat.UnreadReplyDot(session.id)
             }
             Spacer(Modifier.size(10.dp))
             Text(
@@ -393,6 +553,16 @@ private fun SideChatRow(
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.nm_drawer_set_main)) },
                 onClick = { menu = false; onSetMain() },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.nm_chat_menu_rename)) },
+                leadingIcon = { Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                onClick = { menu = false; onRename() },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error) },
+                leadingIcon = { Icon(Icons.Outlined.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp)) },
+                onClick = { menu = false; onDelete() },
             )
         }
     }

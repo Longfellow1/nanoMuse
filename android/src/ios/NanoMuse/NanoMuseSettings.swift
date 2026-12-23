@@ -177,6 +177,8 @@ struct NanoMuseSettingsHomeView: View {
         NanoMuseCard {
             NanoMuseLinkRow(title: AppLocalized("About nanoMuse")) { AboutView() }
             NanoMuseRowDivider()
+            NanoMuseLinkRow(title: AppLocalized("Announcements")) { NanoMuseAnnouncementsView() }
+            NanoMuseRowDivider()
             NanoMuseActionRow(title: AppLocalized("Privacy Policy")) {
                 openURL(NanoMuseLinks.privacy)
             }
@@ -245,9 +247,11 @@ enum NanoMuseLinks {
 
 /// Settings → Computers: this phone on the hub, the other devices, and what can be asked of them.
 struct NanoMuseComputersView: View {
+    var onDeviceChat: ((HubDevice) -> Void)?
+
     var body: some View {
         List {
-            NanoMuseDevicesSection()
+            NanoMuseDevicesSection(onDeviceChat: onDeviceChat)
             NanoMuseReachSection()
         }
         .navigationTitle(AppLocalized("Computers"))

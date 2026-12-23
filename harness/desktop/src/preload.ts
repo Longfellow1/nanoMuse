@@ -42,7 +42,7 @@ const bridge = {
   /** Open the System Settings pane for one permission (macOS); a no-op elsewhere. */
   openPermissionSettings: (kind: PermissionKind): Promise<void> => ipcRenderer.invoke("nanomuse:permissions:settings", kind),
   /** Quit and start again (after a permission macOS applies only to new processes). */
-  relaunch: (): Promise<void> => ipcRenderer.invoke("nanomuse:relaunch"),
+  relaunch: (): Promise<boolean> => ipcRenderer.invoke("nanomuse:relaunch"),
   /** Open an http(s) link in the default browser. */
   openExternal: (url: string): Promise<void> => ipcRenderer.invoke("nanomuse:open-external", url),
   /** Keep the display awake (while the agent works the computer). */
@@ -52,7 +52,7 @@ const bridge = {
   /** App behaviour (open at login, menu bar icon, quick-chat key): the values, the key's name, what this platform can do. */
   prefs: (): Promise<DesktopPrefs> => ipcRenderer.invoke("nanomuse:prefs"),
   /** Change some of it; the shell applies it at once and answers with the whole. */
-  setPrefs: (patch: Partial<Pick<DesktopPrefs, "openAtLogin" | "menuBar" | "quickChat" | "quickChatKey" | "proxy" | "relayHosts">>): Promise<DesktopPrefs> => ipcRenderer.invoke("nanomuse:prefs:set", patch),
+  setPrefs: (patch: Partial<Pick<DesktopPrefs, "openAtLogin" | "menuBar" | "quickChat" | "quickChatKey" | "proxy">>): Promise<DesktopPrefs> => ipcRenderer.invoke("nanomuse:prefs:set", patch),
   // since 0.1.41
   /** Stop the Host and start it again with the window up: the Network row's *Restart now*, so a proxy just set applies. */
   restartHost: (): Promise<void> => ipcRenderer.invoke("nanomuse:restart-host"),
@@ -97,8 +97,6 @@ export interface DesktopPrefs {
   proxyMasked: string;
   /** The proxy the running Host was started with; differs from `proxy` until a restart. */
   proxyApplied: string;
-  /** The relay hosts the plugin talks to (its `config.baseURL`): kept on NO_PROXY together with the default relay. */
-  relayHosts?: string[];
   supports: { openAtLogin: boolean; menuBar: boolean; quickChat: boolean };
 }
 

@@ -17,6 +17,7 @@ top; secrets it refers to live in the vault as ``{{vault:NAME}}``.
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import re
@@ -25,11 +26,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from types import UnionType
 from typing import Any, Literal, Union, get_args, get_origin
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from nanomuse.logger import logger
+from nanomuse.private import keep_private
 from nanomuse.schema import RiskLevel
 
 DEFAULT_DATA_DIR = Path.home() / ".nanomuse"
@@ -43,6 +45,7 @@ _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 #: ChatGPT sign-in (``nanomuse chatgpt login``), which needs no key and no URL
 PROTOCOLS: tuple[str, ...] = ("openai", "openai_responses")
 CHATGPT_PROVIDER = "chatgpt"
+GEMINI_OAUTH_PROVIDER = "gemini_oauth"
 
 
 def check_provider(value: str) -> str:
@@ -51,11 +54,13 @@ def check_provider(value: str) -> str:
     v = str(value or "").strip()
     if not v:
         return "openai"
-    if v in PROTOCOLS or v == CHATGPT_PROVIDER:
+    if v in PROTOCOLS or v in (CHATGPT_PROVIDER, GEMINI_OAUTH_PROVIDER):
         return v
     entry = catalogue.load().get(v)
     if entry is None:
-        choices = ", ".join((*PROTOCOLS, CHATGPT_PROVIDER, *catalogue.load().ids()))
+        choices = ", ".join(
+            (*PROTOCOLS, CHATGPT_PROVIDER, GEMINI_OAUTH_PROVIDER, *catalogue.load().ids())
+        )
         raise ValueError(f"unknown provider {v!r}; one of: {choices}")
     if catalogue.protocol_provider(entry.protocol) is None:
         raise ValueError(
@@ -67,9 +72,9 @@ def check_provider(value: str) -> str:
 
 def resolve_provider(provider: str, base_url: str | None) -> tuple[str, str | None]:
     """What a ``provider`` setting means on the wire: the protocol (``openai`` /
-    ``openai_responses`` / ``chatgpt``) and the base URL — the catalogue's when the slot
+    ``openai_responses`` / ``chatgpt`` / ``gemini_oauth``) and the base URL — the catalogue's when the slot
     names an entry and leaves ``base_url`` empty."""
-    if provider in PROTOCOLS or provider == CHATGPT_PROVIDER:
+    if provider in PROTOCOLS or provider in (CHATGPT_PROVIDER, GEMINI_OAUTH_PROVIDER):
         return provider, base_url
     from nanomuse.llm import catalogue
 
@@ -144,7 +149,7 @@ class LLMSettings(BaseModel):
         if "base_url" not in self.model_fields_set:
             self.base_url = None
         if "model" not in self.model_fields_set:
-            if self.provider == CHATGPT_PROVIDER:
+            if self.provider in (CHATGPT_PROVIDER, GEMINI_OAUTH_PROVIDER):
                 self.model = ""
             else:
                 from nanomuse.llm import catalogue
@@ -203,6 +208,25 @@ class MediaSettings(BaseModel):
         return (entry.base_url or None) if entry else None
 
 
+class TaskBudgetSettings(BaseModel):
+    """Per-task limits shared with nested screen operators. Zero disables a limit.
+
+    Prices are user-supplied upper rates across every model the task may use.
+    """
+
+    max_total_tokens: int = Field(default=0, ge=0)
+    max_cost_usd: float = Field(default=0, ge=0, allow_inf_nan=False)
+    max_seconds: float = Field(default=0, ge=0, allow_inf_nan=False)
+    input_usd_per_million: float = Field(default=0, ge=0, allow_inf_nan=False)
+    output_usd_per_million: float = Field(default=0, ge=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _priced_limit(self) -> TaskBudgetSettings:
+        if self.max_cost_usd and not (self.input_usd_per_million or self.output_usd_per_million):
+            raise ValueError("a cost budget needs input or output USD rates per million tokens")
+        return self
+
+
 class AgentSettings(BaseModel):
     name: str = "nanoMuse"
     max_steps: int = 30
@@ -217,6 +241,9 @@ class AgentSettings(BaseModel):
     # "auto" → answer in the user's language; or force e.g. "zh" / "en".
     language: str = "auto"
     max_context_messages: int = 80
+    # Approximate input tokens (4 UTF-8 bytes per text token, a CJK character at 1.5), with tools and images. 0 = no cap.
+    max_context_tokens: int = Field(default=0, ge=0)
+    budget: TaskBudgetSettings = Field(default_factory=TaskBudgetSettings)
     # How many of the newest image-bearing messages keep their pictures in a model request.
     # A computer- or phone-hands session adds a screenshot or two per step, and the whole
     # conversation goes up again on every step: a dozen 4K screenshots passed the relay's
@@ -224,6 +251,8 @@ class AgentSettings(BaseModel):
     # model still knows a screenshot was there. 0 = keep every picture.
     max_context_images: int = 4
     show_thinking: bool = False
+    # Opt-in read-only shadow goal evaluation (records to <data_dir>/goal-shadow.db).
+    goal_shadow_eval: bool = False
     # Optional free-text profile injected into the system prompt.
     user_profile: str = ""
     # Extra instructions appended to the system prompt.
@@ -238,11 +267,52 @@ class SentinelRule(BaseModel):
     reason: str = ""
 
 
+class ReviewSettings(MediaSettings):
+    """An optional observation-only reviewer, with bounded requests and no policy authority."""
+
+    mode: Literal["off", "observe"] = "off"
+    base_url: str = ""
+    timeout: float = Field(default=5.0, ge=0.1, le=30.0, allow_inf_nan=False)
+    max_input_chars: int = Field(default=6000, ge=1000, le=16000)
+    max_output_tokens: int = Field(default=1024, ge=64, le=4096)
+
+    @field_validator("base_url")
+    @classmethod
+    def _review_address(cls, value: str) -> str:
+        if value:
+            parts = urlsplit(value)
+            if parts.scheme not in ("http", "https") or not parts.hostname:
+                raise ValueError("The review model address must use HTTP or HTTPS.")
+            if parts.username is not None or parts.password is not None:
+                raise ValueError("Keep credentials in the review API key field.")
+            if parts.query or parts.fragment:
+                raise ValueError("The review model address cannot contain a query or fragment.")
+            _ = parts.port
+        return value
+
+    @model_validator(mode="after")
+    def _bind_separate_key(self) -> ReviewSettings:
+        # A TOML key must not follow a one-turn provider or a later chat endpoint.
+        # An explicit catalogue provider has a stable endpoint; otherwise require a URL.
+        if self.api_key and not self.base_url:
+            endpoint = self.endpoint
+            if not endpoint:
+                raise ValueError("Set a review provider or address before a separate API key.")
+            self.base_url = endpoint
+        return self
+
+
+# Keep the original value readable without expanding an existing user's grants.
+UNATTENDED_MODES = ("unattended", "unattended_local")
+SENTINEL_MODES = ("ask", "strict", "auto", *UNATTENDED_MODES)
+
+
 class SentinelSettings(BaseModel):
     # ask    : safe/moderate run freely, sensitive actions need approval (default)
     # strict : moderate *and* sensitive actions need approval
-    # auto   : approve everything except explicit deny rules (unattended runs / CI)
-    mode: Literal["ask", "strict", "auto"] = "ask"
+    # auto   : existing CLI policy, with warnings and private-data checks
+    # unattended_local : skip discretionary approvals for work requested locally
+    mode: Literal["ask", "strict", "auto", "unattended", "unattended_local"] = "ask"
     always_ask_tools: list[str] = Field(default_factory=lambda: ["send_email", "shell"])
     always_allow_tools: list[str] = Field(default_factory=list)
     deny_tools: list[str] = Field(default_factory=list)
@@ -266,6 +336,7 @@ class SentinelSettings(BaseModel):
     # Enable taint tracking: once the agent has read private data, network egress to
     # non-allowlisted destinations requires approval.
     taint_tracking: bool = True
+    review: ReviewSettings = Field(default_factory=ReviewSettings)
 
 
 class MemorySettings(BaseModel):
@@ -341,13 +412,24 @@ class ContactsSettings(BaseModel):
 
 class SearchSettings(BaseModel):
     """Who answers ``web_search``. DuckDuckGo needs nothing and is the default; Brave,
-    Tavily and Serply want a key, You.com takes one or goes without (100 searches a day),
+    Tavily, Serply, SpecStream and AI/ML API want a key, You.com, Parallel and Keenable take one or go without,
     SearXNG wants the URL of an instance. A failed search falls back to DuckDuckGo once,
     with a note, so a lapsed key does not stop a task."""
 
-    provider: Literal["duckduckgo", "brave", "tavily", "serply", "you", "searxng"] = "duckduckgo"
-    # Brave / Tavily / Serply, You.com optionally. May be a vault placeholder — the app
-    # stores it as {{vault:SEARCH_API_KEY}}.
+    provider: Literal[
+        "duckduckgo",
+        "brave",
+        "tavily",
+        "serply",
+        "you",
+        "parallel",
+        "keenable",
+        "specstream",
+        "aimlapi",
+        "searxng",
+    ] = "duckduckgo"
+    # Brave / Tavily / Serply / SpecStream / AI/ML API, You.com, Parallel and Keenable optionally.
+    # May be a vault placeholder: the app stores it as {{vault:SEARCH_API_KEY}}.
     api_key: str = ""
     # SearXNG: your instance, e.g. "http://127.0.0.1:8080".
     base_url: str = ""
@@ -427,6 +509,8 @@ class GUISettings(BaseModel):
     """
 
     enabled: bool = False
+    # Standalone operators use this; inside an Agent turn the parent's budget wins.
+    budget: TaskBudgetSettings = Field(default_factory=TaskBudgetSettings)
     provider: str = "openai"
     model: str = ""
     base_url: str | None = None
@@ -508,10 +592,39 @@ class MCPServerSettings(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     url: str | None = None  # Streamable-HTTP / SSE endpoint
     risk: RiskLevel = RiskLevel.MODERATE
-    egress: bool = False
+    # Whether a call sends data off this machine. Unset, it is read from the address: a
+    # `url` on another host does (every argument travels there), a command or a loopback
+    # address does not. Set it to say otherwise.
+    egress: bool | None = None
     reads_private_data: bool = False
     # per-tool overrides, by the tool's own name on the server
     tools: dict[str, MCPToolPolicy] = Field(default_factory=dict)
+    # seconds the handshake (connect, initialize, the tool list) and one call may take; a
+    # server that stops answering is skipped at start, or its call fails, instead of
+    # holding the runtime
+    connect_timeout_s: float = 30.0
+    call_timeout_s: float = 120.0
+
+    @property
+    def remote_host(self) -> str | None:
+        """The host a `url` points at when it is not this machine, else None."""
+        if not self.url:
+            return None
+        from urllib.parse import urlsplit
+
+        host = (urlsplit(self.url).hostname or "").lower()
+        if (
+            not host
+            or host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+            or host.startswith("127.")
+        ):
+            return None
+        return host
+
+    @property
+    def sends_out(self) -> bool:
+        """`egress` as set, else whether the address is on another host."""
+        return self.egress if self.egress is not None else self.remote_host is not None
 
 
 class MCPSettings(BaseModel):
@@ -661,6 +774,10 @@ class Settings(BaseModel):
         return self.data_dir / "goals.db"
 
     @property
+    def goal_shadow_db(self) -> Path:
+        return self.data_dir / "goal-shadow.db"
+
+    @property
     def reminders_db(self) -> Path:
         return self.data_dir / "reminders.db"
 
@@ -795,7 +912,10 @@ def _apply_env_overrides(raw: dict[str, Any]) -> None:
         ("NANOMUSE_SEARCH_BASE_URL", "base_url"),
     ):
         if val := os.environ.get(env):
-            raw.setdefault("connectors", {}).setdefault("search", {})[key] = val
+            search = raw.setdefault("connectors", {}).setdefault("search", {})
+            if key == "provider" and val != search.get("provider", "duckduckgo"):
+                search.pop("api_key", None)
+            search[key] = val
     server = raw.setdefault("server", {})
     if val := os.environ.get("NANOMUSE_SERVER_HOST"):
         server["host"] = val
@@ -875,7 +995,7 @@ def save_app_settings(data_dir: Path, data: dict[str, Any]) -> None:
     tmp.touch(mode=0o600, exist_ok=True)
     tmp.write_text(json.dumps({"version": 1, **data}, ensure_ascii=False, indent=1), "utf-8")
     try:
-        tmp.chmod(0o600)
+        keep_private(tmp)
     except OSError:  # pragma: no cover
         pass
     tmp.replace(path)
@@ -883,6 +1003,17 @@ def save_app_settings(data_dir: Path, data: dict[str, Any]) -> None:
 
 def apply_app_settings(settings: Settings, data: dict[str, Any]) -> None:
     """Layer app-managed settings over ``settings`` in place."""
+    if (mode := data.get("sentinel_mode")) in SENTINEL_MODES:
+        settings.sentinel.mode = mode
+    if isinstance(review := data.get("sentinel_review"), dict):
+        # Empty slot fields deliberately restore the active execution model. Validate the
+        # whole slot so malformed persisted limits cannot create an unbounded observer.
+        values = settings.sentinel.review.model_dump()
+        values.update({k: v for k, v in review.items() if k in values and v is not None})
+        try:
+            settings.sentinel.review = ReviewSettings.model_validate(values)
+        except ValueError:
+            logger.warning("Invalid sentinel_review app settings ignored")
     if llm := data.get("llm"):
         for key in ("provider", "model", "base_url", "api_key", "tool_mode", "vision"):
             if key in llm and llm[key] not in (None, ""):
@@ -927,8 +1058,14 @@ def apply_app_settings(settings: Settings, data: dict[str, Any]) -> None:
             "tavily",
             "serply",
             "you",
+            "parallel",
+            "keenable",
+            "specstream",
+            "aimlapi",
             "searxng",
         ):
+            if web.provider != search["provider"]:
+                web.api_key = ""
             web.provider = search["provider"]
         for key in ("api_key", "base_url"):
             if key in search and search[key] is not None:
@@ -1097,13 +1234,37 @@ def unknown_keys(
     return out
 
 
+#: the byte-order marks a text editor or a Windows shell may put in front of a config file,
+#: and the encoding each one names
+_BYTE_ORDER_MARKS = (
+    (codecs.BOM_UTF8, "utf-8"),
+    (codecs.BOM_UTF16_LE, "utf-16-le"),
+    (codecs.BOM_UTF16_BE, "utf-16-be"),
+)
+
+
+def read_toml(path: Path) -> dict[str, Any]:
+    """A TOML file's tables, whichever program wrote it.
+
+    TOML reads neither of the two ways Windows writes a text file: Notepad offers *UTF-8 with
+    a BOM*, and PowerShell's ``>`` and ``Out-File`` write UTF-16LE. A ``config.toml`` saved
+    either way was "not valid TOML" at its first byte (and the UTF-16 one raised a bare
+    ``UnicodeDecodeError`` out of the console). The mark names the encoding; a file without
+    one is read exactly as before.
+    """
+    data = path.read_bytes()
+    for bom, encoding in _BYTE_ORDER_MARKS:
+        if data.startswith(bom):
+            return tomllib.loads(data[len(bom) :].decode(encoding))
+    return tomllib.loads(data.decode("utf-8"))
+
+
 def load_settings(path: str | Path | None = None) -> Settings:
     """Load settings from TOML (if found) + environment + what was changed in the app."""
     config_file = find_config_file(path)
     raw: dict[str, Any] = {}
     if config_file is not None:
-        with config_file.open("rb") as fh:
-            raw = tomllib.load(fh)
+        raw = read_toml(config_file)
         for key in unknown_keys(raw):
             logger.warning("{}: unknown key {} is ignored (a typo?)", config_file, key)
     raw = _expand_env(raw)
@@ -1137,6 +1298,7 @@ __all__ = [
     "MCPServerSettings",
     "MCPSettings",
     "MemorySettings",
+    "ReviewSettings",
     "SandboxSettings",
     "SentinelRule",
     "SentinelSettings",
@@ -1148,6 +1310,7 @@ __all__ = [
     "find_config_file",
     "load_app_settings",
     "load_settings",
+    "read_toml",
     "save_app_settings",
     "unknown_keys",
 ]

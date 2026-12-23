@@ -23,11 +23,12 @@
  * `NANOMUSE_CODING_HOME` names another directory.
  */
 import { execFile } from 'node:child_process'
-import { existsSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { open, readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, delimiter, join, resolve } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
+import { history, type TimelineItem } from './coding-timeline.ts'
 
 export type AgentId = 'cursor' | 'codex' | 'claude' | 'dsh'
 
@@ -88,6 +89,7 @@ export interface CodingSession {
   source: string
   resumable: boolean
   transcript?: CodingMessage[]
+  timeline?: TimelineItem[]
 }
 
 /** A session whose transcript changed this recently is "active"; newer than RUNNING_S × 4 with an open turn is "running". */
@@ -166,11 +168,82 @@ export function cliFor(agent: AgentId, env: NodeJS.ProcessEnv = process.env, arg
   return which(agent, env) ?? (agent === 'dsh' ? ownDshEntry(argv) : undefined)
 }
 
+/**
+ * A `.cmd` or `.bat` cannot be started by node's bare `spawn`/`execFile` on Windows: since
+ * the batch-file injection fixes (node 18.20, 20.12 and 21.7) it throws `EINVAL` before any
+ * process exists, and npm's bins are exactly that shape. Routing through `cmd /c` starts it
+ * but is no way to carry an argument: cmd re-reads everything after `/c` as shell syntax, so
+ * a quote, a percent sign, a metacharacter or a newline in the argument is parsed as cmd's
+ * own grammar (an `&` in a prompt can start another command, `%PATH%` expands on the way),
+ * and the argument that arrives is not the one that was written. The shim is therefore read
+ * for the node script it launches, npm's `"<node>" "<…>.js" %*` line, and that script is
+ * started directly: node passes arguments verbatim, so every character survives and nothing
+ * in the text can run. A batch file whose launcher cannot be read is refused outright with
+ * an error naming it, because starting it through cmd would quietly return to the
+ * interpretation bug. Anything that is not a batch file is passed through untouched.
+ */
+export function cliSpawnCommand(platform: NodeJS.Platform, file: string, args: readonly string[]): [string, string[]] {
+  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(file)) return [file, [...args]]
+  const target = batchShimTarget(file)
+  if (!target) {
+    throw new Error(`"${file}" is a batch file whose node launcher cannot be read; refusing to start it, because cmd would reinterpret its arguments`)
+  }
+  return [process.execPath, [target, ...args]]
+}
+
+// npm's cmd-shim prelude only chooses node.exe beside the shim or node on PATH.
+// Other batch programs can set variables, branch or execute more than one program;
+// starting a quoted script from one of those would not preserve its meaning.
+const NPM_SHIM_PRELUDE = [
+  'echo off', 'goto start', ':find_dp0', 'set dp0=%~dp0', 'exit /b', ':start',
+  'setlocal', 'call :find_dp0', 'if exist "%dp0%\\node.exe" (',
+  'set "_prog=%dp0%\\node.exe"', ') else (', 'set "_prog=node"',
+  'set pathext=%pathext:;.js;=;%', ')',
+].join('\n')
+
+/** Read only a plain Node launcher or npm's known shim, never a quoted path in arbitrary batch code. */
+function batchShimTarget(file: string): string | undefined {
+  try {
+    if (statSync(file).size > 128 * 1024) return undefined
+    const text = readFileSync(file, 'utf8')
+    const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/)
+      .map((line) => line.trim().replace(/^@\s*/, ''))
+      .filter((line) => line && !/^(rem(?:\s|$)|::)/i.test(line))
+    const last = lines.pop()
+    if (!last) return undefined
+    const npmPrefix = /^endlocal\s*&\s*goto\s+#_undefined_#\s*(?:&\s*goto\s+#_undefined_#|2>nul\s*\|\|\s*title\s+%comspec%)\s*&\s*/i
+    const npm = npmPrefix.test(last)
+    const invocation = last.replace(npmPrefix, '')
+    const match = /^(?:"([^"\r\n]+)"|(node(?:\.exe)?))\s+"([^"\r\n]+\.(?:mjs|cjs|js))"\s+%\*$/i.exec(invocation)
+    if (!match) return undefined
+    const launcher = match[1] ?? match[2] ?? ''
+    if (npm) {
+      const prelude = lines.map((line) => line.replace(/\s+/g, ' ').toLowerCase()).join('\n')
+      if (launcher.toLowerCase() !== '%_prog%' || prelude !== NPM_SHIM_PRELUDE) return undefined
+    } else {
+      if (lines.some((line) => !/^echo\s+off$/i.test(line))) return undefined
+      if (!/(?:^|[\\/])node(?:\.exe)?$/i.test(launcher)) return undefined
+      if (launcher.includes('%') && !/^%~dp0[\\/]node\.exe$/i.test(launcher)) return undefined
+    }
+    const script = match[3] as string
+    const relative = /^(?:%dp0%|%~dp0)[\\/](.+)$/i.exec(script)
+    if (!npm && /^%dp0%/i.test(script)) return undefined
+    if (!relative && !isAbsolute(script)) return undefined
+    const rest = relative?.[1] ?? script
+    if (rest.includes('%')) return undefined
+    const target = relative ? join(dirname(file), ...rest.split(/[\\/]/)) : resolve(script)
+    return statSync(target).isFile() ? target : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** The first line of `<cli> --version`, at most 60 characters; empty when it cannot be run. */
 export function versionOf(cli: string, timeoutMs = 8000): Promise<string> {
   return new Promise((done) => {
     try {
-      execFile(cli, ['--version'], { timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 }, (error, stdout, stderr) => {
+      const [file, args] = cliSpawnCommand(process.platform, cli, ['--version'])
+      execFile(file, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 }, (error, stdout, stderr) => {
         const text = String(stdout || stderr || '').trim().split(/\r?\n/)[0] ?? ''
         done(error && !text ? '' : text.slice(0, 60))
       })
@@ -539,7 +612,10 @@ async function cursorSession(file: string, ws: string, cliMeta: CursorMeta, full
     // fresh CLI chat in the same workspace with the last exchange quoted)
     resumable: sid in cliMeta,
   }
-  if (full) session.transcript = transcript.slice(-TRANSCRIPT_KEEP)
+  if (full) {
+    session.transcript = transcript.slice(-TRANSCRIPT_KEEP)
+    session.timeline = history('cursor', lines, clean)
+  }
   return session
 }
 
@@ -580,6 +656,47 @@ async function cursorSessions(limit: number, workspace: string | undefined, env:
 
 // -- Codex -------------------------------------------------------------------------------
 
+export function cleanCodexUser(text: string): string {
+  const value = clean(text)
+  if (/^# AGENTS?\.md instructions(?: for|\s|$)/i.test(value)) return ''
+  return value
+}
+
+async function codexTitles(env: NodeJS.ProcessEnv): Promise<Map<string, string>> {
+  const root = join(home(env), '.codex')
+  const titles = new Map<string, string>()
+  const indexNames = new Map<string, string>()
+  for (const row of await readLines(join(root, 'session_index.jsonl'))) {
+    if (typeof row.id === 'string' && typeof row.thread_name === 'string' && row.thread_name.trim()) {
+      indexNames.set(row.id, row.thread_name.trim())
+    }
+  }
+  const databases = (await readdir(root).catch(() => [] as string[]))
+    .filter((name) => /^state_\d+\.sqlite$/.test(name))
+    .sort((a, b) => Number(b.match(/\d+/)?.[0]) - Number(a.match(/\d+/)?.[0]))
+  for (const file of databases) {
+    try {
+      // Dynamic import keeps older hosts able to fall back to the JSONL index.
+      const { DatabaseSync } = await import('node:sqlite')
+      const db = new DatabaseSync(join(root, file), { readOnly: true })
+      try {
+        const columns = db.prepare('PRAGMA table_info(threads)').all()
+        const hasName = columns.some((column) => column.name === 'name')
+        for (const row of db.prepare(`SELECT id, title${hasName ? ', name' : ''} FROM threads`).all()) {
+          if (typeof row.id !== 'string') continue
+          const name = typeof row.name === 'string' ? row.name.trim() : ''
+          const fallback = typeof row.title === 'string' ? cleanCodexUser(row.title) : ''
+          const value = name || indexNames.get(row.id) || fallback
+          if (value) titles.set(row.id, value)
+        }
+      } finally { db.close() }
+      break
+    } catch { /* Missing or evolving metadata never prevents reading a rollout. */ }
+  }
+  for (const [id, name] of indexNames) if (!titles.has(id)) titles.set(id, name)
+  return titles
+}
+
 async function walk(dir: string, match: (name: string) => boolean, out: string[] = []): Promise<string[]> {
   for (const name of await readdir(dir).catch(() => [] as string[])) {
     const path = join(dir, name)
@@ -601,7 +718,7 @@ async function codexFiles(limit: number, env: NodeJS.ProcessEnv): Promise<string
   return files.slice(0, Math.max(limit * 3, 30)).map(([, f]) => f)
 }
 
-async function codexSession(file: string, full: boolean): Promise<CodingSession | undefined> {
+async function codexSession(file: string, full: boolean, titles: Map<string, string>): Promise<CodingSession | undefined> {
   const lines = await readLines(file)
   const st = await statOf(file)
   if (!st) return undefined
@@ -627,7 +744,7 @@ async function codexSession(file: string, full: boolean): Promise<CodingSession 
       const role = payload.role
       let text = textOf(payload.content)
       if (role === 'user') {
-        text = clean(text)
+        text = cleanCodexUser(text)
         if (!text || text.startsWith('<')) continue
         firstUser = firstUser || text
         lastUser = text
@@ -651,7 +768,7 @@ async function codexSession(file: string, full: boolean): Promise<CodingSession 
   const session: CodingSession = {
     agent: 'codex',
     id: sid,
-    title: title(firstUser) || 'Untitled thread',
+    title: titles.get(sid) || title(firstUser) || 'Untitled thread',
     workspace: cwd,
     path: file,
     created_at: created,
@@ -663,14 +780,18 @@ async function codexSession(file: string, full: boolean): Promise<CodingSession 
     source: originator,
     resumable: true,
   }
-  if (full) session.transcript = transcript.slice(-TRANSCRIPT_KEEP)
+  if (full) {
+    session.transcript = transcript.slice(-TRANSCRIPT_KEEP)
+    session.timeline = history('codex', lines, cleanCodexUser)
+  }
   return session
 }
 
 async function codexSessions(limit: number, workspace: string | undefined, env: NodeJS.ProcessEnv): Promise<CodingSession[]> {
   const out: CodingSession[] = []
+  const titles = await codexTitles(env)
   for (const f of await codexFiles(limit, env)) {
-    const s = await codexSession(f, false)
+    const s = await codexSession(f, false, titles)
     if (!s || (workspace && !samePath(s.workspace || '', workspace))) continue
     out.push(s)
     if (out.length >= limit) break
@@ -732,7 +853,10 @@ async function claudeSession(file: string, full: boolean): Promise<CodingSession
     source: '',
     resumable: true,
   }
-  if (full) session.transcript = transcript.slice(-TRANSCRIPT_KEEP)
+  if (full) {
+    session.transcript = transcript.slice(-TRANSCRIPT_KEEP)
+    session.timeline = history('claude', lines, clean)
+  }
   return session
 }
 
@@ -838,7 +962,7 @@ function dshContentText(content: unknown): string {
 }
 
 async function dshSession(file: string, full: boolean): Promise<CodingSession | undefined> {
-  const lines = await readZstdLines(file)
+  const lines = basename(file) === 'session.jsonl' ? await readLines(file) : await readZstdLines(file)
   const st = await statOf(file)
   if (!st) return undefined
   const dirId = basename(resolve(file, '..'))
@@ -904,7 +1028,10 @@ async function dshSession(file: string, full: boolean): Promise<CodingSession | 
     // `dsh headless --session-id` adopts a session of this store, so a chat read here can be continued
     resumable: true,
   }
-  if (full) session.transcript = transcript.slice(-TRANSCRIPT_KEEP)
+  if (full) {
+    session.transcript = transcript.slice(-TRANSCRIPT_KEEP)
+    session.timeline = history('dsh', lines, clean)
+  }
   return session
 }
 
@@ -919,9 +1046,14 @@ async function dshSessions(limit: number, workspace: string | undefined, env: No
       // a session directory holds session.v4.jsonl.zstd; older stores may keep session.jsonl
       const sdir = join(pdir, name)
       if (!(await isDir(sdir))) continue
-      const f = join(sdir, DSH_SESSION_FILE)
-      const st = (await statOf(f)) ?? (await statOf(join(sdir, 'session.jsonl')))
-      if (st) files.push([st.mtime, (await statOf(f)) ? f : join(sdir, 'session.jsonl')])
+      for (const filename of [DSH_SESSION_FILE, 'session.jsonl']) {
+        const file = join(sdir, filename)
+        const st = await statOf(file)
+        if (st) {
+          files.push([st.mtime, file])
+          break
+        }
+      }
     }
   }
   files.sort((a, b) => b[0] - a[0])
@@ -968,7 +1100,7 @@ export async function readSession(agent: AgentId, sessionId: string, env: NodeJS
   }
   if (agent === 'codex') {
     const [f] = await walk(root, (n) => n.startsWith('rollout-') && n.endsWith(`${sessionId}.jsonl`))
-    return f ? codexSession(f, true) : undefined
+    return f ? codexSession(f, true, await codexTitles(env)) : undefined
   }
   if (agent === 'dsh') {
     // the session's own directory is named after its id: <slug>/<id>/session.v4.jsonl.zstd

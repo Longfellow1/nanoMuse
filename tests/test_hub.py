@@ -18,20 +18,20 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from websockets.asyncio.server import ServerConnection, serve
 
 from nanomuse.cloud import CloudClient, hub_url, model_url
-from nanomuse.config import Settings
+from nanomuse.config import Settings, apply_app_settings, load_app_settings, save_app_settings
 from nanomuse.hub import actions
 from nanomuse.hub.client import HubClient, HubError
 from nanomuse.llm import MockLLM
-from nanomuse.schema import Function, LLMResponse, ToolCall
+from nanomuse.schema import Function, LLMResponse, Message, ToolCall
+from nanomuse.sentinel.grants import normalize_wire_grant_target, wire_grant_target
 from nanomuse.server import create_app
 from nanomuse.server.service import MuseService
-
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="posix shell in the tests")
 
 PHONE = {
     "id": "phone-1",
@@ -45,6 +45,27 @@ PHONE = {
 
 def tc(name: str, **args: Any) -> ToolCall:
     return ToolCall(function=Function(name=name, arguments=json.dumps(args)))
+
+
+def py_cmd(payload: str) -> str:
+    """A command both shells run as written: `sleep 20` and `echo hi; echo err 1>&2;
+    exit 3` are posix spells, while this interpreter's own -c payload answers the same
+    contracts (outlive a stop, write both streams, exit with a code) unchanged under
+    cmd.exe."""
+    return f'"{sys.executable}" -c "{payload}"'
+
+
+def test_wire_grant_target_is_stable_and_uses_the_complete_action() -> None:
+    prefix = "x" * 80
+    one = wire_grant_target("shell", "echo", {"step": "shown", "command": prefix + " one"})
+    reordered = wire_grant_target("shell", "echo", {"command": prefix + " one", "step": "other"})
+    two = wire_grant_target("shell", "echo", {"command": prefix + " two"})
+
+    assert one == reordered
+    assert one["tool"] == "shell" and one["resource"] == "echo"
+    assert one["action"].startswith("sha256:") and one["action"] != two["action"]
+    assert normalize_wire_grant_target(one) == one
+    assert normalize_wire_grant_target({"tool": "shell", "resource": "echo"}) is None
 
 
 def wait_for(pred: Callable[[], Any], timeout: float = 8.0, interval: float = 0.03) -> Any:
@@ -61,9 +82,17 @@ def wait_for(pred: Callable[[], Any], timeout: float = 8.0, interval: float = 0.
 def test_info_and_shell(tmp_path: Path) -> None:
     info = actions.info(("task",))
     assert info["kind"] == "computer" and "task" in info["actions"] and info["runtime"]
-    r = actions.run("shell", {"command": "echo hi; echo err 1>&2; exit 3", "cwd": str(tmp_path)})
+    r = actions.run(
+        "shell",
+        {
+            "command": py_cmd(
+                "import sys; print('hi'); print('err', file=sys.stderr); sys.exit(3)"
+            ),
+            "cwd": str(tmp_path),
+        },
+    )
     assert r["stdout"].strip() == "hi" and r["stderr"].strip() == "err" and r["exit_code"] == 3
-    slow = actions.run("shell", {"command": "sleep 5", "timeout": 1})
+    slow = actions.run("shell", {"command": py_cmd("import time; time.sleep(5)"), "timeout": 1})
     assert slow["exit_code"] == 124 and slow["timed_out"] is True
     with pytest.raises(actions.ActionError):
         actions.run("shell", {"command": ""})
@@ -94,21 +123,156 @@ def test_files_get_put(tmp_path: Path) -> None:
         actions.run("dance", {})
 
 
+def test_notify_passes_untrusted_text_without_script_interpolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    class FakeCompleted:
+        returncode = 0
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> FakeCompleted:
+        calls.append((cmd, kwargs))
+        return FakeCompleted()
+
+    monkeypatch.setattr(actions.subprocess, "run", fake_run)
+
+    # macOS: a 399-char prefix followed by '"' or '\' used to split the escape at [:400]
+    # and turn title into arbitrary AppleScript code.
+    monkeypatch.setattr(actions.sys, "platform", "darwin")
+    monkeypatch.setattr(actions.os, "name", "posix")
+    payload_text = "a" * 399 + '"' + "ignored"
+    payload_title = "\nreturn 42\n--"
+    res = actions.notify(payload_text, payload_title)
+    assert res == {"ok": True, "shown": True}
+    cmd, kwargs = calls.pop()
+    assert cmd[:3] == ["osascript", "-e", actions._OSA_NOTIFY_SCRIPT]
+    assert cmd[3] == "--"
+    assert cmd[4] == "a" * 399 + '"'
+    assert cmd[5] == "return 42\n--"
+    assert "return 42" not in cmd[2]
+
+    # Windows: a 399-char prefix followed by "'" used to split the doubled quote at [:400]
+    # and turn text into arbitrary PowerShell code.
+    monkeypatch.setattr(actions.sys, "platform", "win32")
+    monkeypatch.setattr(actions.os, "name", "nt")
+    win_title = "a" * 399 + "'" + "ignored"
+    win_text = "); Start-Process calc; #"
+    res = actions.notify(win_text, win_title)
+    assert res == {"ok": True, "shown": True}
+    cmd, kwargs = calls.pop()
+    assert cmd == ["powershell", "-NoProfile", "-Command", actions._PS_NOTIFY_SCRIPT]
+    assert "Start-Process" not in cmd[3]
+    assert kwargs["env"]["NANOMUSE_NOTIFY_TITLE"] == "a" * 399 + "'"
+    assert kwargs["env"]["NANOMUSE_NOTIFY_TEXT"] == win_text
+
+    # Linux: '--' stops a leading '-' in title from being parsed as a notify-send option.
+    monkeypatch.setattr(actions.sys, "platform", "linux")
+    monkeypatch.setattr(actions.os, "name", "posix")
+    monkeypatch.setattr(actions.shutil, "which", lambda name: "/usr/bin/notify-send")
+    res = actions.notify("hello\x00world", "--icon=/etc/passwd")
+    assert res == {"ok": True, "shown": True}
+    cmd, _ = calls.pop()
+    assert cmd == ["notify-send", "-a", "nanoMuse", "--", "--icon=/etc/passwd", "helloworld"]
+
+    with pytest.raises(actions.ActionError) as exc:
+        actions.notify("\x00   ")
+    assert exc.value.code == "usage"
+
+
+@pytest.mark.parametrize("failure", ["exit", "oserror", "timeout"])
+def test_notify_reports_unshown_on_delivery_failure(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    def failed_run(*args: Any, **kwargs: Any) -> Any:
+        if failure == "oserror":
+            raise OSError("notification command unavailable")
+        if failure == "timeout":
+            raise actions.subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+        return actions.subprocess.CompletedProcess(args[0], 1)
+
+    monkeypatch.setattr(actions.sys, "platform", "darwin")
+    monkeypatch.setattr(actions.subprocess, "run", failed_run)
+    assert actions.notify("message") == {"ok": True, "shown": False}
+
+
+@pytest.mark.parametrize("tail", ['"', "\\", "\n", "雪"])
+def test_notify_preserves_literal_boundary_character(
+    monkeypatch: pytest.MonkeyPatch, tail: str
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        calls.append(cmd)
+        return actions.subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(actions.sys, "platform", "darwin")
+    monkeypatch.setattr(actions.subprocess, "run", fake_run)
+    text = "x" * 399 + tail + "suffix"
+    assert actions.notify(text, "\x00") == {"ok": True, "shown": True}
+    command = calls[0]
+    assert command[-2:] == ["x" * 399 + tail, "nanoMuse"]
+    assert "suffix" not in command[2]
+    assert "x" * 399 not in command[2]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native AppleScript argument handling")
+def test_notify_arguments_remain_literal_in_native_osascript(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = actions.subprocess.run
+    captured: list[list[str]] = []
+
+    def capture(cmd: list[str], **kwargs: Any) -> Any:
+        captured.append(cmd)
+        return actions.subprocess.CompletedProcess(cmd, 0)
+
+    text = "x" * 399 + '"'
+    title = '--option "\\\nerror 99'
+    monkeypatch.setattr(actions.subprocess, "run", capture)
+    actions.notify(text, title)
+    command = captured[0]
+    # Exercise the native interpreter without showing a desktop notification.
+    command[2] = "on run argv\nreturn (item 1 of argv) & linefeed & (item 2 of argv)\nend run"
+    result = run(command, capture_output=True, text=True, timeout=20, check=True)
+    assert result.stdout.rstrip("\n") == text + "\n" + title
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="native PowerShell environment handling")
+def test_notify_arguments_remain_literal_in_native_powershell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = actions.subprocess.run
+    captured: list[tuple[list[str], dict[str, Any]]] = []
+
+    def capture(cmd: list[str], **kwargs: Any) -> Any:
+        captured.append((cmd, kwargs))
+        return actions.subprocess.CompletedProcess(cmd, 0)
+
+    title = "x" * 399 + "'"
+    text = "'); throw 'must stay literal'; #\n$([char]65)"
+    monkeypatch.setattr(actions.subprocess, "run", capture)
+    actions.notify(text, title)
+    command, kwargs = captured[0]
+    command[3] = (
+        "[Console]::Write($env:NANOMUSE_NOTIFY_TITLE + [char]10 + $env:NANOMUSE_NOTIFY_TEXT)"
+    )
+    result = run(command, **kwargs, check=True)
+    assert result.stdout.replace(b"\r\n", b"\n") == (title + "\n" + text).encode("ascii")
+
+
 def test_cloud_urls() -> None:
     assert hub_url("https://cloud.nanomuse.cn/") == "wss://cloud.nanomuse.cn/v1/hub"
     assert hub_url("http://127.0.0.1:8080") == "ws://127.0.0.1:8080/v1/hub"
     assert model_url("https://cloud.nanomuse.cn") == "https://cloud.nanomuse.cn/v1"
     # contract C4: the chat default when offered, else the first chat model; the hands
     # default is a separate pick (the relay's `for` field, else what the id says it sees)
-    assert (
-        CloudClient.recommended_model([{"id": "x"}, {"id": "deepseek-v4.1-flash"}])
-        == "deepseek-v4.1-flash"
-    )
+    assert CloudClient.recommended_model([{"id": "x"}, {"id": "deepseek-v4.1-flash"}]) == "x"
     assert CloudClient.recommended_model([{"id": "only"}]) == "only"
     assert (
         CloudClient.recommended_model([{"id": "x"}, {"id": "qwen3.8-27b"}], "gui") == "qwen3.8-27b"
     )
-    assert CloudClient.recommended_model([{"id": "x"}], "gui") == "qwen3.8-27b"
+    assert CloudClient.recommended_model([{"id": "x"}], "gui") == "qwen3.5-397b-a17b"
     labelled = [
         {"id": "deepseek-v4.1-flash", "for": ["chat"]},
         {"id": "qwen3.8-27b", "for": ["gui"]},
@@ -440,6 +604,119 @@ def test_client_connects_calls_and_answers(relay: FakeRelay) -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("failure", ["local", "relay", "target", "cancel"])
+@pytest.mark.parametrize("stop_answers", [True, False])
+def test_abandoned_task_stops_its_exact_call(
+    relay: FakeRelay, monkeypatch: pytest.MonkeyPatch, failure: str, stop_answers: bool
+) -> None:
+    monkeypatch.setattr("nanomuse.hub.client.TASK_STOP_TIMEOUT_S", 0.05)
+
+    def phone(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame["action"] == "stop":
+            return _phone_default(frame) if stop_answers else []
+        if failure == "relay":
+            return [{"type": "error", "id": frame["id"], "code": "timeout", "message": "expired"}]
+        if failure == "target":
+            return [{"type": "result", "id": frame["id"], "ok": False, "error": "timeout"}]
+        return []
+
+    relay.phone_handler = phone
+
+    async def scenario() -> None:
+        client = HubClient(hub_url(relay.base_url), "test-key", "pc-1", "Desk", actions=["info"])
+        client.start()
+        try:
+            await asyncio.wait_for(client.connected.wait(), 5)
+            task = asyncio.create_task(
+                client.call(
+                    "phone-1", "task", {"text": "work"}, timeout=0.05 if failure == "local" else 5
+                )
+            )
+            original = await asyncio.to_thread(relay.next_frame, "call")
+            if failure == "cancel":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
+            else:
+                with pytest.raises(HubError) as exc:
+                    await asyncio.wait_for(task, 2)
+                assert exc.value.code == "timeout"
+            stop = await asyncio.to_thread(relay.next_frame, "call")
+            assert stop["to"] == original["to"]
+            assert stop["action"] == "stop" and stop["args"] == {"call": original["id"]}
+            assert stop["id"] != original["id"]
+            assert not client._pending
+            assert not relay.drain("call")
+        finally:
+            await client.stop()
+
+    asyncio.run(scenario())
+
+
+def test_non_task_timeout_does_not_stop_a_task(relay: FakeRelay) -> None:
+    relay.phone_handler = lambda _: []
+
+    async def scenario() -> None:
+        client = HubClient(hub_url(relay.base_url), "test-key", "pc-1", "Desk", actions=["info"])
+        client.start()
+        try:
+            await asyncio.wait_for(client.connected.wait(), 5)
+            with pytest.raises(HubError) as exc:
+                await client.call("phone-1", "info", timeout=0.05)
+            assert exc.value.code == "timeout"
+            assert [frame["action"] for frame in relay.drain("call")] == ["info"]
+        finally:
+            await client.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_abandoned_task_bounds_the_stop_send(monkeypatch: pytest.MonkeyPatch, cancel: bool) -> None:
+    monkeypatch.setattr("nanomuse.hub.client.TASK_STOP_TIMEOUT_S", 0.02)
+
+    async def scenario() -> None:
+        client = HubClient("ws://relay.invalid", "test-key", "pc-1", "Desk", actions=[])
+        frames: list[dict[str, Any]] = []
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def blocked_send(frame: dict[str, Any]) -> None:
+            frames.append(frame)
+            if frame["action"] == "stop":
+                try:
+                    await asyncio.Future()
+                finally:
+                    stopped.set()
+            else:
+                started.set()
+
+        monkeypatch.setattr(client, "_send", blocked_send)
+        task = asyncio.create_task(client.call("phone-1", "task", timeout=0.02))
+        await started.wait()
+        if cancel:
+            task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=1)
+        if not done:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            pytest.fail("the stop send exceeded its cleanup deadline")
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(HubError) as exc:
+                await task
+            assert exc.value.code == "timeout"
+            assert "no answer from the device" in exc.value.message
+        assert stopped.is_set()
+        assert len(frames) == 2
+        assert frames[1]["args"] == {"call": frames[0]["id"]}
+        assert not client._pending
+
+    asyncio.run(scenario())
+
+
 def test_client_refuses_to_hammer_on_bad_key(relay: FakeRelay) -> None:
     async def scenario() -> None:
         client = HubClient(hub_url(relay.base_url), "wrong", "pc-1", "Desk", actions=["info"])
@@ -547,9 +824,14 @@ def hub_server(
     async def fake_models(self: CloudClient) -> list[dict[str, Any]]:
         return [{"id": "qwen3.8-27b"}, {"id": "other"}]
 
+    def fake_notify(text: str, title: str = "nanoMuse") -> dict[str, Any]:
+        assert text and title
+        return {"ok": True, "shown": True}
+
     monkeypatch.setattr(CloudClient, "request_code", fake_request_code)
     monkeypatch.setattr(CloudClient, "verify", fake_verify)
     monkeypatch.setattr(CloudClient, "models", fake_models)
+    monkeypatch.setattr("nanomuse.hub.actions.notify", fake_notify)
     service = MuseService(settings, llm=llm)
     app = create_app(settings, service)
     with TestClient(app) as client:
@@ -586,8 +868,15 @@ def test_sign_in_joins_hub_and_lists_devices(hub_server) -> None:
     hub = wait_for(lambda: (h := client.get("/api/hub").json())["state"] == "connected" and h)
     assert relay.hello["device"]["name"] == "Desk"
     assert relay.hello["device"]["kind"] == "computer"
+    assert relay.hello["device"]["id"] == service.hub.device_id
     assert (
         "task" in relay.hello["device"]["actions"] and "shell" in relay.hello["device"]["actions"]
+    )
+    # the ids the model runs under (relay 0.28): plain ids, never the URL or the key
+    provider, model = service.hub.llm_ids()
+    assert relay.hello["device"]["llm"] == {"provider": provider, "model": model}
+    assert model == service.settings.llm.model and "http" not in json.dumps(
+        relay.hello["device"]["llm"]
     )
     names = {d["name"]: d for d in hub["devices"]}
     assert names["Pixel"]["online"] is True and names["Desk"]["this"] is True
@@ -609,6 +898,126 @@ def test_sign_in_joins_hub_and_lists_devices(hub_server) -> None:
     assert client.get("/api/hub").json()["state"] == "off"
     client.post("/api/cloud/sign-out")
     assert client.get("/api/cloud").json()["signed_in"] is False
+
+
+def test_hosted_runtime_reloads_saved_relay_model_after_seeding_key(
+    settings: Settings, relay: FakeRelay, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings.cloud.base_url = relay.base_url
+    settings.llm.provider = "openai"
+    settings.llm.tool_mode = "native"
+    settings.llm.base_url = relay.base_url + "/v1"
+    settings.llm.api_key = "{{vault:NANOMUSE_CLOUD_KEY}}"
+    monkeypatch.setenv("NANOMUSE_CLOUD_KEY", "test-key")
+
+    service = MuseService(settings)
+    original = service.app.llm
+    with TestClient(create_app(settings, service)):
+        assert service.app.llm is not original
+        assert service.app.llm.client.api_key == "test-key"
+
+
+@pytest.mark.parametrize("trailing_slash", [False, True])
+def test_hosted_saved_model_uses_the_current_key_on_its_first_request_after_restart(
+    settings: Settings,
+    relay: FakeRelay,
+    monkeypatch: pytest.MonkeyPatch,
+    trailing_slash: bool,
+) -> None:
+    settings.cloud.base_url = relay.base_url
+    saved_llm = {
+        "provider": "openai",
+        "model": "saved-chat-model",
+        "tool_mode": "native",
+        "base_url": model_url(relay.base_url) + ("/" if trailing_slash else ""),
+        "api_key": "{{vault:NANOMUSE_CLOUD_KEY}}",
+        "stream": False,
+    }
+    save_app_settings(settings.data_dir, {"llm": saved_llm})
+    seen: list[str] = []
+    expected_key = ""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        authorization = request.headers.get("authorization", "")
+        seen.append(authorization)
+        if authorization != f"Bearer {expected_key}":
+            return httpx.Response(401, json={"error": {"message": "wrong account key"}})
+        assert request.url.path == "/v1/chat/completions"
+        assert json.loads(request.content)["model"] == "saved-chat-model"
+        return httpx.Response(
+            200,
+            json={
+                "id": "mock-chat",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "saved-chat-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Hello."},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(
+        "nanomuse.llm.openai_chat.proxied_http",
+        lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(answer)),
+    )
+    # Sign out after boot one, then sign in as a different account on the same saved
+    # profile. Boot three already has a vault key, which environment seeding must keep.
+    for index, (env_key, expected_key) in enumerate(
+        [("first-key", "first-key"), ("second-key", "second-key"), ("unused-key", "second-key")]
+    ):
+        monkeypatch.setenv("NANOMUSE_CLOUD_KEY", env_key)
+        boot_settings = settings.model_copy(deep=True)
+        apply_app_settings(boot_settings, load_app_settings(settings.data_dir))
+        service = MuseService(boot_settings)
+        original = service.app.llm
+        with TestClient(create_app(boot_settings, service)) as client:
+            response = client.portal.call(service.app.llm.ask, [Message.user("hello")])
+            assert response.content == "Hello."
+            assert seen[-1] == f"Bearer {expected_key}"
+            assert service.app.vault.get("NANOMUSE_CLOUD_KEY") == expected_key
+            assert (service.app.llm is original) is (index == 2)
+            if index != 2:
+                wait_for(original.client.is_closed)
+            else:
+                assert not original.client.is_closed()
+            assert service.threads["main"].agent.llm is service.app.llm
+            assert load_app_settings(settings.data_dir)["llm"] == saved_llm
+            if index == 0:
+                client.portal.call(service.hub._forget_key)
+                assert not service.hub.signed_in
+    assert seen == ["Bearer first-key", "Bearer second-key", "Bearer second-key"]
+
+
+@pytest.mark.parametrize("source", ["literal", "other_vault", "other_relay", "other_path"])
+def test_hosted_sign_in_does_not_reload_an_unrelated_model(
+    settings: Settings, relay: FakeRelay, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    settings.cloud.base_url = relay.base_url
+    settings.llm.provider = "openai"
+    settings.llm.tool_mode = "native"
+    settings.llm.base_url = model_url(relay.base_url)
+    settings.llm.api_key = "{{vault:NANOMUSE_CLOUD_KEY}}"
+    if source == "literal":
+        settings.llm.api_key = "personal-model-key"
+    elif source == "other_vault":
+        settings.llm.api_key = "{{vault:PERSONAL_MODEL_KEY}}"
+    elif source == "other_relay":
+        settings.llm.base_url = "https://other-relay.example/v1"
+    else:
+        settings.llm.base_url += "-other"
+    monkeypatch.setenv("NANOMUSE_CLOUD_KEY", "new-cloud-key")
+    service = MuseService(settings)
+    original = service.app.llm
+    original_key = original.client.api_key
+    with TestClient(create_app(settings, service)):
+        assert service.app.vault.get("NANOMUSE_CLOUD_KEY") == "new-cloud-key"
+        assert service.app.llm is original
+        assert service.app.llm.client.api_key == original_key
 
 
 def test_hosted_runtime_starts_signed_in_from_the_environment(
@@ -764,6 +1173,170 @@ def test_task_from_a_device_runs_in_a_visible_side_chat(hub_server) -> None:
     relay.call_runtime("task", {"text": "again", "conversation": "conv-1"}, "t2")
     assert relay.next_frame("result")["body"]["text"] == "Again"
     assert len([t for t in client.get("/api/threads").json() if t["title"] == "From Pixel"]) == 1
+    # The conversation id is local to its sending device. Another device using the same
+    # value gets a separate history, approvals and result lane.
+    tablet = {**PHONE, "id": "tablet-1", "name": "Tablet"}
+    llm.script.append(LLMResponse(content="Tablet answer"))
+    relay.send(
+        {
+            "type": "call",
+            "id": "t3",
+            "from": tablet,
+            "action": "task",
+            "args": {"text": "tablet task", "conversation": "conv-1"},
+        }
+    )
+    assert relay.next_frame("result")["body"]["text"] == "Tablet answer"
+    remote = [t for t in client.get("/api/threads").json() if t.get("remote_from")]
+    assert {(t["remote_from"]["device"], t["remote_from"]["conversation"]) for t in remote} == {
+        (PHONE["id"], "conv-1"),
+        ("tablet-1", "conv-1"),
+    }
+
+
+def test_phone_turn_owns_thread_until_answer_and_deduplicates(hub_server, monkeypatch) -> None:
+    from nanomuse.hub.turns import LiveTurn
+
+    client, service, llm, relay = hub_server
+    sign_in(client)
+    service.hub.data["cloud"]["account_id"] = "stale-account"
+
+    async def me(cloud):
+        assert cloud.api_key == "test-key"
+        return {"account": {"id": "verified-account"}}
+
+    monkeypatch.setattr(CloudClient, "me", me)
+    wait_for(lambda: client.get("/api/hub").json()["state"] == "connected")
+    begin, release = threading.Event(), threading.Event()
+    original = LiveTurn.event
+
+    async def hold_acceptance(self, body):
+        await original(self, body)
+        if body.get("stage") == "accepted":
+            begin.set()
+            await asyncio.to_thread(release.wait, 5)
+
+    monkeypatch.setattr(LiveTurn, "event", hold_acceptance)
+    args = {
+        "conversation": "6a6945cf-edac-4523-ac93-fdb4ceafeb26",
+        "turn_id": "3315babe-654f-4747-a420-e82c6b49d7b2",
+        "new_conversation": True,
+        "text": "phone message",
+    }
+    # A profile left behind by account A is now running under B's verified key.
+    from contextlib import closing
+
+    with closing(service.hub.turns._db()) as db, db:
+        db.execute(
+            "INSERT INTO received_turns VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                service.hub.cloud.base_url.rstrip("/"),
+                "stale-account",
+                PHONE["id"],
+                args["conversation"],
+                args["turn_id"],
+                "old-process",
+                "completed",
+                '{"text":"private A reply"}',
+                "old-request",
+            ),
+        )
+    relay.call_runtime("task.status", args, "old-account-read")
+    assert relay.next_frame("result")["body"] == {"state": "unknown"}
+    llm.script.append(LLMResponse(content="phone answer"))
+    relay.call_runtime("task", args, "first")
+    try:
+        assert begin.wait(3)
+        assert (
+            next(t.remote_from["account"] for t in service.threads.values() if t.remote_from)
+            == "verified-account"
+        )
+        tid = next(t.id for t in service.threads.values() if t.remote_from)
+        assert (
+            client.post(f"/api/threads/{tid}/send", json={"text": "local message"}).status_code
+            == 400
+        )
+        relay.call_runtime("task", args, "repeat")
+        assert relay.next_frame("result")["body"]["state"] == "accepted"
+    finally:
+        release.set()
+    expected = {"state": "completed", "text": "phone answer"}
+    assert relay.next_frame("result")["body"] == expected
+    relay.call_runtime("task.status", args, "read")
+    assert relay.next_frame("result")["body"] == expected
+    relay.call_runtime("task", args, "again")
+    assert relay.next_frame("result")["body"] == expected
+    assert len(llm.calls) == 1
+
+    def refused(_):
+        raise RuntimeError("fixture model rejected the request")
+
+    llm.script.append(refused)
+    args.update(turn_id="b332255c-4fb7-49d9-a097-8b11fd6e15a4", new_conversation=False)
+    relay.call_runtime("task", args, "failure")
+    result = relay.next_frame("result")["body"]
+    assert result["state"] == "failed" and result.get("error") and "text" not in result
+    relay.call_runtime("task.status", args, "read-failure")
+    assert relay.next_frame("result")["body"] == result
+
+
+@pytest.mark.parametrize("finish", ["stop", "timeout"])
+def test_old_task_forwarding_cannot_stop_a_successor(
+    hub_server, monkeypatch: pytest.MonkeyPatch, finish: str
+) -> None:
+    from nanomuse.hub.client import IncomingCall
+    from nanomuse.hub.service import HubService
+
+    client, service, llm, relay = hub_server
+    sign_in(client)
+    wait_for(lambda: client.get("/api/hub").json()["state"] == "connected")
+    service.settings.sentinel.mode = "auto"
+    blocked = threading.Event()
+    release = threading.Event()
+    forward = HubService._forward_event
+
+    async def delayed(
+        self: HubService, call: IncomingCall, ev: dict[str, Any], *, fresh: bool = True
+    ) -> None:
+        if call.id == "old" and not blocked.is_set():
+            blocked.set()
+            await asyncio.to_thread(release.wait)
+            if finish == "timeout":
+                # Expire the held forwarding path only after the successor has started.
+                raise TimeoutError
+        await forward(self, call, ev, fresh=fresh)
+
+    monkeypatch.setattr(HubService, "_forward_event", delayed)
+    llm.script.append(LLMResponse(content="Earlier answer"))
+    relay.call_runtime("task", {"text": "first", "conversation": "same"}, "old")
+    tid = ""
+    try:
+        assert blocked.wait(3)
+        tid = next(t.id for t in service.threads.values() if t.remote_from)
+        old_worker = service.threads[tid].worker
+        wait_for(lambda: old_worker is not None and old_worker.done())
+        llm.script.append(
+            LLMResponse(tool_calls=[tc("shell", command=py_cmd("import time; time.sleep(20)"))])
+        )
+        relay.call_runtime("task", {"text": "second", "conversation": "same"}, "new")
+        event = relay.next_frame("event")
+        assert event["id"] == "new" and event["body"]["stage"] == "tool"
+        assert "old" in service.hub._incoming and "new" in service.hub._incoming
+        assert service.threads[tid].worker is not old_worker
+        if finish == "stop":
+            relay.call_runtime("stop", {"call": "old"}, "late-stop")
+            result = relay.next_frame("result")
+            assert result["id"] == "late-stop" and result["body"] == {"stopped": False}
+        else:
+            release.set()
+            result = relay.next_frame("result")
+            assert result["id"] == "old" and result["error"] == "timeout"
+        assert service.threads[tid].busy
+        assert service.threads[tid].worker.cancelling() == 0
+    finally:
+        release.set()
+        if tid:
+            client.post(f"/api/threads/{tid}/stop")
 
 
 def test_a_stopped_task_fails_with_cancelled_and_only_for_its_asker(hub_server) -> None:
@@ -780,7 +1353,9 @@ def test_a_stopped_task_fails_with_cancelled_and_only_for_its_asker(hub_server) 
     relay.call_runtime("task", {"text": "first", "conversation": "conv-s"}, "t1")
     assert relay.next_frame("result")["body"]["text"] == "Earlier answer"
 
-    llm.script.append(LLMResponse(tool_calls=[tc("shell", command="sleep 20")]))
+    llm.script.append(
+        LLMResponse(tool_calls=[tc("shell", command=py_cmd("import time; time.sleep(20)"))])
+    )
     relay.call_runtime("task", {"text": "take a while", "conversation": "conv-s"}, "t2")
     assert relay.next_frame("event")["body"]["stage"] == "tool"
     # another device of the account cannot stop it, by call id or by conversation
@@ -800,6 +1375,10 @@ def test_a_stopped_task_fails_with_cancelled_and_only_for_its_asker(hub_server) 
     )
     assert relay.next_frame("result")["body"] == {"stopped": False}
     assert client.get("/api/state").json()["status"]["state"] != "idle"
+    # A late stop for an old call must not fall back to a newer run in that chat.
+    relay.call_runtime("stop", {"call": "t1", "conversation": "conv-s"}, "late-stop")
+    assert relay.next_frame("result")["body"] == {"stopped": False}
+    assert client.get("/api/state").json()["status"]["state"] != "idle"
     # the asker can
     relay.call_runtime("stop", {"call": "t2"}, "s1")
     results = {f["id"]: f for f in (relay.next_frame("result"), relay.next_frame("result"))}
@@ -807,7 +1386,9 @@ def test_a_stopped_task_fails_with_cancelled_and_only_for_its_asker(hub_server) 
     assert results["t2"]["ok"] is False and results["t2"]["error"] == "cancelled"
     wait_for(lambda: client.get("/api/state").json()["status"]["state"] == "idle")
     # the stop button here does the same for a task under way
-    llm.script.append(LLMResponse(tool_calls=[tc("shell", command="sleep 20")]))
+    llm.script.append(
+        LLMResponse(tool_calls=[tc("shell", command=py_cmd("import time; time.sleep(20)"))])
+    )
     relay.call_runtime("task", {"text": "once more", "conversation": "conv-s"}, "t3")
     assert relay.next_frame("event")["body"]["stage"] == "tool"
     side = [t for t in client.get("/api/threads").json() if t["title"] == "From Pixel"][0]
@@ -828,6 +1409,9 @@ def test_task_approval_is_relayed_and_answered_by_the_device(hub_server) -> None
         approval = relay.next_frame("event")
     body = approval["body"]
     assert body["device"] == "Desk" and "echo careful" in body["preview"] and body["approval_id"]
+    # what an answer remembered on the phone covers: the Sentinel's own key, not the preview
+    assert body["grant_key"] == "shell:echo"
+    assert body["grant_target"] == wire_grant_target("shell", "echo", {"command": "echo careful"})
     # the card is pending here too; the phone answers it over the hub
     pending = client.get("/api/state").json()["pending_approvals"]
     assert [p["id"] for p in pending] == [body["approval_id"]]
@@ -853,7 +1437,13 @@ def test_remote_control_off_refuses_everything_but_info(hub_server) -> None:
     relay.call_runtime("info", {}, "i1")
     res = relay.next_frame("result")
     assert res["ok"] is True and res["body"]["kind"] == "computer"
+    # seen, not operated: nothing a caller would need to drive the computer
+    assert res["body"]["actions"] == ["info"]
+    assert not {"user", "home", "cwd", "shell"} & set(res["body"])
     client.put("/api/hub", json={"remote_control": True})
+    relay.call_runtime("info", {}, "i2")
+    res = relay.next_frame("result")
+    assert res["body"]["user"] and "shell" in res["body"]["actions"]
     relay.call_runtime("shell", {"command": "echo hi"}, "s2")
     # with remote control on, the person at this computer still agrees first: a card here,
     # addressed to the phone, offering once / always for that device
@@ -914,15 +1504,50 @@ def test_ask_a_device_runs_the_text_there_and_shows_its_steps(hub_server) -> Non
     assert client.post("/api/hub/ask", json={"device": "toaster"}).status_code == 404
 
 
-def test_device_chat_relays_its_approval_card_back(hub_server) -> None:
+@pytest.mark.parametrize("finish", ["timeout", "cancel"])
+def test_device_chat_abandonment_stops_target_and_clears_working_state(
+    hub_server, monkeypatch: pytest.MonkeyPatch, finish: str
+) -> None:
+    client, service, _llm, relay = hub_server
+    if finish == "timeout":
+        monkeypatch.setattr("nanomuse.hub.service.REMOTE_TASK_TIMEOUT_S", 0.05)
+
+    def phone(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame["action"] == "task":
+            return _phone_default(frame)[:1]  # An unfinished tool, no final answer.
+        return _phone_default(frame)
+
+    relay.phone_handler = phone
+    sign_in(client)
+    wait_for(lambda: client.get("/api/hub").json()["state"] == "connected")
+    response = client.post("/api/hub/ask", json={"device": "Pixel", "text": "take a while"})
+    tid = response.json()["thread"]["id"]
+    original = relay.next_frame("call")
+    if finish == "cancel":
+        assert client.post(f"/api/threads/{tid}/stop").json() == {"ok": True}
+    stop = relay.next_frame("call")
+    assert stop["action"] == "stop" and stop["args"] == {"call": original["id"]}
+    wait_for(lambda: not service.threads[tid].busy)
+    events = client.get(f"/api/threads/{tid}/events").json()["events"]
+    assert not any(event["type"] == "assistant" for event in events)
+    assert all(event["status"] == "error" for event in events if event["type"] == "tool")
+    assert not relay.drain("call")
+
+
+@pytest.mark.parametrize("unattended", [False, True])
+def test_device_chat_relays_its_approval_card_back(hub_server, unattended) -> None:
     client, service, _llm, relay = hub_server
     sign_in(client)
     wait_for(lambda: client.get("/api/hub").json()["state"] == "connected")
+    if unattended:
+        client.put("/api/settings", json={"sentinel_mode": "unattended"}).raise_for_status()
     approved: list[dict[str, Any]] = []
+    approved_task: list[str] = []
 
     def phone(frame: dict[str, Any]) -> list[dict[str, Any]]:
         cid, action = frame["id"], frame.get("action")
         if action == "task":
+            approved_task.append(cid)
             return [
                 {
                     "type": "event",
@@ -946,16 +1571,22 @@ def test_device_chat_relays_its_approval_card_back(hub_server) -> None:
                     "type": "result",
                     "id": approved_task[0],
                     "ok": True,
-                    "body": {"text": "Deleted."},
+                    "body": {"text": "Deleted." if frame["args"]["allow"] else "Stopped."},
                 },
             ]
         return _phone_default(frame)
 
-    approved_task: list[str] = []
     relay.phone_handler = phone
     r = client.post("/api/hub/ask", json={"device": "Pixel", "text": "delete the draft"})
     thread = r.json()["thread"]
-    approved_task.append(relay.next_frame("call")["id"])
+    if unattended:
+        wait_for(lambda: approved)
+        assert approved == [{"approval_id": "ap-phone-1", "allow": False}]
+        wait_for(lambda: not service.threads[thread["id"]].busy)
+        events = client.get(f"/api/threads/{thread['id']}/events").json()["events"]
+        assert not any(e["type"] == "approval" for e in events)
+        assert [e["text"] for e in events if e["type"] == "assistant"] == ["Stopped."]
+        return
     card = wait_for(
         lambda: [
             e
@@ -1065,7 +1696,13 @@ def test_coding_actions_are_served_to_other_devices(
     home = tmp_path / "home"
     ws = tmp_path / "ws"
     ws.mkdir()
-    slug = str(ws).strip("/").replace("/", "-")
+    # the directory Cursor names a workspace: separators become hyphens and, on Windows,
+    # the drive loses its colon (_slug_to_path reads both shapes back)
+    slug = (
+        str(ws).replace(":", "").replace("\\", "-")
+        if sys.platform == "win32"
+        else str(ws).strip("/").replace("/", "-")
+    )
     path = home / ".cursor" / "projects" / slug / "agent-transcripts" / "s1" / "s1.jsonl"
     path.parent.mkdir(parents=True)
     path.write_text(
@@ -1415,6 +2052,10 @@ def test_connections_travel_by_name_only(hub_server, monkeypatch: pytest.MonkeyP
     service.settings.mcp.servers = [
         MCPServerSettings(name="notes", url="https://mcp.example.net/sse?key=SECRET-123"),
         MCPServerSettings(name="local-files", command="python", args=["-m", "files"]),
+        # a key in the user info or the fragment stays here too
+        MCPServerSettings(
+            name="cal", url="https://u:SECRET-456@cal.example.net:8443/mcp#SECRET-789"
+        ),
     ]
     assert client.get("/api/connections").json()["shared"] == []  # not signed in
     sign_in(client)
@@ -1426,8 +2067,9 @@ def test_connections_travel_by_name_only(hub_server, monkeypatch: pytest.MonkeyP
     client.put("/api/settings", json={"profile": {"name": "Nova II"}})
     wait_for(lambda: puts)
     mine = puts[0]["connectors"]
-    assert [c["id"] for c in mine] == ["notes"]
+    assert [c["id"] for c in mine] == ["notes", "cal"]
     assert mine[0]["url"] == "https://mcp.example.net/sse" and mine[0]["auth"] == "key"
+    assert mine[1]["url"] == "https://cal.example.net:8443/mcp" and mine[1]["auth"] == "key"
     assert mine[0]["device_id"] == service.hub.device_id and mine[0]["device"]
     assert "SECRET" not in json.dumps(puts[0])
     # the relay's word that another device connected something: pulled, and the one this
@@ -1448,7 +2090,22 @@ def test_connections_travel_by_name_only(hub_server, monkeypatch: pytest.MonkeyP
     }
     assert client.delete("/api/connections/mcp/notes").status_code == 200
     wait_for(lambda: len(puts) == 2)
-    assert puts[1]["connectors"] == []
+    assert [c["id"] for c in puts[1]["connectors"]] == ["cal"]
     client.post("/api/cloud/sign-out")
     assert service.hub.profile.shared_connectors == []
     assert client.get("/api/connections").json()["shared"] == []
+
+
+def test_hello_names_the_model_only_when_the_ids_are_plain() -> None:
+    """`device.llm` is two ids; a URL, a key or a space is not one, and then nothing is sent."""
+    from nanomuse.hub.client import HubClient
+
+    def make(provider: str, model: str) -> HubClient:
+        return HubClient("wss://x", "nm_k", "d", "Desk", actions=[], llm=lambda: (provider, model))
+
+    assert make("cloud", "Qwen/Qwen3.6-27B-FP8").llm_ids() == ("cloud", "Qwen/Qwen3.6-27B-FP8")
+    assert make("openai", "gpt-5.6").llm_ids() == ("openai", "gpt-5.6")
+    assert make("https://api.example.com/v1", "m").llm_ids() is None
+    assert make("openai", "sk-abc def").llm_ids() is None
+    assert make("", "m").llm_ids() is None
+    assert HubClient("wss://x", "nm_k", "d", "Desk", actions=[]).llm_ids() is None

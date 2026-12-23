@@ -9,8 +9,10 @@
 //  pictures (`avatar/motion/<mood>.mp4`) and the face view plays whichever
 //  exists for the current mood, falling back to the still. Clips are made
 //  one after another (each takes a few minutes and costs the person per
-//  second) and only when a video model is set and the animation is on.
-//  Android: avatar/AvatarMotion.kt.
+//  second) and only when a video model is set and the animation is on. A clip
+//  drawn here goes to the account's other devices through the profile's `clips`
+//  (relay 0.29, NanoMuseProfileSync), and theirs land here, so a face is
+//  animated once per account, not once per device. Android: avatar/AvatarMotion.kt.
 //
 
 import Foundation
@@ -83,7 +85,7 @@ final class NanoMuseAvatarMotion: ObservableObject {
     }
 
     /// True when a video model is set and the person has not turned the animation off.
-    var enabled: Bool { NanoMuseMediaModels.animateAvatar && NanoMuseMediaModels.videoEndpoint() != nil }
+    var enabled: Bool { NanoMuseMediaModels.animateAvatar && NanoMuseMediaModels.videoEndpoint().map { $0.studioURL == nil } == true }
 
     /// A new face, or none: the old clips belonged to the old face.
     func clear() {
@@ -105,6 +107,12 @@ final class NanoMuseAvatarMotion: ObservableObject {
         if progress?.running == false { progress = nil }
     }
 
+    /// A clip another device drew arrived as a file (NanoMuseProfileSync): the players rebuild.
+    func clipLanded() {
+        clipVersion += 1
+        rescan()
+    }
+
     /// After a face was adopted or arrived from the profile: the clips, in the background, when enabled.
     func animateIfEnabled() {
         guard enabled else { return }
@@ -115,7 +123,7 @@ final class NanoMuseAvatarMotion: ObservableObject {
     /// custom face or a video model. Returns when the run is over; partial sets are fine.
     @discardableResult
     func animateAll(force: Bool = false) async -> Bool {
-        guard let ep = NanoMuseMediaModels.videoEndpoint() else { return false }
+        guard let ep = NanoMuseMediaModels.videoEndpoint(), ep.studioURL == nil else { return false }
         let store = NanoMuseFaceStore.shared
         guard store.hasCustomFace else { return false }
         if progress?.running == true { return false }
@@ -146,6 +154,8 @@ final class NanoMuseAvatarMotion: ObservableObject {
                     try bytes.write(to: Self.clipFile(mood), options: .atomic)
                     clipVersion += 1
                     rescan()
+                    // the account's other devices get the clip instead of drawing their own (relay 0.29)
+                    NanoMuseProfileSync.shared.shareClip(mood, bytes: bytes)
                 } catch is CancellationError {
                     break
                 } catch {

@@ -238,6 +238,10 @@ class MinisApp : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        // nanoMuse: session protection is device-local and ready before navigation.
+        io.github.nanomuse.guard.SessionAccess.initialize(this)
+        // nanoMuse: initialize access policy before the first Activity or incoming share.
+        io.github.nanomuse.guard.AppAccess.initialize(this)
 
         // T287-followup: ACRA spawns a separate reporter process named
         // "<package>:acra" (declared by the library's manifest) to send
@@ -420,6 +424,8 @@ class MinisApp : Application(), ImageLoaderFactory {
                     "The database file is left completely untouched — upgrading restores everything."
             )
         }
+        // nanoMuse: recover before repositories expose partially restored data.
+        io.github.nanomuse.backup.AndroidRestoreRecovery.recover(this)
         database = AppDatabase.getInstance(this)
         chatRepository = ChatRepository(database.chatDao())
         providerRepository = ProviderRepository(this)
@@ -555,6 +561,8 @@ class MinisApp : Application(), ImageLoaderFactory {
         NativeOffloadServer.register("nanomuse-hands", io.github.nanomuse.hands.HandsOffloadHandler(this))
         // nanoMuse: nanomuse-pc — the phone drives the user's other devices (shell, files, browser, screen, tasks).
         NativeOffloadServer.register("nanomuse-pc", io.github.nanomuse.reach.ReachOffloadHandler(this))
+        // nanoMuse: nanomuse-backup — a backup with the page's saved choices, so a scheduled task can run one (#560).
+        NativeOffloadServer.register("nanomuse-backup", io.github.nanomuse.backup.BackupOffloadHandler(this))
         // nanoMuse: join the hub, so the user's other devices can reach this phone and it can reach them.
         io.github.nanomuse.hub.Hub.autoStart(this)
         // T-config: minis-config — agent-facing settings management
@@ -658,10 +666,16 @@ class MinisApp : Application(), ImageLoaderFactory {
         }
         // nanoMuse: remembered approvals + the approval gate's background notification.
         io.github.nanomuse.guard.Grants.init(this)
+        io.github.nanomuse.guard.SafetyLevels.init(this) // nanoMuse: local approval level
+        io.github.nanomuse.guard.DeclineNotes.init(this) // nanoMuse: private reasons entered on approval cards
         io.github.nanomuse.feed.FeedFlow.init(this) // nanoMuse
         io.github.nanomuse.chat.RoutineWakes.init(this) // nanoMuse: which chat rows a routine sent
+        io.github.nanomuse.cloud.ClientEvents.init(this) // nanoMuse: what happened around a turn, as codes, to the account's record
         io.github.nanomuse.avatar.AvatarStore.init(this) // nanoMuse: the user's own face, if any
         io.github.nanomuse.cloud.ProfileSync.init(this) // nanoMuse: the name and face the account's devices share
+        io.github.nanomuse.cloud.GeminiSignIn.init(this) // nanoMuse: secret-free Gemini OAuth credential gate
+        io.github.nanomuse.sync.DocsSync.init(this) // nanoMuse: living Markdown docs (SOUL/USER/MEMORY) shared across devices
+        io.github.nanomuse.sync.ProviderSync.init(this) // nanoMuse: own-key API providers shared across devices
         io.github.nanomuse.account.AccountData.init(this) // nanoMuse: whose chat is whose (contract C12)
         io.github.nanomuse.sync.ConversationSync.init(this) // nanoMuse: the conversations, the same on every device
         io.github.nanomuse.avatar.AvatarStudio.init(this) // nanoMuse: the feed's files and its built-in routine
@@ -713,7 +727,10 @@ class MinisApp : Application(), ImageLoaderFactory {
                 // Activity that resumes. One-shot — clears the pending
                 // list internally so config-change re-resumes don't
                 // re-prompt. Safe no-op when nothing is pending.
-                com.openminis.app.crash.CrashFrequencyDetector.maybeShowOnActivity(activity)
+                // nanoMuse: normal-start diagnostics wait for the same app access gate as safe mode.
+                io.github.nanomuse.guard.NativeAccess.afterUnlock(activity) {
+                    com.openminis.app.crash.CrashFrequencyDetector.maybeShowOnActivity(activity)
+                }
                 // T219-1: re-probe mounted-folder writability on every
                 // foreground resume so OS permission revocations (user
                 // toggled "Allow access" off in system Files, removable

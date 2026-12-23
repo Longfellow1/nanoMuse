@@ -249,3 +249,24 @@ test('the wire, not a refusal: a deadline passed is a timeout, a connection that
   assert.equal(transportFailure(undefined), undefined)
   assert.equal(transportFailure('fetch failed'), undefined)
 })
+
+test('an invalid output budget is distinct from a full conversation and transport failure', () => {
+  for (const code of ['PI_AI_ERROR', 'INVALID_REQUEST', undefined]) {
+    assert.equal(providerFailureKind(code, 'parameter check failed, max_completion_tokens range is [1, 65536]'), 'output_limit')
+    assert.equal(providerFailureKind(code, 'max_tokens must be between 1 and 65536'), 'output_limit')
+    assert.equal(providerFailureKind(code, 'max_output_tokens is too large'), 'output_limit')
+  }
+  assert.equal(providerFailureKind('INVALID_REQUEST', 'The maximum context length is 128000 tokens; messages and max_tokens exceed it.'), 'too_large')
+  assert.equal(providerFailureKind('PI_AI_ERROR', 'Unsupported max_tokens parameter'), 'other')
+})
+
+test('inline SSE upstream_busy without HTTP status is classified as retryable busy with bounded retry_after', () => {
+  const inline = JSON.stringify({ error: { message: 'The model provider is busy; try again in a moment', type: 'upstream', code: 'upstream_busy', retry_after: 120 } })
+  const parsed = parseRelayFailure(inline, 'PI_AI_ERROR')
+  assert.equal(parsed?.kind, 'busy')
+  assert.equal(parsed?.code, 'upstream_busy')
+  assert.equal(parsed?.retryAfterMs, 30_000)
+  const out = relayFailure({ message: 'The model provider is busy; try again in a moment', code: 'PI_AI_ERROR' })
+  assert.equal(out?.failure.code, 'nanomuse/busy')
+  assert.equal(providerFailureKind('PI_AI_ERROR', 'The model provider is busy; try again in a moment'), 'busy')
+})

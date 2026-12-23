@@ -15,13 +15,16 @@ Every tool declares a static `risk`:
 
 | Level | Meaning | Examples |
 |---|---|---|
-| `safe` | reversible, local | `files` (inside the workspace), `web_search`, `remember`, `goals`, `reminders` and `triggers` (list, cancel, bookkeeping), `contacts`, `skills` (list, use), `phone_screen` |
-| `moderate` | reaches outside or changes state | `web_fetch`, `python_execute`, `read_emails`, `browser`, `forget`, `phone_act`, `goals`, `reminders` and `triggers` (create: standing work the model takes up later on its own, so `strict` mode asks before it is set up) |
+| `safe` | reversible, local | `files` (inside the workspace), `goals`, `reminders` and `triggers` (list, get, the step-by-step bookkeeping of a goal's plan), `contacts` (search, get, list), `skills` (list, use), `phone_screen`, `computer_screen` |
+| `moderate` | reaches outside or changes state | `web_fetch`, `web_search` (the query goes to the search service), `python_execute`, `read_emails`, `browser`, `remember` and `forget` (what is remembered shapes every later turn), `contacts` (add, remove), `phone_act`, `goals`, `reminders` and `triggers` (create: standing work the model takes up later on its own, so `strict` mode asks before it is set up; cancel, and a goal's `set_status` and `update`: the standing work changes or stops) |
 | `sensitive` | hard to undo or externally visible | `shell`, `send_email`, `skills` (save, remove; a skill is standing instructions the model will follow later, so writing one always asks) |
 
 A tool can raise the level for a particular call in `assess()`: `shell` attaches a warning on patterns such as `rm -rf`, `sudo`, `curl | sh`; `python_execute` is `moderate` for plain computation and files in the workspace (inside a working sandbox; without one, on macOS, Windows or a Linux box without bubblewrap, every script is `sensitive`, since the static check is then the only wall) and `sensitive` with the reason on the card when the code reaches the network, starts other programs, reads environment variables, deletes files or touches paths outside the workspace; `web_fetch` refuses private and loopback addresses outright, on every redirect hop; `phone_act` is `sensitive` with a warning when the `label` of a tap (the operator's words for what is under the finger) contains 确认支付, 转账, 提交订单, 发送, 删除 or another of `[gui] sensitive_words`, or when a step types and submits at once; a tap with no label carries a warning of its own ([gui.md](gui.md)). Tools also declare `reads_private_data` (taints the conversation) and `egress` with an optional `egress_target` (the host a call sends data to; unknown for `shell` and `python_execute`; the app's id for the phone), used by taint tracking.
 
 Subprocesses started by `shell` and `python_execute` get a scrubbed environment: variables whose names look like credentials (`*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSW*`, `*CREDENTIAL*`, `*AUTH*`, `*COOKIE*`, `*SESSION*`), everything under `NANOMUSE_`, `AWS_`, `AZURE_`, `GOOGLE_`, `GH_`, `GITHUB_`, `NPM_`, plus `SSH_AUTH_SOCK`, are removed before the child starts, so code the model wrote cannot read the model's own API key or the vault key out of `os.environ`. Neither tool takes `{{vault:NAME}}` placeholders: a command that carries one is refused with the reason instead of running with the literal text; the vault's values reach only the connectors configured with them. The coding CLIs (`coding_tool`: Codex, Claude Code, Cursor) get the same scrubbed environment plus their own account variables (`OPENAI_*`/`CODEX_*`, `ANTHROPIC_*`/`CLAUDE_*` with the cloud credentials when `CLAUDE_CODE_USE_BEDROCK`/`_VERTEX` says so, `CURSOR_*`), nothing else of the runtime's.
+
+The recursive deletion warning recognizes combined flags such as `rm -rf` and separate flags such as `rm -r -f` or `rm --recursive --force`. A flag in a later command, a different long option or a filename after `--` does not complete that combination. Before checking dangerous patterns, the scan joins backslash-newline continuations, including those splitting a command name or an option. The command shown for approval and sent to the shell stays unchanged. These checks identify common command patterns, not every possible shell program; quoted literal text can also trigger a warning.
+Directory removal through `Path(...).rmdir()` carries the same deletion warning as `Path(...).unlink()` and `os.rmdir()`. Inside a working sandbox, this raises the Python call to `sensitive`; a standing grant does not bypass the warning. The Python scan also checks comma-separated and `from` imports, deletion through a variable such as `path.unlink()`, and workspace-prefixed absolute paths containing `..`. It recognizes common syntax; static checks do not replace the operating-system sandbox.
 
 ## The sandbox
 
@@ -32,11 +35,11 @@ Meta Muse gives each user's agent a VM of its own. nanoMuse runs on your machine
 - there is **no network** unless the call was assessed as needing it: a `shell` command that runs a network program (`curl`, `wget`, `pip`, `git`, `ssh`, `npm`, `docker` …) or contains a URL or hostname, or says `network=true`; a `python_execute` script that imports a network module (`requests`, `httpx`, `socket`, `urllib` …) or starts other programs. Everything else runs with only the loopback interface. A command that fails for want of the network gets a note in its result saying so, and the model can run it again with `network=true`, which is then an egress call and goes through the same review as any other;
 - the process tree, IPC, UTS and cgroup namespaces are separate; `HOME` and `TMPDIR` point into the private `/tmp`; `NANOMUSE_SANDBOX=bwrap` is set so a script can tell.
 
-This changes what *egress* means for `shell`: without a sandbox every shell command is treated as one that may reach the network (and after private data has been read, asks); with one, only commands that have the network are. A boxed `ls` after reading mail cannot send anything anywhere, so it does not ask on that ground; it is still `sensitive` and still asks in `ask` mode, as every shell command does.
+This changes what *egress* means for `shell` and `python_execute`: without a sandbox, or when the sandbox cannot isolate the network, every call is treated as one that may reach the network. After private data has been read, it asks even in `auto` mode or with `always_allow_tools`, and unknown-destination code cannot receive a lasting grant. With working network isolation, only calls that are given network access count as egress. A boxed `ls` after reading mail cannot send anything anywhere, so it does not ask on that ground; it is still `sensitive` and still asks in `ask` mode, as every shell command does.
 
 `[sandbox] mode` is `auto` (the default: use bubblewrap when it is installed and can create a namespace here), `bwrap` (insist: `nanomuse doctor` fails and the log says why when it cannot) or `off`. Where it does not work, on macOS, Windows and most Docker containers (the default seccomp profile blocks unprivileged user namespaces, which is fine: the container is the box), commands run as before, with the scrubbed environment and the workspace as working directory, and *Settings → Safety* says so. `nanomuse doctor` prints the sandbox line; the settings API has it under `sandbox`.
 
-**Ubuntu 24.04 and its derivatives** restrict unprivileged user namespaces with AppArmor: `kernel.apparmor_restrict_unprivileged_userns=1` leaves a namespace made by a program with no AppArmor profile of its own without capabilities. Depending on the machine, bubblewrap then fails outright (`bwrap: setting up uid map: Permission denied`) or makes the box but cannot set up its network namespace (`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`). In the second case nanoMuse keeps the box for the file system and gives up on the network: the status line says *the network is not blocked*, and `shell` commands are judged as they are without a box: every one may reach out. In both cases the fix is the stock profile for `/usr/bin/bwrap`, which Ubuntu 25.04 ships in `apparmor` and 24.04 has in `apparmor-profiles` (it was pulled from the default set after a Flatpak regression):
+**Ubuntu 24.04 and its derivatives** restrict unprivileged user namespaces with AppArmor: `kernel.apparmor_restrict_unprivileged_userns=1` leaves a namespace made by a program with no AppArmor profile of its own without capabilities. Depending on the machine, bubblewrap then fails outright (`bwrap: setting up uid map: Permission denied`) or makes the box but cannot set up its network namespace (`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`). In the second case nanoMuse keeps the box for the file system and gives up on the network: the status line says *the network is not blocked*, and `shell` and `python_execute` calls are judged as they are without network isolation: every one may reach out. In both cases the fix is the stock profile for `/usr/bin/bwrap`, which Ubuntu 25.04 ships in `apparmor` and 24.04 has in `apparmor-profiles` (it was pulled from the default set after a Flatpak regression):
 
 ```bash
 sudo apt install apparmor-profiles
@@ -60,13 +63,64 @@ For each call, the first of steps 1 to 4 that matches sets the decision; steps 5
 | `ask` (default) | allow | allow | ask |
 | `strict` | allow | ask | ask |
 | `auto` | allow | allow | allow |
+| `unattended_local` | allow | allow | skip routine approval for a locally requested task |
+| `unattended` (previous setting) | allow | allow | stop if a new approval is needed |
 
 5. **Taint**: the conversation is tainted **and** the call has egress to a host not in `egress_allowlist` (or to an unknown destination) → ask, whatever steps 1–4 said (the mode, `always_allow_tools`, `always_ask_tools` or a rule). The approval card shows the destination when it is known.
 6. **Warnings**: a call that carries a warning (`rm -rf`, `sudo`, `curl | sh`, code that reads the environment or deletes files) is never waved through by the mode or by `always_allow_tools`; it asks. Only an explicit `allow` rule can override this.
 
+An identical sensitive call that already succeeded in this conversation carries a warning.
+It asks even in `auto` mode, and a standing grant cannot cover it. An explicit `allow`
+rule can still override the warning. The check lasts while the runtime holds the conversation.
+Concurrent identical sensitive calls wait for the first execution to finish before this
+check runs. Cancellation after execution starts leaves an unknown outcome, so a retry
+also asks rather than assuming the action did not happen. A reported failure does not
+count as a successful action; this is an approval safeguard, not an exactly-once guarantee.
+Repeated-call fingerprints and cancelled outcomes are held in memory and reset when the
+runtime restarts. Saved successful-result markers can rebuild the model's action note
+after loading a conversation, but do not restore these approval fingerprints.
+
 `auto` still honours `deny_tools`, deny rules, step 5 and step 6. The taint rule holds in every mode: once a conversation has read mail, a calendar, contacts or another private source, a call that would send data to a host outside `egress_allowlist` asks, and `auto` does not turn that question into an allow. It is what `nanomuse daemon`, `--auto` and the app's "Hands-off" setting use, and background goal passes too, which is why a dangerous command or a tainted send in an unattended run turns into a card in the Feed instead of just running. `nanomuse daemon` has nobody at the keyboard: a step that still asks there is declined with a note, and the model goes on with what it can.
 
+### Unattended mode
+
+In the web app, open **Settings → Safety · Sentinel** and choose **Unattended**.
+Tasks started here can use tools and interact with an application for the first
+time without a routine approval card. Screen input needs a verified application
+window. Protected steps, such as writing outside the workspace, sending private
+data to an unapproved destination or changing a saved skill, still need explicit
+permission and stop with a reason in the chat. Device and background tasks use
+their own authorization. Essential user cooperation, such as handing over the
+browser or screen for account sign-in, 2FA, or CAPTCHA, and questions for
+missing required information still reach you in a local chat; if you already
+provided non-payment login credentials upfront in that chat, the agent can use
+them directly without interrupting.
+
+If you enabled Unattended in an earlier build, select it again to enable
+first-use actions. Switching modes closes pending approval cards.
+
+## Bounded workspace write retries
+
+The Python runtime retries a failed `files.write` at most twice (after short pauses of
+200 ms and 500 ms) when its target is an ordinary file inside the workspace, or is still
+absent. Every attempt passes through Sentinel and the current task budget. The tool
+result and reply report the retry count and outcome. This does not add retries to the
+phones' native agent loops.
+
+Append operations, links in the target or its workspace parents, hardlinked files,
+special files, outward actions and sensitive calls are excluded. The target and parent
+directory identities and the target's file metadata must still match before a retry and
+after any approval wait. If a failed attempt created a previously absent file or changed
+an existing file, automatic retry stops. A denied call is never retried. These are filesystem
+checks, not isolation from another process changing the workspace during a write.
+
 ## Approvals
+
+When you decline an approval, you can add a short reason. The agent gets that
+reason with the failed step. With memory enabled, the runtime saves it under
+**Memory → Approval notes** and brings it back for a later matching request.
+You can remove it from Memory. The note supplies context to a future decision.
+Automatically skipped approvals create no notes.
 
 When the decision is *ask*, the UI (console, or an approval card in the app) shows the tool, the summarised call, what you asked for that led to it (the *purpose*), the exact arguments, the risk level and the reasons. You can deny, or allow with a scope:
 
@@ -83,7 +137,58 @@ An approval is a capability, not a mood. It is bound to a **grant key**: the too
 
 Everything you granted is listed under the avatar in the app (Permissions), each with its own revoke button; `DELETE /api/approvals/grants/{key}` and `DELETE /api/approvals` do the same from the API, and `nanomuse chat`'s `/forget-approvals` clears them in the console.
 
+Concurrent calls to the same tool in one conversation wait for the pending approval, then check policy and saved permissions again. Choosing a reusable scope avoids a second card for calls it covers; choosing *once* still asks for each call. Another conversation does not wait for that card, and approving the same tool there preserves both conversations' permissions. Warnings, different destinations and explicit denials still apply separately.
+
+Recurring reminders and triggers attached to a saved chat reuse that chat's permissions. Each standalone run still has its own conversation scope. Replacing a persisted permission with an until-restart permission removes the old disk record too, so it cannot return after restarting.
+
 In the app an unanswered card times out after `server.approval_timeout` seconds (default one hour) and counts as deny. The agent keeps accepting new messages while a card is waiting. Cards that were still pending when the server stopped are marked expired on restart; the run behind them is gone.
+
+## Optional model observations
+
+The Python runtime can ask a model to observe tool permission decisions. Open
+**Permissions → Model review (observe only)** in the web app, or set
+`[sentinel.review] mode = "observe"` in `config.toml`. The default is `off`.
+This setting is separate from Sentinel's `ask`, `strict` and `auto` policies.
+It applies to the Python runtime, not the phones' native permission gates or DSH's
+own approval system.
+
+An observation is an additional, isolated model request. Empty model settings reuse
+the active execution model, including a model selected for one turn. To use another
+model, configure `provider`, `model`, `base_url` and its optional `api_key` under
+`[sentinel.review]`, or use the form in Permissions. A model-only override can use
+the current provider's credentials. Changing provider or endpoint does not carry
+the previous endpoint's key to the new destination. Keys entered in the web app
+go into the vault; an empty key input keeps the saved key, and the explicit clear
+control removes it. A separate key in `config.toml` must name an explicit provider
+or address, so it cannot follow a chat model to a different endpoint. A failed
+settings save preserves the active endpoint and its original key.
+
+The reviewer receives a bounded task-purpose excerpt, risk flags and a snapshot
+of the actual tool arguments before vault substitution. Known credentials and
+common credential fields are redacted. It does not receive the full conversation,
+tool outputs, or additional file contents. Script dependencies and remote MCP
+implementations are not available to it. Missing or truncated context is marked;
+an `allow` suggestion with incomplete input becomes `ask`. Enabling observation
+shares this limited input with the selected provider and uses additional model
+calls. Redaction is not a guarantee that arbitrary task text contains no private
+information.
+
+Suggestions never grant permission, reject an operation, or answer an approval
+card. Reviews run in the background with a five-second timeout by default, a
+6,000-character input limit and a requested 1,024-token output budget. Some
+provider adapters, including ChatGPT sign-in, do not enforce that token budget;
+the review deadline and the accepted response limit of 256 characters still apply.
+At most four reviews
+run at once; excess work is recorded as skipped. Provider errors, timeouts and
+invalid responses are recorded without changing the normal decision.
+
+**Activity** and `audit.jsonl` show `sentinel_review` records with the suggestion,
+actual permission decision, decision source, model, status and a hash of the
+full call snapshot. Reported token usage is recorded when available. The hash
+identifies the reviewed arguments; it does not certify script dependencies or
+remote code. Raw reviewer reasoning, responses and provider errors are not
+stored in these records. This first mode gathers evidence for evaluating a
+reviewer; it does not offer automatic model approval.
 
 ## Taint tracking
 

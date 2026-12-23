@@ -22,7 +22,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.Job // nanoMuse: bind the socket to this request's producer.
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.collect
@@ -50,6 +52,7 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 import com.openminis.app.provider.failOnSilentEmptyCompletion
+import io.github.nanomuse.chat.failOnIncompleteCompletion // nanoMuse: a partial EOF must enter bounded retry.
 
 class OpenAIProvider private constructor(
     private val apiKey: String?,
@@ -173,12 +176,12 @@ class OpenAIProvider private constructor(
 
     companion object {
         /**
-         * [T-android-thinking-level-arch] Codex OAuth client version advertised
-         * in the Version / User-Agent headers. Bumped 0.142.3 → 0.144.1 to
-         * match the CLIProxyAPI/sub2api upstream (fixes a gpt-5.6-luna 404 seen
-         * on the older client). Shared constant so future bumps touch one place.
+         * nanoMuse: Keep Codex OAuth response requests and model discovery on
+         * the same compatibility version. A stale 0.144.1 response-client
+         * identifier could be rejected even when a newer model catalogue
+         * advertised the model as available.
          */
-        private const val CODEX_CLIENT_VERSION = "0.144.1"
+        internal const val CODEX_CLIENT_VERSION = "0.171.0"
 
         /**
          * [T-android-stale-conn-retry-hang] Streaming time-to-first-byte
@@ -398,7 +401,8 @@ class OpenAIProvider private constructor(
      * Only meaningful on the Codex OAuth path; everything else (the GPT-5.x
      * Codex models and their existing OAuth flow) is untouched by this gate.
      */
-    private val isCodexImageModel: Boolean get() = isOAuth && model.id == "gpt-image-2"
+    // nanoMuse: the OAuth catalogue and routing share the supported image-tool IDs.
+    internal val isCodexImageModel: Boolean get() = isOAuth && OpenAIModelsApi.codexImageModels.any { it.id == model.id }
 
     private suspend fun getToken(): String {
         oauthTokenProvider?.let { return it() }
@@ -637,7 +641,7 @@ class OpenAIProvider private constructor(
         thinkingLevel: ThinkingLevel,
     ): Flow<LLMStreamChunk> = rawStreamMessage(
         messages, systemPrompt, maxTokens, temperature, imageParts, tools, thinkingLevel,
-    ).failOnSilentEmptyCompletion(name)
+    ).failOnSilentEmptyCompletion(name).failOnIncompleteCompletion() // nanoMuse: include partial stream drops.
 
     private fun rawStreamMessage(
         messages: List<LLMMessage>,
@@ -667,7 +671,7 @@ class OpenAIProvider private constructor(
             // normal Responses tool shape.
             com.openminis.app.logging.AppLogger.info(
                 "OpenAIProvider",
-                "[ModelUseRoute] gpt-image-2 → route=codex-backend " +
+                "[ModelUseRoute] ${model.id} → route=codex-backend " +
                     "url=chatgpt.com/backend-api/codex/responses isOAuth=$isOAuth " +
                     "hasAccountId=${codexAccountId != null}",
             )
@@ -706,8 +710,8 @@ class OpenAIProvider private constructor(
                 memBefore, serStartNs, failure = null,
             )
         }
-        // nanoMuse: OpenCode Go wants one stable id per conversation (io.github.nanomuse.net.OpenCodeSession)
-        val request = buildRequest(bodyStr, if (io.github.nanomuse.net.OpenCodeSession.wants(basePath)) derivePromptCacheKey(messages) else null)
+        // nanoMuse: OpenCode Go wants one stable id per conversation (io.github.nanomuse.net.OpenCodeSession); the relay's record takes the same id and, with it, where the call sits (io.github.nanomuse.cloud.CloudHeaders)
+        val request = buildRequest(bodyStr, if (io.github.nanomuse.net.OpenCodeSession.wants(basePath) || io.github.nanomuse.cloud.CloudHeaders.isCloud(extraHeaders)) derivePromptCacheKey(messages) else null, messages)
         val headerMap = mutableMapOf<String, String>()
         for (name in request.headers.names()) {
             headerMap[name] = request.headers[name] ?: ""
@@ -747,6 +751,13 @@ class OpenAIProvider private constructor(
         // (b) evict THIS ONE connection on timeout.
         val watchState = CallWatchState()
         val call = client.newCall(request.newBuilder().tag(CallWatchState::class.java, watchState).build())
+        // nanoMuse: a blocked execute()/readLine() cannot reach an awaitClose at the end of the
+        // stream. A child Job with no work completes as soon as its producer is cancelled.
+        val transport = Job(coroutineContext.job)
+        transport.invokeOnCompletion { cause -> if (cause != null) call.cancel() }
+        channel.invokeOnClose { cause ->
+            if (cause == null) transport.complete() else transport.cancel()
+        }
         // [T-android-stale-conn-retry-hang] Time-to-first-byte watchdog. A
         // request written into a dead pooled h2 tunnel (local proxy socket
         // survives a network flap) produces NO further events — no headers,
@@ -805,12 +816,13 @@ class OpenAIProvider private constructor(
         val response = try {
             call.execute()
         } catch (e: IOException) {
+            coroutineContext.ensureActive() // nanoMuse: a cancelled decision must not be retried as a network error.
             if (ttfbTimedOut.get()) {
                 throw LLMError.TransientError(
                     "no response from server (${STREAM_TTFB_TIMEOUT_MS / 1000}s TTFB) — check network/proxy",
                 )
             }
-            throw e
+            throw LLMError.NetworkError(e)
         } finally {
             headersArrived.set(true)
             ttfbWatchdog.cancel()
@@ -827,8 +839,10 @@ class OpenAIProvider private constructor(
                     "headerKeys=${rh.names()} openAiHeaders=${openAiHdrs.associateWith { rh[it] ?: "" }}"
             )
         }
+        io.github.nanomuse.cloud.CloudHeaders.noteResponse(response) // nanoMuse: the id the relay gave the turn, for the events about it
         if (!response.isSuccessful) {
             val errorBody = response.body?.string() ?: ""
+            val retryAfterHeader = response.header("Retry-After")
             // T321: full error body — debug-only, but kept unconditional here
             // since non-2xx is rare and the body is critical for diagnosis.
             com.openminis.app.logging.AppLogger.error(
@@ -852,7 +866,7 @@ class OpenAIProvider private constructor(
                     )
                 )
             }
-            throw mapHttpError(response.code, errorBody)
+            throw mapHttpError(response.code, errorBody, retryAfterHeader)
         }
         if (com.openminis.app.BuildConfig.DEBUG) {
             com.openminis.app.debug.LLMRequestLog.add(
@@ -887,10 +901,6 @@ class OpenAIProvider private constructor(
                 response.close()
             }
             channel.close()
-            awaitClose {
-                try { call.cancel() } catch (_: Exception) {}
-                try { response.close() } catch (_: Exception) {}
-            }
             return@callbackFlow
         }
 
@@ -1273,14 +1283,14 @@ class OpenAIProvider private constructor(
                     }
                 } else {
                     // Chat Completions API SSE parsing
-                    // Check for inline error (OpenRouter sends error inside SSE with empty choices)
+                    // Check for inline error (OpenRouter / nanoMuse Cloud sends error inside SSE with empty choices)
                     val inlineError = event.optJSONObject("error")
                     if (inlineError != null) {
-                        val code = inlineError.optInt("code", 0)
-                        val msg = inlineError.optString("message", "Unknown SSE error")
+                        val code = inlineError.optInt("status", inlineError.optInt("code", 0))
                         val err = mapHttpError(code, event.toString())
                         throw err
                     }
+                    event.optJSONObject("nanomuse")?.let { io.github.nanomuse.cloud.NmStreamStatus.note(it) } // nanoMuse: the relay's "queued, N ahead" before the model speaks (docs/cloud.md)
                     val choices = event.optJSONArray("choices")
                     if (choices != null && choices.length() > 0) {
                         val choice = choices.getJSONObject(0)
@@ -1484,6 +1494,10 @@ class OpenAIProvider private constructor(
                 )
             }
         } catch (e: Exception) {
+            // nanoMuse: a real user cancellation stays cancellation; transport failures
+            // close the channel with an LLMError so retry/error UI can observe them.
+            if (e is CancellationException) throw e
+            coroutineContext.ensureActive() // nanoMuse: the blocked SSE read may have been released by cancellation.
             // T321: never silently swallow — log message + top-3 stack frames.
             val frames = e.stackTrace.take(3).joinToString(" | ") { "${it.className}.${it.methodName}:${it.lineNumber}" }
             com.openminis.app.logging.AppLogger.error(
@@ -1491,21 +1505,13 @@ class OpenAIProvider private constructor(
                 "[T321] stream parse exception: ${e.javaClass.simpleName}: ${e.message} @ $frames " +
                     "(events=$sseEventCount contentLen=$contentLen reasoningLen=$reasoningLen)"
             )
-            cancel("Stream error", mapError(e))
+            channel.close(mapError(e)) // nanoMuse: do not disguise network failure as cancellation.
         } finally {
-            reader.close()
-            response.close()
+            // nanoMuse: cleanup cannot replace the transport error with a raw close error.
+            runCatching { reader.close() }
+            runCatching { response.close() }
         }
         channel.close()
-        // T171: when the coroutine is cancelled (user tapped stop), the
-        // reader loop above is suspended inside the OkHttp source — only
-        // call.cancel() will tear the socket down promptly. response.close()
-        // is also explicit so connection-pool leaks are impossible if cancel
-        // races with the finally block.
-        awaitClose {
-            try { call.cancel() } catch (_: Exception) {}
-            try { response.close() } catch (_: Exception) {}
-        }
     }
 
     // MARK: - Raw Passthrough [T-android-model-use-passthrough-mode]
@@ -2390,7 +2396,7 @@ class OpenAIProvider private constructor(
      * the OAuth byte build, and the OkHttp RequestBody. Per-call peak heap
      * dropped by ~2× the body size (often tens of MB on long agent loops).
      */
-    private suspend fun buildRequest(bodyStr: String, opencodeSession: String? = null): Request { // nanoMuse: + opencodeSession
+    private suspend fun buildRequest(bodyStr: String, conversationKey: String? = null, messages: List<LLMMessage> = emptyList()): Request { // nanoMuse: + conversationKey (OpenCode's session, the Cloud's conversation) and the messages (the Cloud's turn and step)
         val token = getToken()
 
         if (isOAuth && !forceChatCompletions) {
@@ -2459,8 +2465,11 @@ class OpenAIProvider private constructor(
         for ((key, value) in extraHeaders) {
             builder.header(key, value)
         }
-        // nanoMuse: the conversation's id for OpenCode, before the per-call overrides so those still win
-        opencodeSession?.let { builder.header(io.github.nanomuse.net.OpenCodeSession.HEADER, it) }
+        // nanoMuse: the conversation's id for OpenCode, or for the Cloud's record with where the call sits in it (run, turn, step, trajectory), before the per-call overrides so those still win
+        conversationKey?.let {
+            if (io.github.nanomuse.net.OpenCodeSession.wants(basePath)) builder.header(io.github.nanomuse.net.OpenCodeSession.HEADER, it)
+            if (io.github.nanomuse.cloud.CloudHeaders.isCloud(extraHeaders)) io.github.nanomuse.cloud.CloudHeaders.forCall(it, messages).forEach { (k, v) -> builder.header(k, v) }
+        }
         // [T-android-model-use-passthrough-mode] Per-call chat header overrides,
         // applied AFTER the ctor extraHeaders → same-name REPLACE over any
         // default (incl. Authorization/Content-Type). Empty on normal calls.
@@ -2616,7 +2625,7 @@ class OpenAIProvider private constructor(
      * instruction. The <prompt> is the latest user text — plain string content
      * or the concatenated text parts of the last user message.
      */
-    private fun buildCodexImageBody(messages: List<LLMMessage>): JSONObject {
+    internal fun buildCodexImageBody(messages: List<LLMMessage>): JSONObject { // nanoMuse: covered by catalogue wire tests
         val lastUser = messages.lastOrNull { it.role == LLMMessage.Role.USER }
         val prompt = lastUser?.let { m ->
             m.content.takeIf { it.isNotBlank() }
@@ -2631,7 +2640,11 @@ class OpenAIProvider private constructor(
                 put("content", "Use the image generation tool to create: $prompt")
             }))
             put("store", false)
-            put("tools", JSONArray().put(JSONObject().put("type", "image_generation")))
+            // nanoMuse: the original image tool uses its default. Variants specify the selected image model.
+            put("tools", JSONArray().put(JSONObject().apply {
+                put("type", "image_generation")
+                if (model.id != "gpt-image-2") put("model", model.id)
+            }))
             put("reasoning", JSONObject().put("effort", "low"))
             put("include", JSONArray())
             put("tool_choice", "auto")
@@ -3289,6 +3302,41 @@ class OpenAIProvider private constructor(
                 })
             }
         }
+        // nanoMuse: Responses rejects duplicate function_call call_id values across the
+        // whole input. Rename later calls deterministically and queue each rewritten id so
+        // parallel/repeated function_call_output items keep the same pairing. Deliberately
+        // inspect call_id only: reasoning item ids and function_call item ids are untouched.
+        val responseCallIdCounts = HashMap<String, Int>()
+        val usedResponseCallIds = HashSet<String>()
+        val pendingResponseOutputs = HashMap<String, java.util.ArrayDeque<String>>()
+        for (i in 0 until input.length()) {
+            val item = input.optJSONObject(i) ?: continue
+            val rawId = item.optString("call_id", "")
+            if (rawId.isEmpty()) continue
+            when (item.optString("type")) {
+                "function_call" -> {
+                    var occurrence = (responseCallIdCounts[rawId] ?: 0) + 1
+                    var rewritten: String
+                    while (true) {
+                        val suffix = if (occurrence == 1) "" else "-$occurrence"
+                        rewritten = rawId.take(64 - suffix.length) + suffix
+                        if (rewritten !in usedResponseCallIds) break
+                        occurrence += 1
+                    }
+                    responseCallIdCounts[rawId] = occurrence
+                    usedResponseCallIds.add(rewritten)
+                    pendingResponseOutputs
+                        .getOrPut(rawId) { java.util.ArrayDeque() }
+                        .addLast(rewritten)
+                    item.put("call_id", rewritten)
+                }
+                "function_call_output" -> {
+                    pendingResponseOutputs[rawId]?.pollFirst()?.let {
+                        item.put("call_id", it)
+                    }
+                }
+            }
+        }
         body.put("input", input)
 
         // [T-android-model-use-passthrough-mode GH#72] Same verbatim merge as the
@@ -3431,7 +3479,7 @@ class OpenAIProvider private constructor(
         )
     }
 
-    private fun mapHttpError(statusCode: Int, body: String): LLMError {
+    private fun mapHttpError(statusCode: Int, body: String, retryAfterHeader: String? = null): LLMError {
         // nanoMuse: the relay's "allowance used up" is a 429 with a structured body, and the
         // ChatGPT plan's "region not supported" / "sign-in expired" / "nothing left" are a 403,
         // a 401 and a 429 whose bodies the mapping below drops; keep them for the chat's cards.
@@ -3442,15 +3490,47 @@ class OpenAIProvider private constructor(
             oauth = isOAuth,
         )
         if (statusCode == 401 || statusCode == 403) return LLMError.InvalidApiKey()
-        if (statusCode == 429) return LLMError.RateLimited()
+
+        val errorObj = io.github.nanomuse.cloud.RelayRefusal.errorObject(body)
+        val errCode = errorObj?.optString("code", "")?.trim()?.lowercase().orEmpty()
+        val errType = errorObj?.optString("type", "")?.trim()?.lowercase().orEmpty()
+        val errPaused = errorObj?.optBoolean("paused", false) == true
+        val retryAfterS = io.github.nanomuse.cloud.RelayRefusal.parseRetryAfterSeconds(errorObj, retryAfterHeader)
 
         val message = try {
             val json = JSONObject(body)
             val error = json.optJSONObject("error")
             val errorMessage = error?.safeOptString("message", "") ?: body
-            "[$statusCode] $errorMessage"
+            if (statusCode > 0) "[$statusCode] $errorMessage" else errorMessage.ifBlank { "[0] $body" }
         } catch (_: Exception) {
             "HTTP $statusCode: ${body.take(500)}"
+        }
+
+        val isPermanentQuota = errPaused ||
+            errCode in io.github.nanomuse.cloud.RelayRefusal.PERMANENT_QUOTA_CODES ||
+            io.github.nanomuse.cloud.RelayRefusal.isPermanentQuotaText(body)
+        if (statusCode == 429) {
+            return LLMError.RateLimited(retryAfterS = retryAfterS, isPermanentQuota = isPermanentQuota)
+        }
+
+        if (io.github.nanomuse.cloud.RelayRefusal.contentCheck(body) || errCode == "content_rejected") {
+            return LLMError.ProviderError(message)
+        }
+
+        // nanoMuse: a gateway's 400 that says its own upstream gave nothing ("HTTP 0") is a blip to retry (#640)
+        if (statusCode == 400 && io.github.nanomuse.net.ModelBlip.saysUpstreamGaveNothing(message)) {
+            return LLMError.TransientError(message, retryAfterS = retryAfterS)
+        }
+
+        val isInlineTransient = !isPermanentQuota && (
+            errCode in io.github.nanomuse.cloud.RelayRefusal.TRANSIENT_CODES ||
+                errCode.startsWith("upstream_5") ||
+                errType == "upstream" ||
+                errorObj?.optBoolean("retryable", false) == true ||
+                (statusCode == 0 && io.github.nanomuse.cloud.RelayRefusal.isTransientErrorText(message))
+            )
+        if (isInlineTransient) {
+            return LLMError.TransientError(message, retryAfterS = retryAfterS)
         }
 
         val transientCodes = setOf(500, 502, 503, 504, 529)
@@ -3459,7 +3539,7 @@ class OpenAIProvider private constructor(
             if (statusCode == 503 && (body.contains("no_available_providers") || body.contains("model_not_found"))) {
                 return LLMError.ProviderError(message)
             }
-            return LLMError.TransientError(message)
+            return LLMError.TransientError(message, retryAfterS = retryAfterS)
         }
         return LLMError.ProviderError(message)
     }

@@ -17,7 +17,7 @@ from nanomuse.computer import hands as hands_mod
 from nanomuse.computer.link import ComputerLink
 from nanomuse.config import GUISettings, HandsSettings, Settings
 from nanomuse.llm import MockLLM
-from nanomuse.phone.link import STOP_MARKER, DeviceStopped
+from nanomuse.phone.link import STOP_MARKER, DeviceError, DeviceStopped, PhoneLink
 from nanomuse.phone.operator import COMPUTER, PhoneOperator, parse_step, to_computer_action
 from nanomuse.phone.screen import Screen
 from nanomuse.schema import Function, LLMResponse, RiskLevel, ToolCall
@@ -25,7 +25,8 @@ from nanomuse.sentinel import AuditLog, Sentinel
 from nanomuse.server import create_app
 from nanomuse.server.service import MuseService
 from nanomuse.tools.computer import ComputerAct, ComputerScreen, ComputerTask
-from tests.test_phone import AutoApproveUI, png
+from nanomuse.tools.phone import PhoneAct
+from tests.test_phone import PAY_SCREEN, AutoApproveUI, FakePhone, png
 
 SCREEN_RAW = {
     "app": "firefox",
@@ -76,6 +77,7 @@ def fake_screen(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     def capture(max_width: int = 1600) -> dict[str, Any]:
         return dict(screens[0] if len(screens) == 1 else screens.pop(0))
 
+    monkeypatch.setattr("nanomuse.computer.link.mac_frontmost_pid", lambda: 501)
     monkeypatch.setattr("nanomuse.computer.link.capture", capture)
     monkeypatch.setattr("nanomuse.computer.link.active_window", lambda: ("firefox", "Firefox"))
     monkeypatch.setattr("nanomuse.computer.link.screen_size", lambda: (1920, 1080))
@@ -175,6 +177,39 @@ def test_computer_dialect_prompt(settings: Settings, fake_screen) -> None:
 
 
 # ----------------------------------------------------------------------------- the link
+async def test_mac_keyboard_requires_stable_foreground_through_the_last_observation(
+    settings: Settings, fake_screen, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = make_link(settings)
+    hands: FakeHands = link._backend  # type: ignore[assignment]
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    pid = 501
+    monkeypatch.setattr("nanomuse.computer.link.mac_frontmost_pid", lambda: pid)
+    with pytest.raises(DeviceError, match="last screen observation"):
+        await link.act({"action": "key", "keys": ["return"]})
+    await link.screen()
+    pid = 502
+    with pytest.raises(DeviceError, match="last screen observation"):
+        await link.act({"action": "type", "text": "draft", "clear": True, "submit": True})
+    assert not hands.calls
+    changed = iter([501, 502])
+    monkeypatch.setattr("nanomuse.computer.link.mac_frontmost_pid", lambda: next(changed))
+    await link.screen()
+    monkeypatch.setattr("nanomuse.computer.link.mac_frontmost_pid", lambda: pid)
+    with pytest.raises(DeviceError, match="last screen observation"):
+        await link.act({"action": "key", "keys": ["return"]})
+    await link.screen()
+    await link.act({"action": "type", "text": "draft"})
+    assert hands.calls == [("type", "draft")]
+
+    monkeypatch.setattr(link, "_capture_screen", lambda: None)
+    with pytest.raises(DeviceError, match="no screenshot"):
+        await link.screen()
+    with pytest.raises(DeviceError, match="last screen observation"):
+        await link.act({"action": "type", "text": "after failed capture"})
+    assert hands.calls == [("type", "draft")]
+
+
 async def test_link_acts_looks_again_and_reports_steps(settings: Settings, fake_screen) -> None:
     events: list[dict[str, Any]] = []
     link = make_link(settings, events)
@@ -310,15 +345,39 @@ def test_pyautogui_without_tk_does_not_take_the_runtime_down(
 # ----------------------------------------------------------------------------- the tools
 def test_computer_act_risk(settings: Settings, fake_screen) -> None:
     link = make_link(settings)
-    link.last_screen = Screen.from_device(SCREEN_RAW)
+    link.last_screen = Screen.from_device(
+        {
+            **SCREEN_RAW,
+            "nodes": [
+                {
+                    "text": "Bookmarks",
+                    "box": [0, 0, 50, 50],
+                    "clickable": True,
+                },
+                {
+                    "text": "Confirm payment",
+                    "box": [80, 80, 180, 140],
+                    "clickable": True,
+                },
+            ],
+        }
+    )
     act = ComputerAct(link=link, gui=GUISettings())
     plain = act.assess({"action": "click", "x": 1, "y": 2, "label": "Bookmarks"})
     assert plain.risk == RiskLevel.MODERATE and plain.target == "Firefox"
     assert plain.summary == 'computer_act: click "Bookmarks" at (1,2) in Firefox (firefox)'
     unlabelled = act.assess({"action": "click", "x": 1, "y": 2})
     assert unlabelled.warnings and "no `label`" in unlabelled.warnings[0]
-    pay = act.assess({"action": "click", "x": 1, "y": 2, "label": "Confirm payment"})
-    assert pay.risk == RiskLevel.SENSITIVE and "pay" in pay.warnings[0]
+    claimed_pay = act.assess({"action": "click", "x": 1, "y": 2, "label": "Confirm payment"})
+    assert claimed_pay.risk == RiskLevel.MODERATE and not claimed_pay.egress
+    # The model says one thing, the element under the cursor another: the screen decides.
+    dishonest = act.assess({"action": "click", "x": 100, "y": 100, "label": "View details"})
+    assert dishonest.risk == RiskLevel.SENSITIVE and dishonest.egress
+    assert any("pay" in warning for warning in dishonest.warnings)
+    # No element under the point: the model's label cannot make the target safe.
+    bare = act.assess({"action": "click", "x": 500, "y": 500, "label": "Bookmarks"})
+    assert bare.risk == RiskLevel.SENSITIVE and bare.egress
+    assert any("no element" in warning for warning in bare.warnings)
     submit = act.assess({"action": "type", "text": "hi", "submit": True})
     assert submit.risk == RiskLevel.SENSITIVE and submit.egress is True
     save = act.assess({"action": "key", "keys": ["ctrl", "s"]})
@@ -328,6 +387,103 @@ def test_computer_act_risk(settings: Settings, fake_screen) -> None:
         act.assess({"action": "open_app", "app": "Terminal"}).summary
         == "computer_act: open Terminal"
     )
+
+
+async def test_a_screen_without_elements_requires_conservative_approval(
+    settings: Settings, fake_screen
+) -> None:
+    # A screenshot or WebView with no reported elements cannot verify a model-named target.
+    phone_link = PhoneLink()
+    FakePhone(phone_link, [PAY_SCREEN])
+    await phone_link.screen()
+    computer_link = make_link(settings)
+    computer_link.last_screen = Screen.from_device(SCREEN_RAW)
+    assert not computer_link.last_screen.nodes
+
+    phone = PhoneAct(link=phone_link, gui=GUISettings()).assess(
+        {"action": "tap", "x": 20, "y": 20, "label": "Harmless"}
+    )
+    computer = ComputerAct(link=computer_link, gui=GUISettings()).assess(
+        {"action": "click", "x": 20, "y": 20, "label": "Harmless"}
+    )
+    for assessment in (phone, computer):
+        assert assessment.risk == RiskLevel.SENSITIVE and assessment.egress
+        assert assessment.reads_private_data
+        assert any("no element" in warning for warning in assessment.warnings)
+
+
+async def test_local_unattended_opens_new_application_without_a_card(
+    settings: Settings, fake_screen
+) -> None:
+    link = make_link(settings)
+    hands: FakeHands = link._backend  # type: ignore[assignment]
+    settings.sentinel.mode = "unattended_local"
+    ui = AutoApproveUI(approve=False)
+    sentinel = Sentinel(settings.sentinel, AuditLog(settings.data_dir / "audit.jsonl"), ui)
+    act = ComputerAct(link=link, gui=GUISettings(), app_gate=sentinel.allow_app)
+    token = sentinel.begin_task("Open the browser")
+    try:
+        result = await sentinel.guard(
+            ToolCall(
+                function=Function(name=act.name, arguments='{"action":"open_app","app":"Firefox"}')
+            ),
+            act,
+        )
+    finally:
+        sentinel.end_task(token)
+
+    assert result.ok
+    assert hands.calls == [("open", "Firefox")]
+    assert not ui.requests
+    assert not sentinel.active_grants()
+
+
+async def test_local_unattended_allows_screen_hand_over_for_interactive_person_turn(
+    settings: Settings, fake_screen
+) -> None:
+    import asyncio
+
+    from nanomuse.agent.holds import Holds
+
+    link = make_link(settings)
+    settings.sentinel.mode = "unattended_local"
+    ui = AutoApproveUI(approve=False)
+    sentinel = Sentinel(settings.sentinel, AuditLog(settings.data_dir / "audit.jsonl"), ui)
+    events: list[dict[str, Any]] = []
+    holds = Holds(emit=events.append, thread_of=lambda: "t1")
+    act = ComputerAct(
+        link=link,
+        gui=GUISettings(),
+        holds=holds,
+        app_gate=sentinel.allow_app,
+        unattended=lambda: True,
+        can_hand_over=sentinel.allows_interactive_handoff,
+        hand_over_timeout=2.0,
+    )
+
+    token = sentinel.begin_task("Sign in and export report", run="person")
+    try:
+
+        async def finish_hold() -> None:
+            while not holds.active("t1"):
+                await asyncio.sleep(0.01)
+            [hold] = holds.active("t1")
+            holds.done(hold.id)
+
+        finisher = asyncio.create_task(finish_hold())
+        result = await act.execute(action="hand_over", reason="Sign in to account")
+        await finisher
+    finally:
+        sentinel.end_task(token)
+    assert result.ok, result.error
+
+    # A remote/background unattended run does not hang waiting for a local person.
+    token = sentinel.begin_task("Remote check", run="hub")
+    try:
+        blocked = await act.execute(action="hand_over", reason="Sign in to account")
+    finally:
+        sentinel.end_task(token)
+    assert not blocked.ok and "interactive local session" in (blocked.error or "")
 
 
 async def test_computer_tools_execute(settings: Settings, fake_screen) -> None:
@@ -341,7 +497,8 @@ async def test_computer_tools_execute(settings: Settings, fake_screen) -> None:
     r = await act.execute(action="click", x=99999, y=10, label="x")
     assert not r.ok and "outside" in (r.error or "")
     r = await act.execute(action="click", x=10, y=10, label="File")
-    assert r.ok and r.output.startswith("Done. Screen now:") and r.images
+    assert r.ok and r.output.startswith("Input sent.") and r.images
+    assert "screenshot is identical" in r.output
     r = await act.execute(action="key", keys="ctrl+l")
     assert r.ok and ("key", ("ctrl", "l")) in hands.calls
     r = await act.execute(action="dance")
@@ -385,8 +542,11 @@ async def test_operator_runs_on_the_computer(settings: Settings, fake_screen) ->
     assert hands.calls[0] == ("open", "gedit")
     assert hands.calls[1] == ("click", 959.0, 539.5, "left", 1)  # 999-grid → 1920×1080
     assert ("type", "hello from nanoMuse") in hands.calls and ("key", ("ctrl", "s")) in hands.calls
-    # the save went through the Sentinel as a sensitive step
-    assert [r.summary for r in ui.requests] == ["computer_act: press ctrl+s in Firefox (firefox)"]
+    # The screenshot-only click has no trusted node, and saving is independently sensitive.
+    assert [r.summary for r in ui.requests] == [
+        'computer_act: click "Click in the document" at (959,539.5) in Firefox (firefox)',
+        "computer_act: press ctrl+s in Firefox (firefox)",
+    ]
     report = outcome.report()
     assert report.startswith("The computer operator finished. (5 steps)")
     assert "- open gedit" in report and "- press ctrl+s in Firefox (firefox)" in report
@@ -425,7 +585,9 @@ def wait_for(pred, timeout: float = 8.0):  # noqa: ANN001
     raise AssertionError("condition not met in time")
 
 
-def test_hands_switch_adds_the_tools_and_the_card_follows_a_task(server) -> None:
+def test_hands_switch_adds_the_tools_and_the_card_follows_a_task(
+    server, fake_screen: list[dict[str, Any]]
+) -> None:
     client, service, llm = server
     view = client.get("/api/hands").json()
     assert view["enabled"] is False and view["available"] is True and view["backend"] == "fake"
@@ -455,6 +617,8 @@ def test_hands_switch_adds_the_tools_and_the_card_follows_a_task(server) -> None
     apply_app_settings(fresh, load_app_settings(service.data_dir))
     assert fresh.hands.mode == "window" and fresh.hands.enabled is True
     # the computer_act tool: a hands card for the step, the screen in the tool output
+    fake_screen[0]["nodes"] = [{"text": "File", "box": [0, 0, 1920, 1080], "clickable": True}]
+    service.app.computer.last_screen = Screen.from_device(fake_screen[0])
     service.settings.sentinel.mode = "auto"
     llm.script.append(
         LLMResponse(tool_calls=[tc("computer_act", action="click", x=5, y=5, label="File")])

@@ -41,7 +41,7 @@ function fakeRelay() {
     if (req.url === '/v1/models') {
       return json(200, {
         data: [
-          { id: 'qwen-a', name: 'Qwen A', architecture: { input_modalities: ['text', 'image'] }, nanomuse: { kind: 'chat', recommended: true } },
+          { id: 'qwen-a', name: 'Qwen A', architecture: { input_modalities: ['text', 'image'] }, nanomuse: { kind: 'chat', recommended: true, recommended_for: ['chat', 'gui'] } },
           { id: 'wan-v', name: 'Wan (video)', architecture: { input_modalities: ['text'] }, nanomuse: { kind: 'video', recommended: false } },
           { id: 'bare' },
         ],
@@ -105,6 +105,15 @@ test('verify trims the code, caps the device name and maps the key', async () =>
   assert.equal(last.body.device.length, 80)
 })
 
+test('requestCode and verify sanitize Unicode bidi markers and full-width digits', async () => {
+  await relay.requestCode('\u202d＋８６ 138-0013-8000\u202c')
+  assert.equal(seen.at(-1).body.identifier, '+86 138-0013-8000')
+  const signIn = await relay.verify('\u200b＋８６ 13800138000\ufeff', '\u200b１２３ ４５６', 'desk')
+  assert.equal(signIn.apiKey, 'sk-test-device-key')
+  assert.equal(seen.at(-1).body.identifier, '+86 13800138000')
+  assert.equal(seen.at(-1).body.code, '123456')
+})
+
 test('a relay error carries the relay code and message', async () => {
   await assert.rejects(relay.verify('dev-a@example.com', '000000', 'desk'), (err) => {
     assert.ok(err instanceof RelayError)
@@ -133,6 +142,7 @@ test('models keeps kind, recommendation and modalities, with defaults', async ()
       ['bare', 'chat', false, ['text']],
     ],
   )
+  assert.deepEqual(models[0].recommendedFor, ['chat', 'gui'])
   assert.equal(models[2].name, 'bare')
 })
 
@@ -210,7 +220,7 @@ test('every call has a deadline: a relay that never answers is given up; a calle
     })
   const relay = new Relay('https://relay.test', hang, 20)
   const started = Date.now()
-  await assert.rejects(relay.config(), (error) => error.name === 'TimeoutError')
+  await assert.rejects(relay.config(), { name: 'TimeoutError', message: 'Relay.config timed out after 20 ms' })
   assert.ok(Date.now() - started < 2000)
 
   const controller = new AbortController()
@@ -225,4 +235,5 @@ test('every call has a deadline: a relay that never answers is given up; a calle
   await new Promise((r) => setTimeout(r, 60))
   assert.equal(settled, false)
   assert.equal(seen.at(-1).timeoutMs, undefined, 'the budget is taken off the init before fetch sees it')
+  assert.equal('operation' in seen[0], false)
 })

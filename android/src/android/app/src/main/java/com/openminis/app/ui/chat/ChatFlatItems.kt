@@ -443,6 +443,12 @@ internal sealed class FlatChatItem {
         override val contentType = "info"
     }
 
+    // nanoMuse: a saved result remains reachable even when intermediate tool calls are hidden.
+    data class HandsReplay(val messageId: String, val runId: String) : FlatChatItem() {
+        override val key = "nm_hands_replay:$messageId:$runId"
+        override val contentType = "nm_hands_replay"
+    }
+
     // nanoMuse: the first-conversation name chooser; rendered by
     // io.github.nanomuse.ui.onboarding.NamingCard from the view model's state.
     data class NanoMuseNaming(val messageId: String) : FlatChatItem() {
@@ -477,6 +483,12 @@ internal sealed class FlatChatItem {
     data class AssistantTyping(val messageId: String) : FlatChatItem() {
         override val key = "typing:$messageId"
         override val contentType = "typing"
+    }
+
+    /** nanoMuse: the two thumbs under a finished reply (io.github.nanomuse.ui.feedback.ThumbsRow decides whether to draw them). */
+    data class NanoMuseThumbs(val messageId: String) : FlatChatItem() {
+        override val key = "nm_thumbs:$messageId"
+        override val contentType = "nm_thumbs"
     }
 
     data class AssistantError(val messageId: String, val error: String) : FlatChatItem() {
@@ -538,6 +550,13 @@ internal fun mergeStreamingOverlay(
     }
 }
 
+private fun AssistantBlock.hasLiveHandsProgress(): Boolean =
+    handsProgress != null && (
+        toolStatus == ToolBlockStatus.STREAMING ||
+            toolStatus == ToolBlockStatus.PENDING ||
+            toolStatus == ToolBlockStatus.RUNNING
+        )
+
 internal fun buildFlatChatItems(
     messages: List<ChatMessage>,
     // [T-android-perf-logging] Optional — when supplied, emit a progress
@@ -590,12 +609,14 @@ internal fun buildFlatChatItems(
             is FlatChatItem.AssistantThinking -> item.copy(messageId = "${item.messageId}#$n")
             is FlatChatItem.AssistantToolUse -> item.copy(messageId = "${item.messageId}#$n")
             is FlatChatItem.AssistantInfo -> item.copy(messageId = "${item.messageId}#$n")
+            is FlatChatItem.HandsReplay -> item.copy(messageId = "${item.messageId}#$n") // nanoMuse
             is FlatChatItem.NanoMuseNaming -> item.copy(messageId = "${item.messageId}#$n") // nanoMuse
             is FlatChatItem.NanoMuseAvatarOptions -> item.copy(messageId = "${item.messageId}#$n") // nanoMuse
             is FlatChatItem.NanoMuseAvatarShare -> item.copy(messageId = "${item.messageId}#$n") // nanoMuse
             is FlatChatItem.NanoMuseAvatarConfirm -> item.copy(messageId = "${item.messageId}#$n") // nanoMuse
             is FlatChatItem.NanoMuseAllowance -> item.copy(messageId = "${item.messageId}#$n") // nanoMuse
             is FlatChatItem.AssistantTyping -> item.copy(messageId = "${item.messageId}#$n")
+            is FlatChatItem.NanoMuseThumbs -> item.copy(messageId = "${item.messageId}#$n") // nanoMuse
             is FlatChatItem.AssistantError -> item.copy(messageId = "${item.messageId}#$n")
             is FlatChatItem.AssistantLegacyContent -> FlatChatItem.AssistantLegacyContent(
                 messageId = "${item.messageId}#$n",
@@ -632,12 +653,14 @@ internal fun buildFlatChatItems(
         // the assistant header so each info block stands on its own. Mirrors
         // iOS systemDividerRow / compactDividerRow.
         val isSystem = message.role == "system"
-        val joinedMarkdown = run {
-            val parts = message.toolBlocks
-                .filter { it.kind == "text" && it.content.isNotEmpty() }
-                .joinToString("\n\n") { it.content }
-            if (parts.isNotEmpty()) parts else message.content
-        }
+        // nanoMuse: providers may send whitespace before a tool call. Only visible text
+        // gets a row, but keep the original Markdown of every block that does render.
+        val blocks = message.toolBlocks
+        val blockMarkdown = blocks.filter { it.kind == "text" && it.content.isNotBlank() }
+            .joinToString("\n\n") { it.content }
+        val hasLegacyText = blockMarkdown.isEmpty() && message.content.isNotBlank()
+        val hasReplyText = blockMarkdown.isNotEmpty() || hasLegacyText
+        val joinedMarkdown = blockMarkdown.ifEmpty { message.content }
         // T83: when Resume creates a fresh assistant bubble after the user
         // stopped a streaming turn, the previous (cancelled) assistant
         // message is right before this one in the list. Visually they should
@@ -651,16 +674,20 @@ internal fun buildFlatChatItems(
         // it; leave the whole turn out (its steps are still in the history).
         // The look-back below skips such turns too, so the reply that
         // follows one keeps its header.
-        if (!showSteps && message.role != "system" && stepsOnlyTurn(message)) continue
+        val onlyHiddenSteps = !showSteps && !isSystem && stepsOnlyTurn(message)
+        // nanoMuse: a replay in a tool-only turn stands on its own, without an empty assistant header.
+        if (onlyHiddenSteps && message.toolBlocks.none {
+                it.handsRunId != null || it.hasLiveHandsProgress()
+            }
+        ) continue
         val prevNonSystem = (idx - 1 downTo 0).asSequence()
             .map { messages[it] }
             .firstOrNull { it.role != "system" && (showSteps || !stepsOnlyTurn(it)) }
         val isResumeContinuation = prevNonSystem?.role == "assistant"
-        if (!isSystem && !isResumeContinuation) {
+        if (!isSystem && !isResumeContinuation && !onlyHiddenSteps) {
             out.add(dedupe(FlatChatItem.AssistantHeader(message.id)))
         }
 
-        val blocks = message.toolBlocks
         val toolPillBlocks = blocks.filter { it.kind == "tool_use" }
         val lastThinkingId = blocks.lastOrNull { it.kind == "thinking" }?.id
         // [T-android-thinking-auto-collapse] Id of the last block of ANY
@@ -669,7 +696,6 @@ internal fun buildFlatChatItems(
         // AssistantThinking.isLastBlockOverall KDoc.
         val lastBlockId = blocks.lastOrNull()?.id
         val lastTextIdx = blocks.indexOfLast { it.kind == "text" }
-        val hasAnyTextBlock = lastTextIdx >= 0
         // Only the last cancelled tool_use in the message gets the Retry button —
         // retryLast() re-runs the whole turn, so one button is enough.
         val lastCancelledToolId = blocks.lastOrNull { it.kind == "tool_use" && it.toolStatus == ToolBlockStatus.CANCELLED }?.id
@@ -677,7 +703,7 @@ internal fun buildFlatChatItems(
         blocks.forEachIndexed { index, block ->
             when (block.kind) {
                 "text" -> {
-                    if (block.content.isNotEmpty()) {
+                    if (block.content.isNotBlank()) { // nanoMuse: no padded bubble for tool separators
                         val isLastText = index == lastTextIdx
                         // nanoMuse: keep each assistant text block in a single markdown
                         // bubble (matching iOS) so lists, headings, paragraphs, and code
@@ -710,13 +736,15 @@ internal fun buildFlatChatItems(
                 "nm_avatar_share" -> out.add(dedupe(FlatChatItem.NanoMuseAvatarShare(message.id, block.content))) // nanoMuse
                 "nm_avatar_confirm" -> out.add(dedupe(FlatChatItem.NanoMuseAvatarConfirm(message.id, block.content))) // nanoMuse
                 "nm_allowance" -> out.add(dedupe(FlatChatItem.NanoMuseAllowance(message.id))) // nanoMuse
-                else -> if (showSteps) out.add(dedupe(FlatChatItem.AssistantToolUse( // nanoMuse: a step
+                else -> if (showSteps || block.hasLiveHandsProgress()) out.add(dedupe(FlatChatItem.AssistantToolUse( // nanoMuse: a step
                     messageId = message.id,
                     block = block,
                     allToolBlocks = toolPillBlocks,
                     isLastCancelled = block.id == lastCancelledToolId,
                 )))
             }
+            // nanoMuse: the native receipt belongs to this tool result. Never derive links from assistant text.
+            block.handsRunId?.let { out.add(dedupe(FlatChatItem.HandsReplay(message.id, it))) }
         }
 
         // Typing indicator: show while streaming and either (a) no visible
@@ -736,12 +764,11 @@ internal fun buildFlatChatItems(
         // A null thinkingLevel snapshot falls back to the chat's CURRENT
         // level in the renderer, which this pure builder can't read — treat
         // it as visible (legacy messages; conservative, old behavior).
-        val hasVisibleContent = message.content.isNotEmpty() || blocks.any {
+        val hasVisibleContent = hasReplyText || blocks.any { // nanoMuse: whitespace does not end the typing indicator
             when (it.kind) {
-                "info" -> false
+                "info", "text" -> false // nanoMuse: visible text was counted above
                 "thinking" -> showSteps && (message.thinkingLevel?.isEnabled ?: true) // nanoMuse: hidden steps do not count
-                "text" -> it.content.isNotEmpty()
-                "tool_use" -> showSteps // pills render immediately — when the steps are shown (nanoMuse)
+                "tool_use" -> showSteps || it.hasLiveHandsProgress() // nanoMuse: live background progress stays visible
                 else -> true // the app's own cards
             }
         }
@@ -750,8 +777,8 @@ internal fun buildFlatChatItems(
         }
 
         // Legacy fallback: pre-migration sessions stored all text in message.content
-        // with no text-kind blocks. Render it after blocks in that case only.
-        if (!hasAnyTextBlock && message.content.isNotEmpty()) {
+        // nanoMuse: use that text when no structured block contains visible Markdown.
+        if (hasLegacyText) {
             out.add(dedupe(FlatChatItem.AssistantLegacyContent(
                 messageId = message.id,
                 content = message.content,
@@ -763,13 +790,17 @@ internal fun buildFlatChatItems(
         message.error?.let {
             out.add(dedupe(FlatChatItem.AssistantError(message.id, it)))
         }
+        // nanoMuse: a finished reply with words in it takes the two thumbs (drawn under the newest one only)
+        if (message.role == "assistant" && !message.isStreaming && message.error == null && hasReplyText) {
+            out.add(dedupe(FlatChatItem.NanoMuseThumbs(message.id)))
+        }
     }
     return out
 }
 
 /** nanoMuse: a finished assistant turn made of steps alone — nothing the chat would show with the steps hidden. */
 private fun stepsOnlyTurn(m: ChatMessage): Boolean =
-    m.role == "assistant" && !m.isStreaming && m.error == null && m.content.isEmpty() &&
+    m.role == "assistant" && !m.isStreaming && m.error == null && m.content.isBlank() &&
         m.toolBlocks.isNotEmpty() && m.toolBlocks.all {
-            it.kind == "tool_use" || it.kind == "thinking" || (it.kind == "text" && it.content.isEmpty())
+            it.kind == "tool_use" || it.kind == "thinking" || (it.kind == "text" && it.content.isBlank())
         }

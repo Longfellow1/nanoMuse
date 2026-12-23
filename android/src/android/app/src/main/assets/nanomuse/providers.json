@@ -2,7 +2,7 @@
   "version": 1,
   "updated": "2026-10",
   "capabilities": ["chat", "vision", "image", "video"],
-  "auth_kinds": ["key", "none", "oauth-chatgpt", "oauth-claude", "oauth-openrouter", "device-kimi"],
+  "auth_kinds": ["key", "none", "oauth-chatgpt", "oauth-claude", "oauth-gemini", "oauth-openrouter", "device-kimi"],
   "providers": [
     {
       "id": "bailian",
@@ -288,7 +288,10 @@
       "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
       "key_url": "https://aistudio.google.com/apikey",
       "key_hint": "AIza…",
-      "auth": ["key"],
+      "auth": ["key", "oauth-gemini"],
+      "auth_capabilities": {
+        "oauth-gemini": ["chat", "vision"]
+      },
       "regions": ["global"],
       "capabilities": ["chat", "vision", "image"],
       "defaults": {
@@ -296,8 +299,8 @@
         "hands": "gemini-3.8-flash",
         "image": "gemini-2.5-flash-image"
       },
-      "note": "Google's OpenAI-compatible layer. Gemini models read pictures. Pictures through /images/generations work with gemini-2.5-flash-image and gemini-3-pro-image-preview only; the newer 3.1 image models are not served there. Veo video is not on the compatible layer, so clips are left out.",
-      "note_zh": "Google 的 OpenAI 兼容层。Gemini 模型能看图。走 /images/generations 画图只支持 gemini-2.5-flash-image 和 gemini-3-pro-image-preview，更新的 3.1 出图模型不在兼容层上。Veo 视频不走兼容层，所以不列视频。",
+      "note": "Google's OpenAI-compatible layer for API keys (recommended for personal Google accounts). Gemini models read pictures; /images/generations works with gemini-2.5-flash-image and gemini-3-pro-image-preview only. Veo video is not on the compatible layer. OAuth sign-in (`oauth-gemini`) is available for Google Cloud / Gemini Code Assist Enterprise or user-supplied Google Cloud OAuth client credentials (chat and vision only; Google ended consumer Gemini CLI OAuth on June 18, 2026).",
+      "note_zh": "API key 走 Google 的 OpenAI 兼容层（个人 Google 账号推荐）。Gemini 模型能看图；/images/generations 画图仅支持 gemini-2.5-flash-image 和 gemini-3-pro-image-preview，Veo 视频不走兼容层。OAuth 登录（`oauth-gemini`）支持 Google Cloud / Gemini Code Assist Enterprise 或自配 Google Cloud OAuth 客户端凭据（仅支持对话与看图；Google 已于 2026 年 6 月 18 日关停个人消费者 Gemini CLI OAuth）。",
       "verified": "2026-10",
       "reasoning": {
         "doc": "https://ai.google.dev/gemini-api/docs/openai",
@@ -441,6 +444,179 @@
       "note": "A gateway with one key for open and closed models (DeepSeek, GLM, Kimi, Qwen, GPT, Claude, Gemini and others) on a fixed monthly plan from $19; each plan has a monthly compute budget, and once it is used, requests stop with 402; there are no overage charges. The model standardcompute is a router: it picks a model for each request from the ones enabled on the account's Models page, and any id from /v1/models can be set instead. Chat only here: the router's entry in /v1/models declares no picture input, so the hands are not claimed.",
       "note_zh": "一把 key 用开源和闭源模型（DeepSeek、GLM、Kimi、Qwen、GPT、Claude、Gemini 等），按月付固定费用，每月 19 美元起；每个套餐有每月的算力预算，用完后请求返回 402，没有超额费用。模型 standardcompute 是一个路由：每个请求从账号 Models 页面里启用的模型中挑一个；也可以改填 /v1/models 里的任意模型 id。这里只有对话：路由在 /v1/models 里没有声明能看图，所以「动手」不列入。",
       "verified": "2026-10"
+    },
+    {
+      "id": "api-route",
+      "name": "API Route",
+      "name_zh": "API Route",
+      "protocol": "openai",
+      "base_url": "https://global.api-route.com/v1",
+      "key_url": "https://www.api-route.com/api-keys",
+      "key_hint": "sk-…",
+      "auth": ["key"],
+      "regions": ["global"],
+      "capabilities": ["chat"],
+      "defaults": {
+        "chat": "gpt-6.1-sol"
+      },
+      "note": "An OpenAI-compatible gateway using your own API key. The default is gpt-6.1-sol; choose other model ids from the key's /v1/models list. Usage is deducted from your prepaid API Route balance at the selected model's current rates. Chat only here; picture input, image generation and video have not been verified.",
+      "note_zh": "使用自己 API key 的 OpenAI 兼容网关。默认模型为 gpt-6.1-sol，其他模型 id 可从这把 key 的 /v1/models 列表中选择。费用按所选模型的当前价格从 API Route 预充值余额中扣除。这里只提供对话，尚未验证图片输入、图片生成和视频功能。",
+      "verified": "2026-10"
+    },
+    {
+      "id": "cheaperinference",
+      "name": "Cheaper Inference",
+      "name_zh": "Cheaper Inference",
+      "protocol": "openai",
+      "base_url": "https://api.cheaperinference.com/v1",
+      "key_url": "https://cheaperinference.com/signup",
+      "key_hint": "ci_live_…",
+      "auth": ["key"],
+      "regions": ["global"],
+      "capabilities": ["chat"],
+      "defaults": {
+        "chat": "gpt-5.4-mini"
+      },
+      "note": "An OpenAI-compatible gateway with one key for models from several labs (DeepSeek, GLM, Kimi, Qwen, GPT, Claude, Gemini and others). Chat only here, on the OpenAI shape: the default model is gpt-5.4-mini, and any id from its /v1/models list can be set instead.",
+      "note_zh": "一把 key 用多个厂商模型（DeepSeek、GLM、Kimi、Qwen、GPT、Claude、Gemini 等）的 OpenAI 兼容网关。这里只有对话，走 OpenAI 格式：默认模型是 gpt-5.4-mini，也可以改填 /v1/models 里的任意模型 id。",
+      "verified": "2026-10"
+    },
+    {
+      "id": "opper",
+      "name": "Opper",
+      "name_zh": "Opper",
+      "protocol": "openai",
+      "base_url": "https://api.opper.ai/v3/compat",
+      "key_url": "https://platform.opper.ai",
+      "auth": ["key"],
+      "regions": ["global"],
+      "capabilities": ["chat"],
+      "defaults": {
+        "chat": "claude-sonnet-4-6"
+      },
+      "note": "An OpenAI-compatible gateway hosted in the EU, with one key for 700+ models from 50+ providers (Claude, GPT, Gemini, DeepSeek, Kimi, Mistral and others) at the providers' rates, with no markup. Chat only here, on the OpenAI shape: the default model is claude-sonnet-4-6, and any id from its /v3/compat/models list can be set instead; a provider/model id such as anthropic/claude-sonnet-4-6 pins one route.",
+      "note_zh": "托管在欧盟的 OpenAI 兼容网关，一把 key 用 50 多家服务商的 700 多个模型（Claude、GPT、Gemini、DeepSeek、Kimi、Mistral 等），按服务商的价格计费，不加价。这里只有对话，走 OpenAI 格式：默认模型是 claude-sonnet-4-6，也可以改填 /v3/compat/models 里的任意模型 id；anthropic/claude-sonnet-4-6 这样带服务商前缀的 id 固定走一条线路。",
+      "verified": "2026-10"
+    },
+    {
+      "id": "atmorouter",
+      "name": "AtmoRouter",
+      "name_zh": "AtmoRouter",
+      "protocol": "openai",
+      "base_url": "https://atmorouter.dev/v1",
+      "key_url": "https://atmorouter.dev/dashboard/keys",
+      "key_hint": "ar-…",
+      "auth": ["key"],
+      "regions": ["global"],
+      "capabilities": ["chat"],
+      "defaults": {
+        "chat": "cc/claude-sonnet-4-6"
+      },
+      "note": "A pay-as-you-go OpenAI-compatible gateway with one key for models from several labs (Claude, GPT, Gemini, DeepSeek, GLM, Kimi, Qwen, MiniMax and others). Model ids carry a route prefix, as its /v1/models list names them. Chat only here, on the OpenAI shape: the default model is cc/claude-sonnet-4-6, and any id from that list can be set instead.",
+      "note_zh": "按用量付费的 OpenAI 兼容网关，一把 key 用多个厂商的模型（Claude、GPT、Gemini、DeepSeek、GLM、Kimi、Qwen、MiniMax 等）。模型 id 带线路前缀，以它的 /v1/models 列表为准。这里只有对话，走 OpenAI 格式：默认模型是 cc/claude-sonnet-4-6，也可以改填这个列表里的任意模型 id。",
+      "verified": "2026-10"
+    },
+    {
+      "id": "uberllm",
+      "name": "MartLLM",
+      "name_zh": "MartLLM",
+      "protocol": "openai",
+      "base_url": "https://api.uberllm.dev/v1",
+      "key_url": "https://martllm.com/signup",
+      "auth": ["key"],
+      "regions": ["global"],
+      "capabilities": ["chat"],
+      "defaults": {
+        "chat": "openai/gpt-5.4-mini"
+      },
+      "note": "A prepaid, pay-as-you-go OpenAI-compatible gateway with one key for models from several labs (Claude, GPT, Gemini, DeepSeek, Kimi, Qwen and others). Model ids carry the vendor's name, as its /v1/models list names them. Chat only here, on the OpenAI shape: the default model is openai/gpt-5.4-mini, and any id from that list can be set instead.",
+      "note_zh": "预付费、按用量计费的 OpenAI 兼容网关，一把 key 用多个厂商的模型（Claude、GPT、Gemini、DeepSeek、Kimi、Qwen 等）。模型 id 带厂商名，以它的 /v1/models 列表为准。这里只有对话，走 OpenAI 格式：默认模型是 openai/gpt-5.4-mini，也可以改填这个列表里的任意模型 id。",
+      "verified": "2026-11"
+    },
+    {
+      "id": "trustedrouter",
+      "name": "TrustedRouter",
+      "name_zh": "TrustedRouter",
+      "protocol": "openai",
+      "base_url": "https://api.trustedrouter.com/v1",
+      "key_url": "https://trustedrouter.com/console/api-keys",
+      "auth": ["key"],
+      "regions": ["global"],
+      "capabilities": ["chat"],
+      "defaults": {
+        "chat": "deepseek/deepseek-v4-flash"
+      },
+      "note": "A pay-as-you-go OpenAI-compatible gateway with one key for models from several labs (Claude, GPT, Gemini, DeepSeek, Kimi, Qwen and others). Model ids carry the vendor's name, as its public /v1/models list names them. Chat only here, on the OpenAI shape: the default model is deepseek/deepseek-v4-flash, and any id from that list can be set instead.",
+      "note_zh": "按用量计费的 OpenAI 兼容网关，一把 key 用多个厂商的模型（Claude、GPT、Gemini、DeepSeek、Kimi、Qwen 等）。模型 id 带厂商名，以它公开的 /v1/models 列表为准。这里只有对话，走 OpenAI 格式：默认模型是 deepseek/deepseek-v4-flash，也可以改填这个列表里的任意模型 id。",
+      "verified": "2026-11"
+    },
+    {
+      "id": "synap",
+      "name": "Synap",
+      "name_zh": "Synap",
+      "protocol": "openai",
+      "base_url": "https://synap402.com/v1",
+      "key_url": "https://synap402.com/account.html#keys",
+      "auth": ["key"],
+      "regions": ["global"],
+      "capabilities": ["chat"],
+      "defaults": {
+        "chat": "qwen3-coder-30b"
+      },
+      "note": "A pay-as-you-go OpenAI-compatible API for open-weight models (Qwen3 Coder, Qwen3.5, GLM, DeepSeek V4, gpt-oss, Gemma and others). Its public /v1/models list names the models that can be called now, with per-token prices. Chat only here, on the OpenAI shape: the default model is qwen3-coder-30b, and any id from that list can be set instead.",
+      "note_zh": "按用量付费的 OpenAI 兼容 API，提供开放权重模型（Qwen3 Coder、Qwen3.5、GLM、DeepSeek V4、gpt-oss、Gemma 等）。公开的 /v1/models 列表给出现在可以调用的模型和按 token 计的价格。这里只有对话，走 OpenAI 格式：默认模型是 qwen3-coder-30b，也可以改填这个列表里的任意模型 id。",
+      "verified": "2026-11"
+    },
+    {
+      "id": "llmtr",
+      "name": "LLMTR",
+      "name_zh": "LLMTR",
+      "protocol": "openai",
+      "base_url": "https://llmtr.com/v1",
+      "key_url": "https://llmtr.com/dashboard/keys",
+      "auth": ["key"],
+      "regions": ["global"],
+      "capabilities": ["chat"],
+      "defaults": {
+        "chat": "qwen/qwen3.8-flash"
+      },
+      "note": "A prepaid OpenAI-compatible gateway with one key for models from several labs (Qwen, Mistral, DeepSeek, Claude, GPT, Gemini and others). Model ids carry the vendor's name, as its public /v1/models list names them. Chat only here, on the OpenAI shape: the default model is qwen/qwen3.8-flash, and any id from that list can be set instead.",
+      "note_zh": "预付费的 OpenAI 兼容网关，一把 key 用多个厂商的模型（Qwen、Mistral、DeepSeek、Claude、GPT、Gemini 等）。模型 id 带厂商名，以它公开的 /v1/models 列表为准。这里只有对话，走 OpenAI 格式：默认模型是 qwen/qwen3.8-flash，也可以改填这个列表里的任意模型 id。",
+      "verified": "2026-11"
+    },
+    {
+      "id": "worldrouter",
+      "name": "WorldRouter",
+      "name_zh": "WorldRouter",
+      "protocol": "openai",
+      "base_url": "https://inference-api.worldrouter.ai/v1",
+      "key_url": "https://www.worldrouter.ai/dashboard/api-keys",
+      "auth": ["key"],
+      "regions": ["global"],
+      "capabilities": ["chat"],
+      "defaults": {
+        "chat": "deepseek-v4-flash"
+      },
+      "note": "A prepaid OpenAI-compatible gateway with one key for GPT, Claude, Gemini, DeepSeek, GLM and other models. Model ids are listed at worldrouter.ai/models. Chat only here, on the OpenAI shape: the default model is deepseek-v4-flash, and any id from that list can be set instead.",
+      "note_zh": "预付费的 OpenAI 兼容网关，一把 key 用 GPT、Claude、Gemini、DeepSeek、GLM 等模型。模型 id 见 worldrouter.ai/models。这里只有对话，走 OpenAI 格式：默认模型是 deepseek-v4-flash，也可以改填这个列表里的任意模型 id。",
+      "verified": "2026-11"
+    },
+    {
+      "id": "aimlapi",
+      "name": "AI/ML API",
+      "name_zh": "AI/ML API",
+      "protocol": "openai",
+      "base_url": "https://api.aimlapi.com/v1",
+      "key_url": "https://aimlapi.com/app/keys",
+      "auth": ["key"],
+      "regions": ["global"],
+      "capabilities": ["chat"],
+      "defaults": {
+        "chat": "deepseek/deepseek-v4-flash"
+      },
+      "note": "A pay-as-you-go OpenAI-compatible gateway with one key for GPT, Claude, Gemini, DeepSeek, Qwen, GLM and other models. Model ids carry the vendor's name, as its public /v1/models list names them. Chat only here, on the OpenAI shape: the default model is deepseek/deepseek-v4-flash, and any chat id from that list can be set instead.",
+      "note_zh": "按量计费的 OpenAI 兼容网关，一把 key 用 GPT、Claude、Gemini、DeepSeek、Qwen、GLM 等模型。模型 id 带厂商名，以它公开的 /v1/models 列表为准。这里只有对话，走 OpenAI 格式：默认模型是 deepseek/deepseek-v4-flash，也可以改填这个列表里的任意对话模型 id。",
+      "verified": "2026-12"
     },
     {
       "id": "ollama",

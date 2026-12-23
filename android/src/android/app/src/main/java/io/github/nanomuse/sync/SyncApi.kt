@@ -17,6 +17,15 @@ interface SyncApi {
     @Throws(SyncException::class)
     fun setEnabled(on: Boolean): SyncState
 
+    @Throws(SyncException::class)
+    fun setMediaEnabled(on: Boolean): SyncState = state().copy(mediaEnabled = on)
+
+    /** Best-effort upload to `PUT /v1/blobs/{sha256}` (after `HEAD`); false if unavailable or refused. */
+    fun uploadBlob(sha256: String, mime: String, bytes: ByteArray): Boolean = false
+
+    /** Best-effort download from `GET /v1/blobs/{sha256}`; returns (bytes, mime) or null. */
+    fun downloadBlob(sha256: String): Pair<ByteArray, String>? = null
+
     /**
      * Changes after [since]. [scope] `all` or `main` (C9: the main conversation only); [tail]
      * with `since=0` asks for the newest K messages and their conversations instead of
@@ -34,6 +43,14 @@ interface SyncApi {
      */
     @Throws(SyncException::class)
     fun working(device: String, cid: String, working: Boolean)
+
+    /**
+     * Presence with the run's step (relay 0.31): a `true` that says what this device is doing
+     * on [cid] — [state] `working` or `waiting`, [detail] the step's own words, cut to
+     * [WorkingPresence.DETAIL_CAP]. An older relay ignores the two fields. Best effort too.
+     */
+    @Throws(SyncException::class)
+    fun working(device: String, cid: String, state: String, detail: String)
 
     @Throws(SyncException::class)
     fun deleteConversation(cid: String)
@@ -90,11 +107,16 @@ object SyncJson {
 
     fun attachments(arr: JSONArray?): List<Attachment> =
         (0 until (arr?.length() ?: 0)).mapNotNull { arr?.optJSONObject(it) }.map {
-            Attachment(it.optString("name"), it.optString("mime"), it.optLong("size", 0))
+            val sha = it.optString("sha256").trim().lowercase().takeIf { s -> s.length == 64 && s.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+            Attachment(it.optString("name"), it.optString("mime"), it.optLong("size", 0), sha256 = sha)
         }.filter { it.name.isNotBlank() }
 
     fun attachments(list: List<Attachment>): JSONArray = JSONArray().also { arr ->
-        for (a in list) arr.put(JSONObject().put("name", a.name).put("mime", a.mime).put("size", a.size))
+        for (a in list) {
+            val obj = JSONObject().put("name", a.name).put("mime", a.mime).put("size", a.size)
+            if (!a.sha256.isNullOrBlank()) obj.put("sha256", a.sha256)
+            arr.put(obj)
+        }
     }
 
     fun pushBody(device: String, conversations: List<OutConversation>, messages: List<OutMessage>): JSONObject {
@@ -152,6 +174,7 @@ object SyncJson {
             conversations = counts.optInt("conversations", 0),
             messages = counts.optInt("messages", 0),
             working = working(o.optJSONArray("working")),
+            mediaEnabled = o.optBoolean("media_enabled", true),
         )
     }
 
@@ -164,7 +187,10 @@ object SyncJson {
         val cid = o.optString("cid")
         val from = o.optString("from")
         if (cid.isBlank() || from.isBlank()) return null
-        return WorkingPresence(cid, from, o.optString("device_name"), o.optLong("at", 0))
+        // relay 0.31: what the run is doing; a frame without the two fields is plain working
+        val state = o.optString("state").takeIf { it == WorkingPresence.STATE_WAITING } ?: WorkingPresence.STATE_WORKING
+        val detail = o.optString("detail").trim().take(WorkingPresence.DETAIL_CAP)
+        return WorkingPresence(cid, from, o.optString("device_name"), o.optLong("at", 0), state, detail)
     }
 }
 
@@ -183,11 +209,55 @@ class RelaySyncApi(
     override fun setEnabled(on: Boolean): SyncState =
         SyncJson.state(call("PUT", "/v1/sync/state", JSONObject().put("enabled", on)))
 
+    override fun setMediaEnabled(on: Boolean): SyncState =
+        SyncJson.state(call("PUT", "/v1/sync/state", JSONObject().put("media_enabled", on)))
+
+    override fun uploadBlob(sha256: String, mime: String, bytes: ByteArray): Boolean {
+        val cleanMime = mime.substringBefore(';').trim().lowercase()
+        if (!cleanMime.startsWith("image/") && !cleanMime.startsWith("audio/") && !cleanMime.startsWith("video/")) return false
+        return runCatching {
+            val head = Request.Builder().url("$baseUrl/v1/blobs/$sha256")
+                .header("Authorization", "Bearer $token")
+                .header("User-Agent", userAgent)
+                .head()
+                .build()
+            http.newCall(head).execute().use { if (it.isSuccessful) return@runCatching true }
+            val put = Request.Builder().url("$baseUrl/v1/blobs/$sha256")
+                .header("Authorization", "Bearer $token")
+                .header("User-Agent", userAgent)
+                .put(bytes.toRequestBody(cleanMime.toMediaType()))
+                .build()
+            http.newCall(put).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
+    }
+
+    override fun downloadBlob(sha256: String): Pair<ByteArray, String>? = runCatching {
+        val get = Request.Builder().url("$baseUrl/v1/blobs/$sha256")
+            .header("Authorization", "Bearer $token")
+            .header("User-Agent", userAgent)
+            .get()
+            .build()
+        http.newCall(get).execute().use { r ->
+            if (!r.isSuccessful) return@runCatching null
+            val bytes = r.body?.bytes() ?: return@runCatching null
+            if (bytes.isEmpty() || bytes.size > MAX_BLOB_BYTES) return@runCatching null
+            val mime = r.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+                ?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+            bytes to mime
+        }
+    }.getOrNull()
+
     override fun changes(since: Long, limit: Int, scope: String, tail: Int): Changes =
         SyncJson.changes(call("GET", changesPath(since, limit, scope, tail)))
 
     override fun push(device: String, conversations: List<OutConversation>, messages: List<OutMessage>): PushResult =
         SyncJson.pushResult(call("POST", "/v1/sync/changes", SyncJson.pushBody(device, conversations, messages)))
+
+    override fun working(device: String, cid: String, state: String, detail: String) {
+        val body = JSONObject().put("cid", cid).put("working", true).put("device", device)
+            .put("state", state).put("detail", detail.take(WorkingPresence.DETAIL_CAP))
+        call("POST", "/v1/sync/working", body)
+    }
 
     override fun working(device: String, cid: String, working: Boolean) {
         call("POST", "/v1/sync/working", JSONObject().put("cid", cid).put("working", working).put("device", device))
@@ -230,6 +300,7 @@ class RelaySyncApi(
     }
 
     companion object {
+        private const val MAX_BLOB_BYTES = 16 * 1024 * 1024
         private val json = "application/json; charset=utf-8".toMediaType()
         private val defaultClient: OkHttpClient by lazy {
             OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()

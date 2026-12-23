@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from nanomuse.schema import RiskLevel, ToolCall, ToolResult
 
 ApprovalScope = Literal["once", "conversation", "session", "24h", "always"]
+UNATTENDED_APPROVAL = "Unattended mode stopped this step because it needs approval."
 
 
 def _once() -> list[ApprovalScope]:
@@ -40,10 +41,12 @@ class ApprovalDecision(BaseModel):
     approved: bool
     scope: ApprovalScope = "once"
     reason: str = ""
+    remember_reason: bool = False
 
 
 class UI(Protocol):
     def on_text_delta(self, text: str) -> None: ...
+    def on_reasoning_delta(self, text: str) -> None: ...
     def on_assistant_message(self, content: str | None, reasoning: str | None) -> None: ...
     def on_tool_call(self, call: ToolCall, summary: str) -> None: ...
     def on_tool_result(self, call: ToolCall, result: ToolResult) -> None: ...
@@ -69,6 +72,9 @@ class HeadlessUI:
             print(f"[{kind}] {payload}")
 
     def on_text_delta(self, text: str) -> None:
+        pass
+
+    def on_reasoning_delta(self, text: str) -> None:
         pass
 
     def on_assistant_message(self, content: str | None, reasoning: str | None) -> None:

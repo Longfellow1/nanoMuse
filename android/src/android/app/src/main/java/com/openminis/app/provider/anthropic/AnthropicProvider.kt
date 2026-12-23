@@ -1,5 +1,6 @@
 package com.openminis.app.provider.anthropic
 
+import io.github.nanomuse.net.await // nanoMuse
 import android.util.Base64
 import com.openminis.app.data.model.AgentContentPart
 import com.openminis.app.data.model.AgentToolDefinition
@@ -18,6 +19,7 @@ import com.openminis.app.provider.safeOptString
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
@@ -94,11 +96,11 @@ class AnthropicProvider(
     ): LLMResponse = withContext(Dispatchers.IO) {
         val body = buildRequestBody(messages, systemPrompt, maxTokens, stream = false, temperature = temperature, imageParts = imageParts, tools = tools, thinkingLevel = thinkingLevel)
         val request = buildRequest(body.toString(), body)
-        val response = client.newCall(request).execute()
-        val responseBody = response.body?.string() ?: ""
-
-        if (!response.isSuccessful) {
-            throw mapHttpError(response.code, responseBody)
+        // nanoMuse: cancelling a vision decision closes this call even while its body is being read.
+        val responseBody = client.newCall(request).await { response ->
+            val text = response.body?.string().orEmpty()
+            if (!response.isSuccessful) throw mapHttpError(response.code, text)
+            text
         }
 
         val json = JSONObject(responseBody)
@@ -142,11 +144,17 @@ class AnthropicProvider(
             headerMap[name] = request.headers[name] ?: ""
         }
 
-        val response = client.newCall(request).execute()
+        val response = try {
+            client.newCall(request).execute()
+        } catch (e: java.io.IOException) {
+            coroutineContext.ensureActive()
+            throw LLMError.NetworkError(e)
+        }
         val durationMs = System.currentTimeMillis() - startTime
 
         if (!response.isSuccessful) {
             val errorBody = response.body?.string() ?: ""
+            val retryAfterHeader = response.header("Retry-After")
             response.close()
             // T302: skip the LLMRequestLog write entirely on release builds —
             // see OpenAIProvider for the full rationale (release users never
@@ -166,7 +174,7 @@ class AnthropicProvider(
                 )
             }
             android.util.Log.e("AnthropicProvider", "Stream failed: ${response.code} isOAuth=$isOAuth body=${errorBody.take(300)}")
-            throw mapHttpError(response.code, errorBody)
+            throw mapHttpError(response.code, errorBody, retryAfterHeader)
         }
 
         // Log successful request (debug builds only — see above)
@@ -260,6 +268,9 @@ class AnthropicProvider(
                         val stopReason = event.optJSONObject("delta")
                             ?.safeOptString("stop_reason", "")?.ifEmpty { null }
                         send(LLMStreamChunk.Finished(stopReason))
+                    }
+                    "error" -> {
+                        throw mapHttpError(0, event.toString())
                     }
                 }
             }
@@ -1034,9 +1045,13 @@ class AnthropicProvider(
         )
     }
 
-    private fun mapHttpError(statusCode: Int, body: String): LLMError {
+    private fun mapHttpError(statusCode: Int, body: String, retryAfterHeader: String? = null): LLMError {
         if (statusCode == 401 || statusCode == 403) return LLMError.InvalidApiKey()
-        if (statusCode == 429) return LLMError.RateLimited()
+
+        val errorObj = io.github.nanomuse.cloud.RelayRefusal.errorObject(body)
+        val errType = errorObj?.optString("type", "")?.trim()?.lowercase().orEmpty()
+        val errCode = errorObj?.optString("code", "")?.trim()?.lowercase().orEmpty()
+        val retryAfterS = io.github.nanomuse.cloud.RelayRefusal.parseRetryAfterSeconds(errorObj, retryAfterHeader)
 
         val message = try {
             val json = JSONObject(body)
@@ -1048,9 +1063,20 @@ class AnthropicProvider(
             "HTTP $statusCode: ${body.take(500)}"
         }
 
+        val isPermanentQuota = io.github.nanomuse.cloud.RelayRefusal.isPermanentQuotaText(body) ||
+            errCode in io.github.nanomuse.cloud.RelayRefusal.PERMANENT_QUOTA_CODES
+        if (statusCode == 429) {
+            return LLMError.RateLimited(retryAfterS = retryAfterS, isPermanentQuota = isPermanentQuota)
+        }
+
+        val transientTypes = setOf("overloaded_error", "rate_limit_error", "api_error")
+        if (!isPermanentQuota && (errType in transientTypes || errCode in io.github.nanomuse.cloud.RelayRefusal.TRANSIENT_CODES)) {
+            return LLMError.TransientError(message, retryAfterS = retryAfterS)
+        }
+
         val transientCodes = setOf(500, 502, 503, 504, 529)
         if (statusCode in transientCodes) {
-            return LLMError.TransientError(message)
+            return LLMError.TransientError(message, retryAfterS = retryAfterS)
         }
         return LLMError.ProviderError(message)
     }

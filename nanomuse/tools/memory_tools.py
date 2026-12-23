@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from nanomuse.memory import MemoryStore
+from nanomuse.persona_docs import DOC_NAMES, PersonaDocStore
 from nanomuse.schema import RiskLevel, ToolResult
 from nanomuse.tools.base import BaseTool, CallAssessment, int_arg
 
@@ -43,6 +44,8 @@ class Remember(BaseTool):
 
     def assess(self, args: dict[str, Any]) -> CallAssessment:
         a = super().assess(args)
+        # what is remembered stays and shapes every later turn: a change, not a read
+        a.risk = RiskLevel.MODERATE
         verb = "update memory" if args.get("replaces") else "remember"
         a.summary = f"{verb}: {_short(args.get('content'))}"
         return a
@@ -139,17 +142,95 @@ class Forget(BaseTool):
     async def execute(
         self, memory_id: str | None = None, query: str | None = None, **_: Any
     ) -> ToolResult:
+        # Name what was forgotten: the result is what the person sees in the chat,
+        # and the deletion is in the memory changes, where it can be undone.
         if memory_id:
-            ok = self.store.forget(memory_id)
+            item = self.store.get(memory_id)
+            if item is None:
+                return ToolResult(output=f"No memory with id {memory_id}.")
+            self.store.forget(memory_id)
             return ToolResult(
-                output=f"Forgot {memory_id}." if ok else f"No memory with id {memory_id}."
+                output=(
+                    f"Forgot {item.id}: {item.content}. "
+                    "The deletion is in the memory changes and can be undone."
+                )
             )
         if query:
-            n = self.store.forget_matching(query)
+            items = self.store.matching(query)
+            if not items:
+                return ToolResult(output=f"No memories matched '{query}'.")
+            self.store.forget_matching(query)
+            lines = "\n".join(i.render() for i in items)
             return ToolResult(
-                output=f"Forgot {n} memor{'y' if n == 1 else 'ies'} matching '{query}'."
+                output=(
+                    f"Forgot {len(items)} memor{'y' if len(items) == 1 else 'ies'} "
+                    f"matching '{query}':\n{lines}\n"
+                    "The deletion is in the memory changes and can be undone."
+                )
             )
         return ToolResult.fail("provide memory_id or query")
 
 
-__all__ = ["Forget", "Recall", "Remember"]
+class ProfileDoc(BaseTool):
+    name: str = "profile_doc"
+    description: str = (
+        "Read or update one of your living Markdown documents: `soul` (SOUL.md: your voice and "
+        "habits), `user` (USER.md: durable user profile and preferences), `memory` (MEMORY.md: "
+        "curated project/decision notes), `identity` (IDENTITY.md), or `agents` (AGENTS.md: "
+        "workflow rules). Put each fact in ONE store only, never store secrets, and tell the user "
+        "in one short line when updating."
+    )
+    parameters: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["read", "update"]},
+            "doc": {"type": "string", "enum": list(DOC_NAMES)},
+            "content": {"type": "string"},
+            "mode": {"type": "string", "enum": ["append", "replace"]},
+        },
+        "required": ["action", "doc"],
+    }
+    risk: RiskLevel = RiskLevel.MODERATE
+    docs: PersonaDocStore
+
+    def assess(self, args: dict[str, Any]) -> CallAssessment:
+        action = str(args.get("action") or "read")
+        doc = str(args.get("doc") or "?")
+        if action == "read":
+            return CallAssessment(
+                risk=RiskLevel.SAFE,
+                summary=f"read {doc.upper()}.md",
+            )
+        a = super().assess(args)
+        a.summary = f"update {doc.upper()}.md"
+        return a
+
+    async def execute(
+        self,
+        action: str = "read",
+        doc: str = "user",
+        content: str = "",
+        mode: str = "append",
+        **_: Any,
+    ) -> ToolResult:
+        try:
+            if action == "read":
+                text = self.docs.read(doc)
+                if not text.strip():
+                    return ToolResult(output=f"{doc.upper()}.md is currently empty.")
+                return ToolResult(output=text)
+            if action == "update":
+                if not content.strip():
+                    return ToolResult.fail("content is required for action='update'")
+                saved = self.docs.write(
+                    doc, content, mode="replace" if mode == "replace" else "append"
+                )
+                return ToolResult(
+                    output=f"Updated {saved.name.upper()}.md ({len(saved.content)} chars)."
+                )
+            return ToolResult.fail(f"unknown action: {action}")
+        except ValueError as exc:
+            return ToolResult.fail(str(exc))
+
+
+__all__ = ["Forget", "ProfileDoc", "Recall", "Remember"]

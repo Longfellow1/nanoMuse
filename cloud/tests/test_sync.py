@@ -16,7 +16,7 @@ from nanomuse_cloud.config import Settings
 from nanomuse_cloud.db import Database
 from nanomuse_cloud.senders import LogSender
 from nanomuse_cloud.service import Cloud
-from nanomuse_cloud.sync import LIMITS, clean_attachments, cut_text, valid_id
+from nanomuse_cloud.sync import DETAIL_CAP, LIMITS, clean_attachments, cut_text, valid_id
 
 
 def uid() -> str:
@@ -55,6 +55,7 @@ async def test_state_is_on_by_default_and_round_trips_changes():
     assert r.status_code == 200
     assert r.json() == {
         "enabled": True,
+        "media_enabled": True,
         "cursor": 0,
         "counts": {"conversations": 0, "messages": 0},
         "limits": LIMITS,
@@ -271,6 +272,30 @@ async def test_turning_sync_off_deletes_and_refuses_until_on_again():
     assert (await client.put("/v1/sync/state", json={}, headers=auth(key))).status_code == 400
 
 
+async def test_conversation_sync_has_no_count_caps_by_default():
+    app, client, sender, up, cloud, settings = make()
+    key = await signed_in(client, sender)
+    assert LIMITS["messages"] is None and LIMITS["conversations"] is None
+    st = (await client.get("/v1/sync/state", headers=auth(key))).json()
+    assert st["limits"] == {"messages": None, "text_bytes": LIMITS["text_bytes"], "conversations": None}
+    admin = (await client.get("/v1/admin/sync", headers={"X-Admin-Token": "admin"})).json()
+    assert admin["limits"] == {"messages": None, "text_bytes": LIMITS["text_bytes"], "conversations": None}
+    cids = [uid() for _ in range(5)]
+    r = await client.post(
+        "/v1/sync/changes",
+        json={
+            "device": "a",
+            "conversations": [conv(c, created_at=1000 + i) for i, c in enumerate(cids)],
+            "messages": [msg(uid(), c, created_at=2000 + i) for i, c in enumerate(cids)],
+        },
+        headers=auth(key),
+    )
+    assert r.status_code == 200
+    assert r.json()["accepted"] == 10 and r.json()["rejected"] == []
+    st = (await client.get("/v1/sync/state", headers=auth(key))).json()
+    assert st["counts"] == {"conversations": 5, "messages": 5}
+
+
 async def test_retention_drops_the_oldest_conversations_messages():
     app, client, sender, up, cloud, settings = make()
     key = await signed_in(client, sender)
@@ -402,7 +427,8 @@ def ws_client():
 
 def test_hub_tells_the_other_devices_after_an_accepting_push(ws_client):
     key = ws_sign_up(ws_client, "13800138000")
-    with connect(ws_client, key) as phone, connect(ws_client, key) as pc:
+    pc_key = ws_sign_up(ws_client, "13800138000")
+    with connect(ws_client, key) as phone, connect(ws_client, pc_key) as pc:
         phone.send_json(hello("phone", "phone-1", "Pixel"))
         phone.receive_json()  # welcome
         phone.receive_json()  # devices
@@ -628,10 +654,47 @@ async def test_working_is_presence_kept_ten_minutes_in_memory():
     assert r.status_code == 409 and r.json()["error"]["code"] == "sync_off"
 
 
+async def test_working_carries_state_and_step():
+    """0.31: a `working: true` may say what the run is doing — `state` and `detail` — the
+    state lists it and the frame carries it; a strange state falls back to `working`, a
+    long step is cut, and a `false` clears the line with nothing extra on it."""
+    app, client, sender, up, cloud, settings = make()
+    key = await signed_in(client, sender)
+    main = uid()
+    await client.post("/v1/sync/changes", json={"device": "pixel", "conversations": [conv(main, "main", "Main")]}, headers=auth(key))
+    step = "读文件 config.toml"
+    r = await client.post(
+        "/v1/sync/working",
+        json={"cid": main, "working": True, "device": "pixel", "state": "waiting", "detail": step},
+        headers=auth(key),
+    )
+    assert r.status_code == 204
+    st = (await client.get("/v1/sync/state", headers=auth(key))).json()
+    assert st["working"] == [
+        {"cid": main, "from": "pixel", "device_name": "", "state": "waiting", "detail": step, "at": st["working"][0]["at"]}
+    ]
+
+    # a state the relay does not know reads as `working`; a long step is cut, not refused
+    await client.post(
+        "/v1/sync/working",
+        json={"cid": main, "working": True, "device": "pixel", "state": "dancing", "detail": "x" * 500},
+        headers=auth(key),
+    )
+    st = (await client.get("/v1/sync/state", headers=auth(key))).json()
+    w = st["working"][0]
+    assert w["state"] == "working" and len(w["detail"]) == DETAIL_CAP
+
+    # done: the line goes, nothing of the step survives it
+    await client.post("/v1/sync/working", json={"cid": main, "working": False, "device": "pixel"}, headers=auth(key))
+    st = (await client.get("/v1/sync/state", headers=auth(key))).json()
+    assert st["working"] == []
+
+
 def test_hub_carries_working_to_the_other_devices(ws_client):
     key = ws_sign_up(ws_client, "13800138000")
+    pc_key = ws_sign_up(ws_client, "13800138000")
     headers = {"Authorization": f"Bearer {key}"}
-    with connect(ws_client, key) as phone, connect(ws_client, key) as pc:
+    with connect(ws_client, key) as phone, connect(ws_client, pc_key) as pc:
         phone.send_json(hello("phone", "phone-1", "Pixel"))
         phone.receive_json()  # welcome
         phone.receive_json()  # devices
@@ -785,3 +848,92 @@ async def test_a_revoked_or_reset_key_is_bad_key_not_account_deleted():
         c.execute("UPDATE deleted_keys SET deleted_at=?", (dbmod.now() - dbmod.DELETED_KEYS_TTL_S - 1,))
     r = await client.get("/v1/me", headers=auth(second["api_key"]))
     assert r.json()["error"]["code"] == "bad_key"
+
+
+async def test_media_sync_is_on_by_default_isolates_accounts_and_cleans_up(tmp_path):
+    """Multi-device media/screenshot sync: default ON, only verifies blobs owned by this
+    account, respects the media_enabled toggle without deleting chats, and cleans sync
+    blob_refs when a conversation is deleted."""
+    import hashlib
+
+    app, client, sender, up, cloud, settings = make(media_dir=str(tmp_path / "blobs"))
+    key_a = await signed_in(client, sender, "13800138111", "pixel")
+    key_b = await signed_in(client, sender, "13900139111", "iphone")
+    png_a = b"\x89PNG\r\n\x1a\n" + b"a" * 32
+    png_b = b"\x89PNG\r\n\x1a\n" + b"b" * 32
+    sha_a = hashlib.sha256(png_a).hexdigest()
+    sha_b = hashlib.sha256(png_b).hexdigest()
+
+    assert (await client.put(f"/v1/blobs/{sha_a}", headers={**auth(key_a), "Content-Type": "image/png"}, content=png_a)).status_code == 200
+    assert (await client.put(f"/v1/blobs/{sha_b}", headers={**auth(key_b), "Content-Type": "image/png"}, content=png_b)).status_code == 200
+
+    cid = uid()
+    m1 = uid()
+    # Account A attaches both its own blob and account B's blob: only A's sha256 survives.
+    r = await client.post(
+        "/v1/sync/changes",
+        json={
+            "device": "pixel",
+            "conversations": [conv(cid, "main", "Main")],
+            "messages": [
+                msg(
+                    m1,
+                    cid,
+                    "assistant",
+                    "screenshot",
+                    attachments=[
+                        {"name": "shot.png", "mime": "image/png", "size": len(png_a), "sha256": sha_a},
+                        {"name": "stolen.png", "mime": "image/png", "size": len(png_b), "sha256": sha_b},
+                    ],
+                )
+            ],
+        },
+        headers=auth(key_a),
+    )
+    assert r.status_code == 200 and r.json()["accepted"] == 2
+    out = (await client.get("/v1/sync/changes", headers=auth(key_a))).json()
+    assert out["messages"][0]["attachments"] == [
+        {"name": "shot.png", "mime": "image/png", "size": len(png_a), "sha256": sha_a},
+        {"name": "stolen.png", "mime": "image/png", "size": len(png_b)},
+    ]
+    # Sync reference is pinned under owner=sync:<cid>
+    acc_a = cloud.authenticate(key_a).account_id
+    with cloud.db.tx() as c:
+        ref = c.execute(
+            "SELECT 1 FROM blob_refs WHERE account_id=? AND sha256=? AND owner=?",
+            (acc_a, sha_a, f"sync:{cid}"),
+        ).fetchone()
+        assert ref is not None
+
+    # Turning media sync off strips sha256 on new messages without wiping synced text
+    st = (await client.put("/v1/sync/state", json={"media_enabled": False}, headers=auth(key_a))).json()
+    assert st["enabled"] is True and st["media_enabled"] is False and st["counts"]["messages"] == 1
+    m2 = uid()
+    r = await client.post(
+        "/v1/sync/changes",
+        json={
+            "device": "pixel",
+            "messages": [
+                msg(
+                    m2,
+                    cid,
+                    "user",
+                    "second",
+                    attachments=[{"name": "shot.png", "mime": "image/png", "size": len(png_a), "sha256": sha_a}],
+                )
+            ],
+        },
+        headers=auth(key_a),
+    )
+    assert r.status_code == 200
+    msgs = {m["mid"]: m for m in (await client.get("/v1/sync/changes", headers=auth(key_a))).json()["messages"]}
+    assert msgs[m2]["attachments"] == [{"name": "shot.png", "mime": "image/png", "size": len(png_a)}]
+
+    # Deleting the conversation drops its sync:<cid> blob_ref
+    assert (await client.delete(f"/v1/sync/conversations/{cid}", headers=auth(key_a))).status_code == 200
+    with cloud.db.tx() as c:
+        ref = c.execute(
+            "SELECT 1 FROM blob_refs WHERE account_id=? AND owner=?",
+            (acc_a, f"sync:{cid}"),
+        ).fetchone()
+        assert ref is None

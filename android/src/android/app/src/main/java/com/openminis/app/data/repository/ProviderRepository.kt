@@ -82,6 +82,9 @@ class ProviderRepository(private val context: Context) {
 
     private val prefs: SharedPreferences = context.getSharedPreferences("provider_config", Context.MODE_PRIVATE)
 
+    // nanoMuse: retain the source of the Codex model menu across settings visits and restarts.
+    val codexCatalogues = io.github.nanomuse.models.CodexCatalogueState(prefs)
+
     // [T-android-provider-room-store] Per-row provider config DB. Lives in
     // its own provider.db file so a downgrade to a build that doesn't know
     // about provider tables can't crash the main minis.db open. The legacy
@@ -634,6 +637,12 @@ class ProviderRepository(private val context: Context) {
         )
     }
 
+    // nanoMuse: publish the recovered DB and preference snapshot to existing observers.
+    fun reloadAfterRestoreRecovery() = synchronized(configLock) {
+        _config.value = loadConfig()
+        loadAllThinkingRulesIntoCache()
+    }
+
     fun addInstance(instance: ProviderInstance): Unit = synchronized(configLock) {
         ensureConfigLoaded()
         val config = workingCopy()
@@ -688,6 +697,7 @@ class ProviderRepository(private val context: Context) {
         // Stale from the start so the next background sweep (or an explicit
         // triggerBackgroundRefreshIfStale call) will fetch it.
         invalidateModelCache(instance.id)
+        io.github.nanomuse.sync.ProviderSync.changed(instance.id) // nanoMuse: sync own-key API providers across devices
     }
 
     /**
@@ -801,13 +811,16 @@ class ProviderRepository(private val context: Context) {
             ) {
                 invalidateModelCache(instance.id)
             }
+            io.github.nanomuse.sync.ProviderSync.changed(instance.id) // nanoMuse: sync own-key API providers across devices
         }
     }
 
     fun removeInstance(instanceId: String): Unit = synchronized(configLock) {
         ensureConfigLoaded()
         invalidateModelCache(instanceId)
+        codexCatalogues.remove(instanceId) // nanoMuse: discard the removed provider's menu provenance
         val config = workingCopy()
+        val removedInstance = config.instances.firstOrNull { it.id == instanceId } // nanoMuse: capture before removal for sync tombstone
         val removedEntryIds = config.modelEntries
             .filter { it.providerInstanceId == instanceId }
             .map { it.id }
@@ -836,6 +849,7 @@ class ProviderRepository(private val context: Context) {
             runBlocking { providerDao.deleteThinkingRulesForInstance(instanceId) }
             ThinkingRuleResolver.setCustomRules(instanceId, emptyList())
         }
+        io.github.nanomuse.sync.ProviderSync.removed(instanceId, removedInstance) // nanoMuse: tombstone synced API provider
     }
 
     /**
@@ -1219,6 +1233,9 @@ class ProviderRepository(private val context: Context) {
         }
         config.modelEntries.add(entry)
         saveConfig(config)
+        if (entry.isCustom) {
+            io.github.nanomuse.sync.ProviderSync.changed(entry.providerInstanceId) // nanoMuse: sync custom model list updates
+        }
     }
 
     fun updateEntry(entry: ModelEntry): Unit = synchronized(configLock) {
@@ -2194,13 +2211,28 @@ class ProviderRepository(private val context: Context) {
         if (instance.providerType == ProviderType.openAI
             && instance.credentialType == ProviderCredential.oauth
         ) {
-            // nanoMuse: query live Codex OAuth models with accountId (#475)
-            val accountId = runCatching { com.openminis.app.auth.OpenAIOAuthManager(context, instance.id).accountId }.getOrNull()
-            val models = OpenAIModelsApi.fetchModelsOAuth(apiKey, accountId)
-            if (models.isNotEmpty()) {
-                replaceEntries(instance.id, models)
-                return
+            // nanoMuse: refresh for this account without replacing a known-good menu on an outage.
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val manager = com.openminis.app.auth.OpenAIOAuthManager(context, instance.id)
+                val accountId = runCatching { manager.accountId }.getOrNull()
+                val live = OpenAIModelsApi.fetchLiveModelsOAuth(apiKey, accountId)
+                synchronized(configLock) {
+                    ensureConfigLoaded()
+                    if (_config.value.instances.none { it.id == instance.id }) return@withContext
+                    val currentAccount = runCatching { manager.accountId }.getOrNull()
+                    if (currentAccount != accountId) return@withContext
+                    if (live != null) {
+                        replaceEntries(instance.id, live)
+                        codexCatalogues.recordLive(instance.id, accountId)
+                    } else {
+                        val keepSaved = codexCatalogues.hasLiveFor(instance.id, accountId) &&
+                            entriesFor(instance.id).any { !it.isCustom }
+                        if (!keepSaved) replaceEntries(instance.id, OpenAIModelsApi.fetchModelsOAuth())
+                        codexCatalogues.recordFallback(instance.id, keepSaved)
+                    }
+                }
             }
+            return
         }
 
         // Step 1: Try provider API (requires API key)
@@ -2413,6 +2445,7 @@ class ProviderRepository(private val context: Context) {
     // API Key management
     fun saveApiKey(instanceId: String, key: String) {
         encryptedPrefs.edit().putString("apikey_$instanceId", key).apply()
+        io.github.nanomuse.sync.ProviderSync.changed(instanceId) // nanoMuse: sync API key changes across devices
     }
 
     fun loadApiKey(instanceId: String): String? {

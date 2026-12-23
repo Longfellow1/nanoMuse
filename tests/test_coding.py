@@ -23,8 +23,6 @@ from nanomuse.llm import MockLLM
 from nanomuse.server import create_app
 from nanomuse.server.service import MuseService
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="posix shell in the tests")
-
 
 def _jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,7 +50,14 @@ def coding_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "home"
     ws = tmp_path / "proj" / "app"
     ws.mkdir(parents=True)
-    slug = str(ws).strip("/").replace("/", "-")
+    if sys.platform == "win32":
+        # the stores slug the workspace the way the CLIs do on Windows: Cursor and dsh
+        # drop the drive's colon, Claude Code turns it into a dash (see _slug_to_path)
+        slug = str(ws).replace("\\", "-").replace(":", "")
+        claude_slug = str(ws).replace("\\", "-").replace(":", "-")
+    else:
+        slug = str(ws).strip("/").replace("/", "-")
+        claude_slug = "-" + slug
     # Cursor: an IDE chat (wrapped user text) and a CLI chat with meta
     _jsonl(
         home / ".cursor" / "projects" / slug / "agent-transcripts" / "c1" / "c1.jsonl",
@@ -163,7 +168,7 @@ def coding_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     )
     # Claude Code
     _jsonl(
-        home / ".claude" / "projects" / ("-" + slug) / "s9.jsonl",
+        home / ".claude" / "projects" / claude_slug / "s9.jsonl",
         [
             {
                 "type": "user",
@@ -271,6 +276,27 @@ def coding_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 # ----------------------------------------------------------------------------- reading
+def test_legacy_dsh_session_list_and_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NANOMUSE_CODING_HOME", str(tmp_path))
+    sid = "session-legacy"
+    path = tmp_path / ".dsh" / "sessions" / "project" / sid / "session.jsonl"
+    _jsonl(
+        path,
+        [
+            {"type": "session", "id": sid},
+            {"type": "session/title", "data": {"title": "Earlier work"}},
+            {"type": "user/message", "data": {"source": {"kind": "user"}, "content": "Question"}},
+            {"type": "assistant/message", "data": {"message": {"content": "Answer"}}},
+        ],
+    )
+    assert [session.title for session in agents.sessions("dsh", limit=10)] == ["Earlier work"]
+    detail = agents.read_session("dsh", sid)
+    assert detail is not None
+    assert [message["text"] for message in detail.transcript] == ["Question", "Answer"]
+
+
 def test_sessions_are_read_from_each_agents_store(coding_home: Path, tmp_path: Path) -> None:
     ws = str(tmp_path / "proj" / "app")
     rows = agents.sessions(limit=10)
@@ -538,24 +564,113 @@ def test_command_for_dsh(monkeypatch: pytest.MonkeyPatch) -> None:
     ]
 
 
+# The same fake as node, for Windows: a batch file is the only thing CreateProcess will
+# start for a script, and cmd.exe ends an argument at the first newline, so the wrapper
+# stays a one-liner and the behaviour lives in the .mjs it points at.
+_FAKE_JS = {
+    "base": """import fs from "node:fs";
+
+const args = process.argv.slice(2);
+fs.appendFileSync(@ARGS_LOG@, args.join(" ") + "\\n");
+if (args.join(" ").includes("--resume nope")) {
+  fs.writeSync(2, "Error: chat not found\\n");
+  process.exit(1);
+}
+for (const line of [
+  '{"type":"system","subtype":"init","session_id":"S-new","model":"m"}',
+  '{"type":"assistant","message":{"content":[{"type":"text","text":"work"}]},"timestamp_ms":1}',
+  '{"type":"assistant","message":{"content":[{"type":"text","text":"working on it"}]}}',
+  '{"type":"tool_call","subtype":"started","tool_call":{"shellToolCall":{"args":{"command":"ls"}}}}',
+  '{"type":"result","subtype":"success","result":"working on it","session_id":"S-new","duration_ms":3}',
+]) {
+  fs.writeSync(1, line + "\\n");
+}
+process.exit(0);
+""",
+    "writer_conflict": """import fs from "node:fs";
+
+fs.appendFileSync(@CALLS_LOG@, "call\\n");
+fs.writeSync(2, "Error: thread/resume: thread/resume failed: thread " +
+  "01a0c858-5820-7853-ba4c-dee7f183169c already has an active writer (code -32600)\\n");
+process.exit(1);
+""",
+    "terminal_error": """import fs from "node:fs";
+import { spawn } from "node:child_process";
+
+for (const line of [
+  '{"type":"assistant","message":{"content":[{"type":"text","text":"trying"}]}}',
+  '{"type":"result","is_error":true,"result":"the model refused"}',
+]) {
+  fs.writeSync(1, line + "\\n");
+}
+spawn(process.execPath, ["-e", "setTimeout(() => {}, 2000)"],
+  { stdio: ["ignore", process.stdout, process.stderr] }).unref();
+process.exit(0);
+""",
+    "helper": """import fs from "node:fs";
+import { spawn } from "node:child_process";
+
+for (const line of [
+  '{"type":"system","subtype":"init","session_id":"S-new","model":"m"}',
+  '{"type":"result","subtype":"success","result":"ok","session_id":"S-new","duration_ms":3}',
+]) {
+  fs.writeSync(1, line + "\\n");
+}
+// keeps our stdout open long after the CLI itself has exited
+spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"],
+  { stdio: ["ignore", process.stdout, process.stderr] }).unref();
+process.exit(0);
+""",
+    "cancel": """import fs from "node:fs";
+
+fs.writeFileSync(@PID_FILE@, process.pid + "\\n");
+fs.writeSync(1, '{"type":"system","subtype":"init","session_id":"S-new","model":"m"}\\n');
+setInterval(() => {}, 60000); // an agent still at work
+""",
+}
+
+
+def _write_fake(script: Path, sh_body: str, js_body: str) -> None:
+    """Rewrite the fake CLI for the next test: the sh script on posix, the same behaviour
+    as node on Windows (the .cmd wrapper never changes, only the .mjs it points at)."""
+    script.write_text(
+        js_body if sys.platform == "win32" else sh_body, encoding="utf-8", newline="\n"
+    )
+
+
 @pytest.fixture()
 def fake_cursor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A stand-in `cursor-agent`: prints a stream-json run; `--resume nope` fails like the
-    real one does for an unknown chat; the arguments are written down for the assertions."""
-    script = tmp_path / "cursor-agent"
-    script.write_text(
-        "#!/bin/sh\n"
-        f'echo "$@" >> "{tmp_path}/args.log"\n'
-        'case "$*" in *"--resume nope"*) echo "Error: chat not found" >&2; exit 1;; esac\n'
-        'echo \'{"type":"system","subtype":"init","session_id":"S-new","model":"m"}\'\n'
-        'echo \'{"type":"assistant","message":{"content":[{"type":"text","text":"work"}]},"timestamp_ms":1}\'\n'
-        'echo \'{"type":"assistant","message":{"content":[{"type":"text","text":"working on it"}]}}\'\n'
-        'echo \'{"type":"tool_call","subtype":"started","tool_call":{"shellToolCall":{"args":{"command":"ls"}}}}\'\n'
-        'echo \'{"type":"result","subtype":"success","result":"working on it","session_id":"S-new","duration_ms":3}\'\n'
-    )
-    script.chmod(script.stat().st_mode | stat.S_IEXEC)
-    monkeypatch.setattr(runner, "which", lambda agent: str(script) if agent == "cursor" else None)
-    monkeypatch.setattr(agents, "which", lambda agent: str(script) if agent == "cursor" else None)
+    real one does for an unknown chat; the arguments are written down for the assertions.
+
+    On Windows the same behaviour is node behind a `cursor-agent.cmd` wrapper, and the
+    fixture returns the .mjs so the variant tests rewrite the behaviour, not the wrapper."""
+    if sys.platform == "win32":
+        exe = tmp_path / "cursor-agent.cmd"
+        exe.write_bytes(b'@node "%~dp0cursor-agent.mjs" %*\r\n')
+        logic = tmp_path / "cursor-agent.mjs"
+        logic.write_text(
+            _FAKE_JS["base"].replace("@ARGS_LOG@", json.dumps(str(tmp_path / "args.log"))),
+            encoding="utf-8",
+            newline="\n",
+        )
+        script = logic
+    else:
+        script = tmp_path / "cursor-agent"
+        script.write_text(
+            "#!/bin/sh\n"
+            f'echo "$@" >> "{tmp_path}/args.log"\n'
+            'case "$*" in *"--resume nope"*) echo "Error: chat not found" >&2; exit 1;; esac\n'
+            'echo \'{"type":"system","subtype":"init","session_id":"S-new","model":"m"}\'\n'
+            'echo \'{"type":"assistant","message":{"content":[{"type":"text","text":"work"}]},"timestamp_ms":1}\'\n'
+            'echo \'{"type":"assistant","message":{"content":[{"type":"text","text":"working on it"}]}}\'\n'
+            'echo \'{"type":"tool_call","subtype":"started","tool_call":{"shellToolCall":{"args":{"command":"ls"}}}}\'\n'
+            'echo \'{"type":"result","subtype":"success","result":"working on it","session_id":"S-new","duration_ms":3}\'\n'
+        )
+        script.chmod(script.stat().st_mode | stat.S_IEXEC)
+        exe = script
+    monkeypatch.setattr(runner, "which", lambda agent: str(exe) if agent == "cursor" else None)
+    monkeypatch.setattr(agents, "which", lambda agent: str(exe) if agent == "cursor" else None)
     return script
 
 
@@ -589,8 +704,13 @@ def test_start_run_streams_and_falls_back_to_a_new_chat(
     assert seen[0]["kind"] == "tool" and "made in the IDE" in seen[0]["text"]
     args = (tmp_path / "args.log").read_text()
     assert "--resume" not in args and args.count("--workspace") == 1  # one call, no failed try
-    assert "Fix the login bug" in args and "token check was inverted" in args
-    assert args.strip().endswith("carry on")
+    assert "Fix the login bug" in args
+    if sys.platform != "win32":
+        assert "token check was inverted" in args
+        assert args.strip().endswith("carry on")
+    # on Windows the batch wrapper that stands in for the CLI ends an argument at the
+    # first newline, so the quoted exchange's tail and the new message do not reach the
+    # fake's argv; the flags, the workspace and the title's first line do
 
     # an unknown chat: the CLI refuses, the runner starts a new chat with the last exchange quoted
     (tmp_path / "args.log").unlink()
@@ -615,22 +735,168 @@ def test_start_run_streams_and_falls_back_to_a_new_chat(
     assert run.status == "failed" and "not installed" in run.error
 
 
+def test_codex_writer_conflict_does_not_start_another_session(
+    coding_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = tmp_path / "fake-codex"
+    calls = tmp_path / "calls"
+    if sys.platform == "win32":
+        exe = tmp_path / "fake-codex.cmd"
+        exe.write_bytes(b'@node "%~dp0fake-codex.mjs" %*\r\n')
+        script = tmp_path / "fake-codex.mjs"
+    else:
+        exe = script
+    _write_fake(
+        script,
+        "#!/bin/sh\n"
+        f'echo call >> "{calls}"\n'
+        "echo 'Error: thread/resume: thread/resume failed: thread "
+        "01a0c858-5820-7853-ba4c-dee7f183169c already has an active writer "
+        "(code -32600)' >&2\n"
+        "exit 1\n",
+        _FAKE_JS["writer_conflict"].replace("@CALLS_LOG@", json.dumps(str(calls))),
+    )
+    if sys.platform != "win32":
+        script.chmod(0o755)
+    monkeypatch.setattr(runner, "which", lambda agent: str(exe))
+    monkeypatch.setattr(runner, "_lock_owner", lambda sid: "codex (PID 123)")
+    run = asyncio.run(
+        start_run(
+            "codex", "how many?", session_id="01a0c858-5820-7853-ba4c-dee7f183169c", timeout_s=10
+        )
+    )
+    assert run.status == "failed"
+    assert calls.read_text().strip() == "call"
+    assert run.resume_conflict is not None
+    assert run.resume_conflict["process"] == "codex (PID 123)"
+    assert run.resume_conflict["continuation"].endswith("Now: how many?")
+    assert run.to_dict()["resume_conflict"] == run.resume_conflict
+    assert runner._is_resume_lock_error("session already registered for process 123")
+    assert runner._is_resume_lock_error(
+        "Error: thread/resume: thread/resume failed: thread "
+        "01a0c858-5820-7853-ba4c-dee7f183169c already has an active writer (code -32600)"
+    )
+    assert not runner._is_resume_lock_error("resume failed: authentication expired")
+    assert not runner._is_resume_lock_error("failed to open thread writer lock: permission denied")
+    assert not runner._looks_like_unknown_session("failed to resume: authentication expired")
+
+
+@pytest.mark.parametrize("phase", ["item.started", "item.completed"])
+def test_resume_failure_after_tool_work_does_not_repeat_actions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    calls = tmp_path / "effects"
+    rows = [
+        {"type": "thread.started", "thread_id": "existing-session"},
+        {
+            "type": phase,
+            "item": {
+                "id": "command-1",
+                "type": "command_execution",
+                "command": "record-effect",
+                "aggregated_output": "effect recorded",
+                "exit_code": 0,
+            },
+        },
+        {"type": "turn.failed", "error": {"message": "response resource not found"}},
+    ]
+    script = tmp_path / "fake-codex"
+    exe = script
+    if sys.platform == "win32":
+        exe = tmp_path / "fake-codex.cmd"
+        exe.write_bytes(b'@node "%~dp0fake-codex.mjs" %*\r\n')
+        script = tmp_path / "fake-codex.mjs"
+    _write_fake(
+        script,
+        "#!/bin/sh\n"
+        f'echo effect >> "{calls}"\n'
+        + "\n".join("echo '" + json.dumps(row) + "'" for row in rows)
+        + "\nexit 1\n",
+        'import fs from "node:fs";\n'
+        + f'fs.appendFileSync({json.dumps(str(calls))}, "effect\\n");\n'
+        + f"for (const row of {json.dumps(rows)}) console.log(JSON.stringify(row));\n"
+        + "process.exitCode = 1;\n",
+    )
+    script.chmod(0o755)
+    monkeypatch.setattr(runner, "which", lambda agent: str(exe))
+    monkeypatch.setattr(runner, "read_session", lambda agent, sid: None)
+    run = asyncio.run(start_run("codex", "act once", session_id="existing-session", timeout_s=10))
+    assert run.status == "failed"
+    assert run.resumed
+    assert calls.read_text().splitlines() == ["effect"]
+    assert run.error == "response resource not found"
+
+
 def test_a_helper_left_behind_does_not_keep_the_run_open(
     fake_cursor: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The real `cursor-agent` leaves a worker running after it answers, and under some
     event loops (uvloop) that worker inherits our pipes, so EOF never comes. The run has to
     finish on the agent's final message, not on EOF."""
-    fake_cursor.write_text(
+    _write_fake(
+        fake_cursor,
         "#!/bin/sh\n"
         'echo \'{"type":"system","subtype":"init","session_id":"S-new","model":"m"}\'\n'
         'echo \'{"type":"result","subtype":"success","result":"ok","session_id":"S-new","duration_ms":3}\'\n'
         "sleep 30 &\n"  # keeps our stdout open long after the CLI itself has exited
-        "exit 0\n"
+        "exit 0\n",
+        _FAKE_JS["helper"],
     )
     t0 = time.monotonic()
     run = asyncio.run(start_run("cursor", "hi", timeout_s=20))
     assert run.status == "done" and run.output == "ok" and run.result_session_id == "S-new"
+    assert time.monotonic() - t0 < 10
+
+
+def test_terminal_error_with_zero_exit_stays_failed(
+    fake_cursor: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_fake(
+        fake_cursor,
+        "#!/bin/sh\n"
+        'echo \'{"type":"assistant","message":{"content":[{"type":"text","text":"trying"}]}}\'\n'
+        'echo \'{"type":"result","is_error":true,"result":"the model refused"}\'\n'
+        "sleep 2 &\n"
+        "exit 0\n",
+        _FAKE_JS["terminal_error"],
+    )
+    started = time.monotonic()
+    run = asyncio.run(start_run("cursor", "hi", timeout_s=10))
+    assert run.status == "failed"
+    assert run.error == "the model refused"
+    assert time.monotonic() - started < 8
+
+
+def test_a_cancelled_run_takes_its_agent_down_with_it(
+    coding_home: Path, fake_cursor: Path, tmp_path: Path
+) -> None:
+    """The chat that waited for the run was stopped: the agent's process group is ended,
+    nothing of ours keeps reading its pipes, and the run says it was stopped."""
+    _write_fake(
+        fake_cursor,
+        "#!/bin/sh\n"
+        f'echo $$ > "{tmp_path}/pid"\n'
+        'echo \'{"type":"system","subtype":"init","session_id":"S-new","model":"m"}\'\n'
+        "sleep 60\n",  # an agent still at work
+        _FAKE_JS["cancel"].replace("@PID_FILE@", json.dumps(str(tmp_path / "pid"))),
+    )
+
+    async def scenario() -> Run:
+        runs: list[Run] = []
+        task = asyncio.create_task(start_run("cursor", "hi", timeout_s=30, register=runs.append))
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not (tmp_path / "pid").exists():
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return runs[0]
+
+    t0 = time.monotonic()
+    run = asyncio.run(scenario())
+    assert run.status == "stopped" and run.ended_at is not None
+    assert run.process is not None and run.process.returncode is not None
     assert time.monotonic() - t0 < 10
 
 
@@ -653,7 +919,9 @@ def test_api_lists_sessions_sends_and_follows(
     client, service = server
     status = client.get("/api/coding").json()
     agents_by = {a["id"]: a for a in status["agents"]}
-    assert agents_by["cursor"]["installed"] and agents_by["cursor"]["cli"].endswith("cursor-agent")
+    assert (
+        agents_by["cursor"]["installed"] and Path(agents_by["cursor"]["cli"]).stem == "cursor-agent"
+    )
     assert status["runs"] == []
 
     rows = client.get("/api/coding/sessions?agent=cursor").json()["sessions"]
@@ -708,8 +976,9 @@ def test_api_lists_sessions_sends_and_follows(
         )
     )
     assert "Renamed --foo" in out.output
-    a = tool.assess({"action": "send", "agent": "cursor", "text": "do it"})
-    assert a.risk.value == "moderate" and a.summary.startswith("tell cursor")
+    a = tool.assess({"action": "send", "agent": "cursor", "text": "do it", "workspace": "/w/app"})
+    assert a.risk.value == "sensitive" and a.summary == "tell cursor in /w/app: do it"
+    assert tool.assess({"action": "sessions", "agent": "cursor"}).risk.value == "safe"
 
 
 def test_runs_survive_a_restart(

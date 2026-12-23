@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import tomllib
 from collections.abc import Coroutine
 from datetime import datetime
@@ -16,6 +17,7 @@ from typing import Annotated, Any
 import typer
 from pydantic import ValidationError
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.prompt import Prompt
 from rich.table import Table
 
@@ -27,8 +29,10 @@ from nanomuse.config import (
     Settings,
     find_config_file,
     load_settings,
+    read_toml,
     unknown_keys,
 )
+from nanomuse.gemini_cli import gemini_app
 
 app = typer.Typer(
     name="nanomuse",
@@ -38,6 +42,11 @@ app = typer.Typer(
     pretty_exceptions_show_locals=False,
 )
 goals_app = typer.Typer(help="Manage long-term goals.", no_args_is_help=True)
+goals_contract_app = typer.Typer(
+    help="Manage host-confirmed evaluation contracts for goals.",
+    no_args_is_help=True,
+)
+goals_app.add_typer(goals_contract_app, name="contract")
 reminders_app = typer.Typer(help="Reminders and routines.", no_args_is_help=True)
 triggers_app = typer.Typer(
     help="Triggers: work that starts from new mail, a calendar event or a webhook.",
@@ -70,6 +79,7 @@ app.add_typer(config_app, name="config")
 app.add_typer(phone_app, name="phone")
 app.add_typer(channels_app, name="channels")
 app.add_typer(chatgpt_app, name="chatgpt")
+app.add_typer(gemini_app, name="gemini")
 
 console = Console()
 
@@ -93,8 +103,10 @@ def _root(
 ) -> None:
     """nanoMuse: an open-source personal agent for every device you own. This is its runtime: the agent, the Sentinel that decides what may run, and the web app."""
     from nanomuse import loopback
+    from nanomuse.stdio import utf8_console
 
     loopback.install()  # Windows: a self-pipe that fails with a reason instead of hanging
+    utf8_console()  # a console whose code page is not UTF-8 still prints the report
 
 
 ConfigOpt = Annotated[Path | None, typer.Option("--config", "-c", help="Path to config.toml")]
@@ -110,7 +122,7 @@ def _settings(config: Path | None, auto: bool = False) -> Settings:
     except FileNotFoundError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1) from exc
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         where = find_config_file(config)
         console.print(f"[red]config.toml is not valid TOML[/red] ({where}): {exc}")
         raise typer.Exit(1) from exc
@@ -249,10 +261,16 @@ async def _slash(cmd: str, muse) -> bool:  # noqa: ANN001
         return True
     if name == "help":
         console.print(
-            "/reset – clear conversation   /memory – list memories   /goals – list goals\n"
-            "/audit [n] – recent audit entries   /tools – list tools   /tainted – taint status\n"
-            "/permissions – what you allowed   /revoke <key> – take one back\n"
-            "/forget-approvals – clear every granted permission   /exit – quit"
+            "/reset             clear the conversation\n"
+            "/memory            list memories\n"
+            "/goals             list goals\n"
+            "/audit [n]         the last n audit entries (10)\n"
+            "/tools             list tools\n"
+            "/tainted           taint status\n"
+            "/permissions       what you allowed\n"
+            "/revoke <key>      take one back\n"
+            "/forget-approvals  clear every granted permission\n"
+            "/exit              quit"
         )
     elif name == "reset":
         muse.agent.reset()
@@ -340,8 +358,12 @@ def daemon(
                 for goal in active:
                     console.print(f"[bold]▶ {goal.id}: {goal.title}[/bold]")
                     try:
-                        summary = await muse.advance_goal(goal.id)
-                        console.print(summary)
+                        from nanomuse import prompts
+
+                        summary = await muse.advance_goal(goal.id, source="cli_daemon")
+                        _quiet, shown = prompts.split_quiet(summary or "")
+                        if shown:
+                            console.print(shown)
                     except Exception as exc:  # noqa: BLE001
                         console.print(f"[red]{goal.id} failed: {exc}[/red]")
             if once:
@@ -485,13 +507,22 @@ def goals_run(
     settings = _settings(config, auto)
 
     async def _run() -> None:
+        from nanomuse import prompts
         from nanomuse.app import NanoMuseApp
         from nanomuse.console import ConsoleUI
+        from nanomuse.schema import Role
 
         ui = ConsoleUI(console, show_thinking=show_thinking, name=settings.agent.name)
         _banner(settings)
         async with NanoMuseApp(settings, ui) as muse:
-            await muse.advance_goal(goal_id)
+            summary = await muse.advance_goal(goal_id, source="cli_run")
+            _quiet, shown = prompts.split_quiet(summary or "")
+            if shown and (
+                not muse.agent.messages
+                or muse.agent.messages[-1].role != Role.ASSISTANT
+                or not (muse.agent.messages[-1].content or "").strip()
+            ):
+                console.print(shown, soft_wrap=True)
 
     _run_async(_run())
 
@@ -514,6 +545,163 @@ def goals_delete(goal_id: str, config: ConfigOpt = None) -> None:
     s = _settings(config)
     ok = GoalStore(s.goals_db).delete(goal_id)
     console.print("deleted" if ok else f"[red]no goal {goal_id}[/red]")
+
+
+@goals_app.command("shadow")
+def goals_shadow(
+    config: ConfigOpt = None,
+    goal_id: Annotated[
+        str | None, typer.Option("--goal-id", help="Only runs for this goal")
+    ] = None,
+    limit: Annotated[int, typer.Option("--limit", min=1, help="Recent discrepancies to show")] = 20,
+    json_output: Annotated[bool, typer.Option("--json", help="Print JSON")] = False,
+) -> None:
+    """Summarize the read-only goal shadow ledger without changing it."""
+    from nanomuse.goals.shadow import summarize_shadow_runs
+
+    s = _settings(config)
+    db_path = s.goal_shadow_db
+    try:
+        summary = summarize_shadow_runs(db_path, goal_id=goal_id, limit=limit)
+    except (sqlite3.Error, OSError) as exc:
+        console.print(
+            f"[red]cannot read shadow ledger {rich_escape(str(db_path))}: "
+            f"{rich_escape(str(exc))}[/red]"
+        )
+        raise typer.Exit(1) from None
+
+    if json_output:
+        console.print_json(json.dumps(summary, ensure_ascii=False))
+        return
+
+    if not summary["exists"]:
+        console.print(f"No shadow ledger at {rich_escape(str(db_path))}. Nothing was created.")
+        return
+
+    table = Table(title="Goal shadow")
+    table.add_column("Metric")
+    table.add_column("Value", justify="right")
+    table.add_row("Ledger", rich_escape(str(db_path)))
+    table.add_row("Runs", str(summary["total_runs"]))
+    verdicts = ", ".join(
+        f"{rich_escape(kind)} {count}" for kind, count in sorted(summary["by_verdict"].items())
+    )
+    table.add_row("By verdict", verdicts or "-")
+    table.add_row("False completions (done + replan)", str(summary["false_completions"]))
+    table.add_row("Unknown verdict runs", str(summary["unknown_runs"]))
+    kinds = ", ".join(
+        f"{rich_escape(kind)} {count}" for kind, count in summary["evidence_kinds"].items()
+    )
+    table.add_row("Evidence kinds", kinds)
+    table.add_row("Conflicts", str(summary["conflicts"]))
+    table.add_row("Observation loss", str(summary["observation_loss"]))
+    table.add_row("Skipped records", str(summary["skipped_records"]))
+    console.print(table)
+
+    if summary["total_runs"] == 0:
+        console.print("No shadow runs recorded.")
+        return
+    if not summary["recent_discrepancies"]:
+        console.print("No recent done runs need review.")
+        return
+
+    recent = Table(title="Recent discrepancies")
+    recent.add_column("Run")
+    recent.add_column("Attempt", justify="right")
+    recent.add_column("Verdict")
+    recent.add_column("Decision")
+    recent.add_column("Reason")
+    for item in summary["recent_discrepancies"]:
+        recent.add_row(
+            rich_escape(str(item["run_id"])),
+            str(item["attempt"]),
+            rich_escape(str(item["verdict"])),
+            rich_escape(str(item["decision"])),
+            rich_escape(str(item["decision_reason"])),
+        )
+    console.print(recent)
+
+
+@goals_contract_app.command("show")
+def goals_contract_show(goal_id: str, config: ConfigOpt = None) -> None:
+    """Show the host-confirmed evaluation contract for a goal."""
+    from nanomuse.goals import GoalStore
+    from nanomuse.goals.contracts import serialize_contract
+
+    s = _settings(config)
+    store: GoalStore | None = None
+    try:
+        store = GoalStore(s.goals_db)
+        contract = store.get_contract(goal_id)
+        if contract is None:
+            console.print(f"[red]no contract for {goal_id}[/red]")
+            raise typer.Exit(1)
+        rendered = json.dumps(
+            json.loads(serialize_contract(contract)), indent=2, ensure_ascii=False
+        )
+    except (OSError, json.JSONDecodeError, ValueError, sqlite3.Error) as exc:
+        console.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(1) from None
+    finally:
+        if store is not None:
+            store.close()
+    typer.echo(rendered)
+
+
+@goals_contract_app.command("set")
+def goals_contract_set(
+    goal_id: str,
+    file: Annotated[Path, typer.Option("--file", help="Path to a contract JSON file.")],
+    config: ConfigOpt = None,
+) -> None:
+    """Attach or revise a host-confirmed evaluation contract from a JSON file."""
+    from nanomuse.goals import GoalStore
+    from nanomuse.goals.evaluation import contract_from_dict
+
+    s = _settings(config)
+    store: GoalStore | None = None
+    try:
+        raw = json.loads(file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("contract JSON must be an object")
+        payload = dict(raw)
+        payload.setdefault("goal_id", goal_id)
+        store = GoalStore(s.goals_db)
+        if "revision" not in payload:
+            payload["revision"] = store.get_highest_contract_revision(goal_id) + 1
+        contract = contract_from_dict(payload)
+        store.set_contract(goal_id, contract)
+    except (OSError, json.JSONDecodeError, ValueError, OverflowError, sqlite3.Error) as exc:
+        console.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(1) from None
+    finally:
+        if store is not None:
+            store.close()
+    console.print(
+        f"saved contract for {goal_id} (revision={contract.revision}, criteria={len(contract.criteria)})"
+    )
+
+
+@goals_contract_app.command("clear")
+def goals_contract_clear(goal_id: str, config: ConfigOpt = None) -> None:
+    """Remove the evaluation contract attached to a goal."""
+    from nanomuse.goals import GoalStore
+
+    s = _settings(config)
+    store: GoalStore | None = None
+    try:
+        store = GoalStore(s.goals_db)
+        ok = store.delete_contract(goal_id)
+    except (OSError, sqlite3.Error) as exc:
+        console.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(1) from None
+    finally:
+        if store is not None:
+            store.close()
+    if not ok:
+        console.print(f"[red]no contract for {goal_id}[/red]")
+        raise typer.Exit(1)
+    console.print(f"cleared contract for {goal_id}")
 
 
 # ============================================================================ calendar
@@ -921,19 +1109,21 @@ def triggers_list(
 
 @triggers_app.command("add")
 def triggers_add(
-    kind: Annotated[str, typer.Argument(help="mail | event | hook")],
+    kind: Annotated[str, typer.Argument(help="mail | event | hook | device")],
     text: Annotated[str, typer.Argument(help="What to do each time it fires")],
     config: ConfigOpt = None,
     match: Annotated[
         str,
         typer.Option(
-            help="Words that must all appear in the sender/subject (mail) or title/place "
-            "(event); a name for a hook. Empty: anything."
+            help="Words that must all appear in the sender/subject (mail), title/place "
+            "(event) or the device's name and kind (device); a name for a hook. "
+            "Empty: anything."
         ),
     ] = "",
     lead: Annotated[int, typer.Option(help="event: minutes before the start")] = 30,
 ) -> None:
-    """Add a trigger. Mail triggers need the email connector, event triggers a calendar."""
+    """Add a trigger. Mail triggers need the email connector, event triggers a calendar,
+    device triggers a signed-in Cloud account with the hub on."""
     from nanomuse.triggers import TriggerStore
 
     s = _settings(config)
@@ -943,6 +1133,18 @@ def triggers_add(
     if kind == "event" and not (s.connectors.calendar.enabled and s.connectors.calendar.feeds):
         console.print("[red]no calendar feed is set up (connectors.calendar)[/red]")
         raise typer.Exit(1)
+    if kind == "device":
+        if not s.hub.enabled:
+            console.print("[red]the hub is turned off (hub.enabled)[/red]")
+            raise typer.Exit(1)
+        from nanomuse.cloud import CLOUD_KEY
+        from nanomuse.vault import CredentialVault
+
+        if not CredentialVault(s.vault_file, s.vault_key_file).get(CLOUD_KEY):
+            # the same gate as the app and the server (NanoMuseApp.trigger_kinds): with no
+            # Cloud key no hub session opens, so the trigger would never fire
+            console.print("[red]join the hub first: sign in to nanoMuse Cloud in the app[/red]")
+            raise typer.Exit(1)
     try:
         item = TriggerStore(s.triggers_db).create(kind, text, match=match, lead_minutes=lead)
     except ValueError as exc:
@@ -1568,6 +1770,14 @@ def version() -> None:
     console.print(f"nanomuse {__version__}")
 
 
+@app.command("watch-stdio", hidden=True)
+def watch_stdio() -> None:
+    """Serve a single bounded request from the desktop public watch reader."""
+    from nanomuse.server.watch_stdio import main
+
+    main()
+
+
 @app.command()
 def mcp(config: ConfigOpt = None) -> None:
     """Serve this computer's screen and hands over MCP on stdio (for the desktop app).
@@ -1637,9 +1847,8 @@ async def _doctor(settings: Settings, check_model: bool) -> None:
     line(settings.source != "defaults+env" or None, f"config: {settings.source}")
     if settings.source and settings.source != "defaults+env":
         try:
-            with open(settings.source, "rb") as fh:
-                stray = unknown_keys(tomllib.load(fh))
-        except (OSError, tomllib.TOMLDecodeError):
+            stray = unknown_keys(read_toml(Path(settings.source)))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
             stray = []
         if stray:
             shown = ", ".join(stray[:6]) + (" …" if len(stray) > 6 else "")

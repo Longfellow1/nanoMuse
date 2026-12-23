@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import socket
 import time
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,8 @@ from nanomuse.tools.browser_backends import (
     BrowserBackend,
     BrowserProfile,
     DeviceBackend,
+    PlaywrightBackend,
+    _PinnedPublicSocksProxy,
     profile_named,
 )
 
@@ -200,6 +203,99 @@ async def test_actions_produce_the_same_summary_and_frames_on_any_backend(tmp_pa
     assert not res.ok and "no longer on the page" in (res.error or "")
 
 
+async def test_navigate_refuses_localhost_redirects_and_private_final_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    backend = FakeBackend()
+    tool, _ = tool_with(backend, tmp_path)
+    monkeypatch.setattr(
+        "nanomuse.tools.browser._is_private_host",
+        lambda host: host in {"localhost", "127.0.0.1", "10.0.0.8"},
+    )
+
+    local = await tool.execute(action="navigate", url="http://localhost:8000/admin")
+    assert not local.ok and "private or local" in (local.error or "")
+    assert not any(call[0] == "goto" for call in backend.calls)
+
+    async def redirected(_url: str) -> None:
+        backend.calls.append(("goto", "https://public.example/redirect"))
+        backend.page_url = "http://10.0.0.8/secrets"
+
+    monkeypatch.setattr(backend, "goto", redirected)
+    redirect = await tool.execute(action="navigate", url="https://public.example/redirect")
+    assert not redirect.ok and "final URL" in (redirect.error or "")
+
+    async def rebound(_url: str) -> None:
+        backend.page_url = "http://127.0.0.1/internal"
+
+    monkeypatch.setattr(backend, "goto", rebound)
+    final = await tool.execute(action="navigate", url="https://public.example/final")
+    assert not final.ok and "127.0.0.1" in (final.error or "")
+
+
+async def test_playwright_checks_redirects_and_connects_to_the_validated_address(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = PlaywrightBackend(tmp_path / "profile")
+
+    class Context:
+        handler: Any = None
+
+        async def route(self, _pattern: str, handler: Any) -> None:
+            self.handler = handler
+
+    class Route:
+        def __init__(self, url: str) -> None:
+            self.request = type("Request", (), {"url": url})()
+            self.continued = False
+            self.aborted = False
+
+        async def continue_(self) -> None:
+            self.continued = True
+
+        async def abort(self, _reason: str) -> None:
+            self.aborted = True
+
+    context = Context()
+    backend._context = context
+
+    async def guard(url: str) -> bool:
+        return "10.0.0.8" not in url
+
+    await backend.set_url_guard(guard)
+    public = Route("https://public.example/redirect")
+    private = Route("http://10.0.0.8/secrets")
+    await context.handler(public)
+    await context.handler(private)
+    assert public.continued and not public.aborted
+    assert private.aborted and not private.continued
+
+    proxy = _PinnedPublicSocksProxy()
+    loop = asyncio.get_running_loop()
+    answers: list[tuple[Any, ...]] = [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", 443))
+    ]
+
+    async def resolve(*_args: Any, **_kwargs: Any) -> list[tuple[Any, ...]]:
+        return answers
+
+    connections: list[tuple[str, int, int, int]] = []
+
+    async def connect(host: str, port: int, **kwargs: Any) -> tuple[Any, Any]:
+        connections.append((host, port, kwargs["family"], kwargs["flags"]))
+        return object(), object()
+
+    monkeypatch.setattr(loop, "getaddrinfo", resolve)
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    await proxy._open_public("public.example", 443)
+    assert connections == [("93.184.216.34", 443, socket.AF_INET, socket.AI_NUMERICHOST)]
+
+    answers.append((socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.0.0.8", 443)))
+    with pytest.raises(PermissionError, match="private or local"):
+        await proxy._open_public("rebound.example", 443)
+    assert len(connections) == 1
+
+
 async def test_fetch_and_profile_actions(tmp_path: Path):
     backend = FakeBackend()
     tool, _ = tool_with(backend, tmp_path)
@@ -234,6 +330,21 @@ def test_sentinel_view_of_actions(tmp_path: Path):
     assert (
         tool.assess({"action": "type", "index": 1, "text": "hello"}).summary == "browser.type hello"
     )
+
+
+async def test_two_screenshots_in_the_same_second_are_two_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from nanomuse.tools import browser as browser_module
+
+    backend = FakeBackend()
+    tool, _frames = tool_with(backend, tmp_path)
+    monkeypatch.setattr(browser_module.time, "strftime", lambda fmt: "20260101-120000")
+    first = await tool.execute(action="screenshot")
+    second = await tool.execute(action="screenshot")
+    assert first.ok and second.ok
+    assert Path(first.system) != Path(second.system)  # the first picture survives the second
+    assert Path(first.system).read_bytes() == JPEG and Path(second.system).read_bytes() == JPEG
 
 
 async def test_user_actions_are_reported_to_the_model_once(tmp_path: Path):
@@ -288,6 +399,38 @@ def test_backend_choice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     assert tool3.backend_kind == ""
     with pytest.raises(RuntimeError, match="no phone"):
         tool3._pick_backend()
+
+
+async def test_an_embedding_can_supply_the_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A program embedding the runtime with a browser of its own hands the tool a factory: a
+    new session takes that backend instead of Playwright or the phone, the app is told the
+    backend's own kind once it runs, and cleanup closes it like the built-in ones. A running
+    backend is kept across actions; the factory is asked again only after it was closed."""
+    import nanomuse.tools.browser as mod
+
+    monkeypatch.setattr(mod, "playwright_available", lambda: True)
+    made: list[FakeBackend] = []
+
+    def factory() -> BrowserBackend:
+        made.append(FakeBackend())
+        return made[-1]
+
+    tool = Browser(workspace=tmp_path, backend_factory=factory)
+    assert tool.backend_kind == "custom"
+    res = await tool.execute(action="navigate", url="example.com")
+    assert res.ok and len(made) == 1 and tool.backend is made[0]
+    assert tool.backend_kind == "fake" and tool.open
+    await tool.execute(action="extract")
+    assert len(made) == 1
+    await tool.cleanup()
+    assert not made[0].open and tool.backend is None and tool.backend_kind == "custom"
+    res = await tool.execute(action="navigate", url="example.com")
+    assert res.ok and len(made) == 2 and tool.backend is made[1]
+
+    # a factory that hands back something else is a clear error, not a crash later
+    odd = Browser(workspace=tmp_path, backend_factory=lambda: object())  # type: ignore[arg-type,return-value]
+    res = await odd.execute(action="extract")
+    assert not res.ok and "backend_factory" in res.error
 
 
 # ----------------------------------------------------------------------------- the device protocol
@@ -453,3 +596,109 @@ async def test_fetch_checks_every_redirect_hop(tmp_path: Path, monkeypatch):
     res = await tool.execute(action="fetch", url="https://shop.example/inside")
     assert not res.ok and "redirect to a private or local address" in (res.error or "")
     assert not any(c[1][0].startswith("http://169.254") for c in backend.calls if c[0] == "fetch")
+
+
+async def test_url_guard_refuses_local_file_and_disallowed_schemes(tmp_path: Path):
+    """The browser SSRF guard refuses file:// and other local/custom schemes, while permitting
+    subresource and in-memory schemes (about, data, blob) and globally routable HTTP(S)."""
+    tool = Browser(workspace=tmp_path)
+    assert not await tool._url_allowed("file:///etc/passwd")
+    assert not await tool._url_allowed("file:///C:/Windows/System32/drivers/etc/hosts")
+    assert not await tool._url_allowed("javascript:alert(1)")
+    assert not await tool._url_allowed("chrome://settings")
+    assert not await tool._url_allowed("about:config")
+    assert not await tool._url_allowed("about:downloads")
+    assert not await tool._url_allowed("http://127.0.0.1:8080")
+    assert not await tool._url_allowed("http://localhost:3000")
+    assert await tool._url_allowed("about:blank")
+    assert await tool._url_allowed("about:blank#fragment")
+    assert await tool._url_allowed("about:srcdoc")
+    assert await tool._url_allowed("data:image/png;base64,iVBORw0KGgo=")
+    assert await tool._url_allowed("blob:https://example.com/f00b4r")
+    assert await tool._url_allowed("https://example.com")
+
+
+async def test_navigate_refuses_landing_on_local_file(tmp_path: Path):
+    """A navigation whose final URL lands on file:// is refused before reading the DOM."""
+    backend = FakeBackend()
+    tool, _ = tool_with(backend, tmp_path)
+
+    async def goto_file(_url: str) -> None:
+        backend.page_url = "file:///etc/passwd"
+        backend.page_title = "passwd"
+
+    backend.goto = goto_file  # type: ignore[method-assign]
+    res = await tool.execute(action="navigate", url="https://example.com")
+    assert not res.ok
+    assert "refusing a navigation whose final URL is a private or local address" in (
+        res.error or ""
+    )
+    assert "file:///etc/passwd" in (res.error or "")
+
+
+@pytest.mark.parametrize(
+    "action,args",
+    [
+        ("extract", {}),
+        ("screenshot", {}),
+        ("click", {"index": 0}),
+        ("type", {"index": 1, "text": "input"}),
+        ("press", {"key": "Enter"}),
+        ("scroll", {}),
+        ("back", {}),
+        ("wait", {}),
+    ],
+)
+async def test_actions_do_not_read_or_operate_a_blocked_page(
+    tmp_path: Path, action: str, args: dict[str, Any]
+) -> None:
+    backend = FakeBackend()
+    backend.page_url = "file:///fixture-page.html"
+    tool, frames = tool_with(backend, tmp_path)
+    result = await tool.execute(action=action, **args)
+    assert not result.ok
+    assert not backend.calls and not frames
+    assert not (tmp_path / "screenshots").exists()
+
+
+async def test_click_landing_on_a_blocked_page_does_not_export_a_frame(tmp_path: Path) -> None:
+    backend = FakeBackend()
+    backend.page_url = "https://example.com"
+    tool, frames = tool_with(backend, tmp_path)
+
+    async def click(_x: float, _y: float) -> None:
+        backend.page_url = "file:///fixture-page.html"
+
+    backend.click_at = click  # type: ignore[method-assign]
+    result = await tool.execute(action="click", index=0)
+    assert not result.ok and not frames
+    assert not any(name == "screenshot" for name, _ in backend.calls)
+
+
+async def test_user_can_still_view_their_own_page_during_takeover(tmp_path: Path) -> None:
+    backend = FakeBackend()
+    backend.page_url = "file:///fixture-page.html"
+    tool, frames = tool_with(backend, tmp_path)
+    await tool.user_action("look", "main")
+    assert frames and frames[-1].by_user
+    assert frames[-1].url == backend.page_url
+    assert not (await tool.execute(action="screenshot")).ok
+
+
+@pytest.mark.parametrize(
+    "location", ["file://example.com/fixture-page.html", "ftp://example.com/fixture.txt"]
+)
+async def test_fetch_refuses_non_http_redirect_before_calling_the_backend(
+    tmp_path: Path, location: str
+) -> None:
+    backend = FakeBackend()
+    tool, _ = tool_with(backend, tmp_path)
+
+    async def fetch(url: str, **_kwargs: Any) -> dict[str, Any]:
+        backend.calls.append(("fetch", url))
+        return {"status": 302, "headers": {"location": location}, "url": url}
+
+    backend.fetch = fetch  # type: ignore[method-assign]
+    result = await tool.execute(action="fetch", url="https://example.com/redirect")
+    assert not result.ok
+    assert backend.calls == [("fetch", "https://example.com/redirect")]

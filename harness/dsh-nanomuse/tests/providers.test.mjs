@@ -4,6 +4,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   apiOf, baseUrlFor, capabilitiesForAuth, capabilitiesOf, ChatGptDesk, chatGptOnly, hasUserinfo, keyRefFor, kindOf, LineReader, listModelRows, listModels, loadCatalogue, modelsOf, ownKeyStepDone, ownProviderRow, parseCatalogue, parseListedReasoning, parseModelReasoning, parseReasoningHint, providersWith, reasoningFields, reasoningFor, regionOf, sighted, typedModelIds, unavailableKey, waysOn,
 } from '../lib/providers.js'
@@ -27,6 +30,115 @@ test('the catalogue parses as shipped: every row has an id, a protocol, regions 
   // malformed rows are dropped, not thrown on
   assert.deepEqual(parseCatalogue({ providers: [{ id: 'Bad Id' }, null, { id: 'ok', protocol: 'weird', capabilities: ['chat', 'nope'] }] }).map((p) => [p.id, p.protocol, p.capabilities]), [['ok', 'openai', ['chat']]])
   assert.deepEqual(parseCatalogue('nonsense'), [])
+})
+
+test('API Route is offered for own-key chat without unverified media capabilities', () => {
+  const provider = catalogue.find((p) => p.id === 'api-route')
+  assert.ok(provider)
+  assert.equal(baseUrlFor(provider, 'global'), 'https://global.api-route.com/v1')
+  assert.equal(provider.defaults.chat, 'gpt-6.1-sol')
+  assert.deepEqual(capabilitiesForAuth(provider, 'key'), ['chat'])
+  assert.ok(waysOn(catalogue, 'global').rest.some((p) => p.id === 'api-route'))
+  for (const capability of ['vision', 'image', 'video']) {
+    assert.ok(!providersWith(catalogue, capability, 'global').some((p) => p.id === 'api-route'))
+  }
+})
+
+test('Opper is offered for own-key chat without unverified media capabilities', () => {
+  const provider = catalogue.find((p) => p.id === 'opper')
+  assert.ok(provider)
+  assert.equal(baseUrlFor(provider, 'global'), 'https://api.opper.ai/v3/compat')
+  assert.equal(provider.defaults.chat, 'claude-sonnet-4-6')
+  assert.deepEqual(capabilitiesForAuth(provider, 'key'), ['chat'])
+  assert.ok(waysOn(catalogue, 'global').rest.some((p) => p.id === 'opper'))
+  for (const capability of ['vision', 'image', 'video']) {
+    assert.ok(!providersWith(catalogue, capability, 'global').some((p) => p.id === 'opper'))
+  }
+})
+
+test('AtmoRouter is offered for own-key chat without unverified media capabilities', () => {
+  const provider = catalogue.find((p) => p.id === 'atmorouter')
+  assert.ok(provider)
+  assert.equal(baseUrlFor(provider, 'global'), 'https://atmorouter.dev/v1')
+  assert.equal(provider.defaults.chat, 'cc/claude-sonnet-4-6')
+  assert.deepEqual(capabilitiesForAuth(provider, 'key'), ['chat'])
+  assert.ok(waysOn(catalogue, 'global').rest.some((p) => p.id === 'atmorouter'))
+  for (const capability of ['vision', 'image', 'video']) {
+    assert.ok(!providersWith(catalogue, capability, 'global').some((p) => p.id === 'atmorouter'))
+  }
+})
+
+test('MartLLM is offered for own-key chat without unverified media capabilities', () => {
+  const provider = catalogue.find((p) => p.id === 'uberllm')
+  assert.ok(provider)
+  assert.equal(baseUrlFor(provider, 'global'), 'https://api.uberllm.dev/v1')
+  assert.equal(provider.defaults.chat, 'openai/gpt-5.4-mini')
+  assert.deepEqual(capabilitiesForAuth(provider, 'key'), ['chat'])
+  assert.ok(waysOn(catalogue, 'global').rest.some((p) => p.id === 'uberllm'))
+  for (const capability of ['vision', 'image', 'video']) {
+    assert.ok(!providersWith(catalogue, capability, 'global').some((p) => p.id === 'uberllm'))
+  }
+})
+
+test('TrustedRouter is offered for own-key chat without unverified media capabilities', () => {
+  const provider = catalogue.find((p) => p.id === 'trustedrouter')
+  assert.ok(provider)
+  assert.equal(baseUrlFor(provider, 'global'), 'https://api.trustedrouter.com/v1')
+  assert.equal(provider.defaults.chat, 'deepseek/deepseek-v4-flash')
+  assert.deepEqual(capabilitiesForAuth(provider, 'key'), ['chat'])
+  assert.ok(waysOn(catalogue, 'global').rest.some((p) => p.id === 'trustedrouter'))
+  for (const capability of ['vision', 'image', 'video']) {
+    assert.ok(!providersWith(catalogue, capability, 'global').some((p) => p.id === 'trustedrouter'))
+  }
+})
+
+test('Synap is offered for own-key chat without unverified media capabilities', () => {
+  const provider = catalogue.find((p) => p.id === 'synap')
+  assert.ok(provider)
+  assert.equal(baseUrlFor(provider, 'global'), 'https://synap402.com/v1')
+  assert.equal(provider.defaults.chat, 'qwen3-coder-30b')
+  assert.deepEqual(capabilitiesForAuth(provider, 'key'), ['chat'])
+  assert.ok(waysOn(catalogue, 'global').rest.some((p) => p.id === 'synap'))
+  for (const capability of ['vision', 'image', 'video']) {
+    assert.ok(!providersWith(catalogue, capability, 'global').some((p) => p.id === 'synap'))
+  }
+})
+
+test('LLMTR is offered for own-key chat without unverified media capabilities', () => {
+  const provider = catalogue.find((p) => p.id === 'llmtr')
+  assert.ok(provider)
+  assert.equal(baseUrlFor(provider, 'global'), 'https://llmtr.com/v1')
+  assert.equal(provider.defaults.chat, 'qwen/qwen3.8-flash')
+  assert.deepEqual(capabilitiesForAuth(provider, 'key'), ['chat'])
+  assert.ok(waysOn(catalogue, 'global').rest.some((p) => p.id === 'llmtr'))
+  for (const capability of ['vision', 'image', 'video']) {
+    assert.ok(!providersWith(catalogue, capability, 'global').some((p) => p.id === 'llmtr'))
+  }
+})
+
+test('WorldRouter is offered for own-key chat without unverified media capabilities', () => {
+  const provider = catalogue.find((p) => p.id === 'worldrouter')
+  assert.ok(provider)
+  assert.equal(baseUrlFor(provider, 'global'), 'https://inference-api.worldrouter.ai/v1')
+  assert.equal(provider.defaults.chat, 'deepseek-v4-flash')
+  assert.deepEqual(capabilitiesForAuth(provider, 'key'), ['chat'])
+  assert.ok(waysOn(catalogue, 'global').rest.some((p) => p.id === 'worldrouter'))
+  for (const capability of ['vision', 'image', 'video']) {
+    assert.ok(!providersWith(catalogue, capability, 'global').some((p) => p.id === 'worldrouter'))
+  }
+})
+
+test('AI/ML API is offered for own-key chat without unverified media capabilities', () => {
+  const provider = catalogue.find((p) => p.id === 'aimlapi')
+  assert.ok(provider)
+  assert.equal(provider.name, 'AI/ML API')
+  assert.equal(baseUrlFor(provider, 'global'), 'https://api.aimlapi.com/v1')
+  assert.equal(provider.defaults.chat, 'deepseek/deepseek-v4-flash')
+  assert.deepEqual(capabilitiesForAuth(provider, 'key'), ['chat'])
+  assert.ok(waysOn(catalogue, 'global').rest.some((p) => p.id === 'aimlapi'))
+  for (const capability of ['vision', 'image', 'video']) {
+    assert.ok(!providersWith(catalogue, capability, 'global').some((p) => p.id === 'aimlapi'))
+  }
 })
 
 test('loadCatalogue reads the asset next to lib/ and gives an empty list for a missing file', async () => {
@@ -131,7 +243,7 @@ test('models: the endpoint’s list sorted into chat, image and video by id; sig
   assert.equal(keyRefFor('lm-studio'), 'NANOMUSE_KEY_LM_STUDIO')
 })
 
-test('listModels: OpenAI’s shape with the bearer, Anthropic’s with x-api-key, Gemini’s native with ?key=; a refusal or a hang gives an empty list', async () => {
+test('listModels: OpenAI’s shape with the bearer, Anthropic’s with x-api-key, Gemini’s native with x-goog-api-key and no key in the address; a refusal or a hang gives an empty list', async () => {
   const calls = []
   const fetchImpl = async (url, init) => {
     calls.push([url, init.headers ?? {}])
@@ -146,7 +258,9 @@ test('listModels: OpenAI’s shape with the bearer, Anthropic’s with x-api-key
   assert.deepEqual(await listModels('anthropic', 'https://api.anthropic.com', 'sk-ant', fetchImpl), ['claude-sonnet-5-5'])
   assert.equal(calls[1][1]['x-api-key'], 'sk-ant')
   assert.deepEqual(await listModels('gemini', 'https://generativelanguage.googleapis.com/v1beta', 'AIza', fetchImpl), ['gemini-3.8-flash'])
-  assert.ok(calls[2][0].includes('key=AIza'))
+  assert.equal(calls[2][0], 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200')
+  assert.equal(calls[2][1]['x-goog-api-key'], 'AIza')
+  assert.ok(!calls[2][0].includes('AIza'))
   assert.deepEqual(await listModels('openai', 'https://refuse.example/v1', 'k', fetchImpl), [])
   assert.deepEqual(await listModels('openai', 'https://slow.example/v1', 'k', () => new Promise(() => undefined), 20), [])
 })
@@ -295,9 +409,12 @@ test('ChatGPT sign-in: the runtime’s error ends the login with its code; no ru
   await tick()
   spawned[1].child.say({ event: 'url', url: 'https://auth' })
   await p2
+  spawned[1].child.stderr.emit('data', Buffer.from('OpenAI’s terms cover using a ChatGPT plan inside OpenAI’s own Codex;\nother apps have had this access cut off before. If it stops\nworking, an API key does.\n'))
   spawned[1].child.emit('exit', 1)
   await tick()
   assert.equal(d.login.status, 'error')
+  // what the runtime prints for a person is not the failure: the notice on stderr never becomes the error
+  assert.equal(d.login.error, 'exited')
   // cancel from a waiting state
   const p3 = d.beginLogin()
   await tick()
@@ -457,4 +574,20 @@ test('listModelRows keeps what OpenRouter says about a model; modelsOf carries i
   assert.equal(modelsOf(deepseek, [{ id: 'deepseek-flash', reasoning: { levels: ['low'] } }])[0].reasoning, undefined)
   // ids alone still work
   assert.deepEqual(modelsOf(deepseek, ['deepseek-flash']).map((m) => m.id), ['deepseek-flash'])
+})
+
+const win32 = process.platform === 'win32'
+
+test("the status read starts a runtime that is a .cmd, the shape npm installs on Windows", { skip: !win32 }, async (t) => {
+  // npm's bin is a `.cmd` shim and a bare spawn has refused batch files since node's injection
+  // fixes: without the cmd routing, the desk's own status read fails silently behind one
+  let dir = ''
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  dir = await mkdtemp(join(tmpdir(), 'nm-chatgpt-cmd-'))
+  const script = join(dir, 'nanomuse.mjs')
+  await writeFile(script, `console.log(JSON.stringify({ signed_in: false, label: 'ChatGPT' }))` + '\n')
+  const cli = join(dir, 'nanomuse.cmd')
+  await writeFile(cli, `@"${process.execPath}" "${script}" %*` + '\r\n')
+  const d = new ChatGptDesk({ command: async () => cli, onReady: () => Promise.resolve() })
+  assert.deepEqual(await d.status(), { signedIn: false, label: 'ChatGPT' })
 })

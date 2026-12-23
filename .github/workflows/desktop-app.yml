@@ -6,7 +6,7 @@
 #                                                     desktop's in-app update, from the
 #                                                     release or the download mirror)
 #   macOS    nanoMuse-Desktop-<v>-mac-arm64.dmg / -x64.dmg  (+ .zip)
-#   Linux    nanoMuse-Desktop-<v>-linux-x64.AppImage / .deb / .tar.gz
+#   Linux    nanoMuse-Desktop-<v>-linux-x64.AppImage / .deb / .tar.gz, -linux-arm64.deb
 #
 # Each platform builds the bundle (harness/dsh-nanomuse: pnpm build, test, pack), stages dsh
 # next to it with npm (scripts/prepare-dsh.mjs, the platform's own native prebuilds), builds
@@ -25,9 +25,8 @@
 # release goes out with them attached only then (scripts/update-feed-check.mjs).
 # A push that touches harness/desktop builds Linux only; "Run workflow" and the release tags
 # `v*` build all four, and a tag uploads the installers to the release of the same name (the
-# one scripts/release-apk.sh creates with the APK), retrying until it exists; the platforms
-# that built are attached even when another one failed, and the run ends red. "Run workflow"
-# with a release tag does the same for a release that already exists (a platform fixed afterwards).
+# one scripts/release-apk.sh creates with the APK), retrying until it exists. "Run workflow"
+# from a release tag rebuilds and replaces the complete installer set for that exact commit.
 name: desktop app
 
 on:
@@ -63,13 +62,37 @@ jobs:
     outputs:
       matrix: ${{ steps.pick.outputs.matrix }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The installers carry the version in harness/desktop/package.json; attaching them to a
+      # release of another version (a manual run from main after the next bump, with
+      # release_tag set to the previous tag) would replace that release's installers with the
+      # wrong build, so the run stops here before the four platforms start. As in harness.yml.
+      - name: The version matches the release
+        env:
+          TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+        run: |
+          VERSION=$(node -p "require('./harness/desktop/package.json').version")
+          if [ -n "$TAG" ] && [ "v$VERSION" != "$TAG" ]; then
+            echo "harness/desktop/package.json says $VERSION, the release is $TAG; run the workflow from a commit of that version" >&2
+            exit 1
+          fi
+          if [ -n "$TAG" ]; then
+            git fetch --force --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
+            TAG_COMMIT=$(git rev-parse "$TAG^{commit}")
+            BUILD_COMMIT=$(git rev-parse HEAD)
+            if [ "$BUILD_COMMIT" != "$TAG_COMMIT" ]; then
+              echo "this run checked out $BUILD_COMMIT, but $TAG points to $TAG_COMMIT; run the workflow from the tag itself" >&2
+              exit 1
+            fi
+          fi
       - id: pick
         shell: bash
         env:
           FULL: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}
         run: |
           LINUX='{"os":"ubuntu-22.04","label":"linux-x64"}'
-          ALL="[{\"os\":\"windows-latest\",\"label\":\"windows-x64\"},{\"os\":\"macos-latest\",\"label\":\"macos-arm64\"},{\"os\":\"macos-15-intel\",\"label\":\"macos-x64\"},$LINUX]"
+          LINUX_ARM64='{"os":"ubuntu-24.04-arm","label":"linux-arm64"}'
+          ALL="[{\"os\":\"windows-latest\",\"label\":\"windows-x64\"},{\"os\":\"macos-latest\",\"label\":\"macos-arm64\"},{\"os\":\"macos-15-intel\",\"label\":\"macos-x64\"},$LINUX,$LINUX_ARM64]"
           if [ "$FULL" = "true" ]; then echo "matrix=$ALL" >> "$GITHUB_OUTPUT"; else echo "matrix=[$LINUX]" >> "$GITHUB_OUTPUT"; fi
 
   build:
@@ -85,7 +108,7 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -94,13 +117,13 @@ jobs:
           cache: npm
           cache-dependency-path: harness/desktop/package-lock.json
       # pnpm comes from npm here, not from pnpm/action-setup: the action installs one pnpm and
-      # has it self-update to the newest 11, and that update insists on the platform's native
-      # binary, which pnpm stopped publishing for Intel Macs after 11.0, so the macos-x64 job
-      # died before it built anything. The pnpm package on npm is JavaScript and runs on the
-      # Node that setup-node just installed, on every platform in the matrix.
+      # has it self-update, and that update insists on the platform's native binary, which
+      # pnpm stopped publishing for Intel Macs after 11.0, so the macos-x64 job died before
+      # it built anything. The pinned pnpm package on npm is JavaScript and runs on the Node
+      # that setup-node just installed, on every platform in the matrix.
       - name: pnpm
         shell: bash
-        run: npm install --global pnpm@11
+        run: npm install --global pnpm@11.29.0
       # setup-node caches one package manager; the bundle's pnpm store is kept by hand
       - name: pnpm store path
         id: pnpm-store
@@ -109,13 +132,17 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
-          key: pnpm-store-${{ runner.os }}-${{ hashFiles('harness/dsh-nanomuse/pnpm-lock.yaml') }}
-          restore-keys: pnpm-store-${{ runner.os }}-
+          key: pnpm-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/dsh-nanomuse/pnpm-lock.yaml') }}
+          restore-keys: pnpm-store-${{ runner.os }}-${{ runner.arch }}-
       - name: Linux packages the runtime and the installers need
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xdotool libfuse2 rpm
+          if [ "${{ matrix.label }}" = "linux-arm64" ]; then
+            sudo apt-get install -y --no-install-recommends xdotool
+          else
+            sudo apt-get install -y --no-install-recommends xdotool libfuse2 rpm
+          fi
       - name: The bundle
         working-directory: harness/dsh-nanomuse
         shell: bash
@@ -170,7 +197,11 @@ jobs:
           npm ci
           npm run typecheck
           npm test
-          npm run dist
+          if [ "${{ matrix.label }}" = "linux-arm64" ]; then
+            npm run dist:linux-arm64
+          else
+            npm run dist
+          fi
       - name: The helper that holds the hands' permissions (macOS, nanoMuse Computer Use.app, Swift)
         if: runner.os == 'macOS'
         shell: bash
@@ -203,7 +234,7 @@ jobs:
           case "${{ runner.os }}" in
             macOS) node scripts/smoke.mjs --app "$(ls -d dist/mac*/ | head -1)" ;;
             Windows) node scripts/smoke.mjs --app dist/win-unpacked ;;
-            *) node scripts/smoke.mjs --app dist/linux-unpacked ;;
+            *) node scripts/smoke.mjs --app "$(ls -d dist/linux*-unpacked | head -1)" ;;
           esac
       # The unpacked app is complete whatever the installer does; the installer is what
       # people get. electron-builder's NSIS target used to leave the face's clips out of it
@@ -252,15 +283,10 @@ jobs:
             harness/desktop/dist/*.zip
           if-no-files-found: error
 
-  # The platforms that built are attached even when another one failed: `needs.build.result`
-  # is `failure` as soon as one leg of the matrix fails, which would skip this job and hold
-  # back three good installers for the one that broke. So the job runs on `success` and on
-  # `failure` alike (not when the build was cancelled or never ran), takes what the build
-  # uploaded, and attaches it; the run still ends red through the failed build job, and
-  # "Run workflow" with the tag, once the platform is fixed, builds all four again and
-  # replaces the installers and the checksum file.
+  # Release assets are all or nothing. A failed platform leaves the existing assets untouched;
+  # after the fix, run the workflow again from the tag to replace the complete set.
   release:
-    if: always() && (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '') && (needs.build.result == 'success' || needs.build.result == 'failure')
+    if: (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '') && needs.build.result == 'success'
     needs: build
     runs-on: ubuntu-latest
     # waits up to fifteen minutes for the release below, then uploads
@@ -278,11 +304,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag || github.ref_name }}
           REPO: ${{ github.repository }}
-          BUILD_RESULT: ${{ needs.build.result }}
         run: |
-          if [ "$BUILD_RESULT" != "success" ]; then
-            echo "::warning::a platform's build failed; attaching the installers of the platforms that built, so the release is not left empty. SHA256SUMS-desktop.txt lists those only; fix the platform and run the workflow again with release_tag=$TAG to complete the set."
-          fi
           # the release is created by scripts/release-apk.sh right after it pushes the tag;
           # give it up to fifteen minutes
           for i in $(seq 1 90); do
@@ -290,6 +312,26 @@ jobs:
             sleep 10
           done
           gh release view "$TAG" -R "$REPO" >/dev/null
+          VERSION="${TAG#v}"
+          required=(
+            "nanoMuse-Desktop-$VERSION-win-x64.exe"
+            "nanoMuse-Desktop-$VERSION-win-x64.exe.blockmap"
+            "latest.yml"
+            "nanoMuse-Desktop-$VERSION-mac-arm64.dmg"
+            "nanoMuse-Desktop-$VERSION-mac-arm64.zip"
+            "nanoMuse-Desktop-$VERSION-mac-x64.dmg"
+            "nanoMuse-Desktop-$VERSION-mac-x64.zip"
+            "nanoMuse-Desktop-$VERSION-linux-x64.AppImage"
+            "nanoMuse-Desktop-$VERSION-linux-x64.deb"
+            "nanoMuse-Desktop-$VERSION-linux-x64.tar.gz"
+            "nanoMuse-Desktop-$VERSION-linux-arm64.deb"
+          )
+          for asset in "${required[@]}"; do
+            test -f "packages/$asset" || {
+              echo "the complete desktop release set is missing packages/$asset; nothing was uploaded" >&2
+              exit 1
+            }
+          done
           # packages/* carries the Windows update assets with the installers (latest.yml, the
           # .exe.blockmap); SHA256SUMS-desktop.txt covers them the same way
           (cd packages && sha256sum * > SHA256SUMS-desktop.txt && cat SHA256SUMS-desktop.txt)

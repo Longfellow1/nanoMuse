@@ -14,6 +14,20 @@ import com.openminis.app.agent.ToolLoopDetector
 import com.openminis.app.browser.BrowserActionInput
 import com.openminis.app.browser.BrowserTabPool
 import io.github.nanomuse.browser.nmBrowserHandOver // nanoMuse
+import io.github.nanomuse.chat.ContextMaintenance // nanoMuse
+import io.github.nanomuse.chat.CompactHistory // nanoMuse
+import io.github.nanomuse.chat.CompactSummary // nanoMuse
+import io.github.nanomuse.chat.CompactSummaryIdleTimeoutException // nanoMuse
+import io.github.nanomuse.chat.CompactSummaryOutputException // nanoMuse
+import io.github.nanomuse.chat.ContextBudget // nanoMuse
+import io.github.nanomuse.chat.ContextEstimate // nanoMuse
+import io.github.nanomuse.chat.ContextCalibrationStore // nanoMuse
+import io.github.nanomuse.chat.ContextTrimming // nanoMuse
+import io.github.nanomuse.chat.ContextTrimStore // nanoMuse
+import io.github.nanomuse.chat.ContextUsageMeter // nanoMuse
+import io.github.nanomuse.chat.ContextErrors // nanoMuse
+import io.github.nanomuse.chat.CheckpointReplay // nanoMuse
+import io.github.nanomuse.chat.ContextTurns // nanoMuse
 import com.openminis.app.data.db.MessageEntity
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Compress
@@ -23,7 +37,6 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Extension
 import com.openminis.app.data.BPETokenizer
-import com.openminis.app.data.ContextOffload
 import com.openminis.app.data.ContextPolicy
 import com.openminis.app.logging.AppLogger
 import com.openminis.app.data.FileMentionIndex
@@ -65,11 +78,13 @@ import com.openminis.app.offload.OffloadPermissionManager
 import com.openminis.app.service.SessionActivityTracker
 import com.openminis.app.service.SessionConcurrencyManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive // nanoMuse
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -82,7 +97,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull // nanoMuse
 import kotlinx.coroutines.yield
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -98,7 +113,7 @@ class ChatViewModel(
     val memoryRepository: MemoryRepository? = null,
     val skillRepository: com.openminis.app.data.repository.SkillRepository? = null,
     val mcpRepository: com.openminis.app.data.repository.MCPRepository? = null,
-) : ViewModel() {
+) : ViewModel(io.github.nanomuse.cloud.Provenance.scope(sessionId)) { // nanoMuse: the scope names the chat, so every model call made under it says which conversation and turn it belongs to (relay 0.31)
 
     companion object {
         internal const val TAG = "ChatViewModel"
@@ -125,32 +140,9 @@ class ChatViewModel(
          */
         internal const val MAX_COMPACT_LLM_CALLS = 6
 
-        /** Floor for the dynamic wall-clock timeout. */
-        internal const val COMPACT_TIMEOUT_BASE_MS = 90_000L
-
-        /**
-         * Added per 10k characters of transcript, so a long first compaction is
-         * not cut off by a limit tuned for a short one.
-         */
-        internal const val COMPACT_TIMEOUT_PER_10K_CHARS_MS = 30_000L
-
-        /**
-         * Hard ceiling. Deliberately under the providers' 10-minute
-         * readTimeout: past this point the run is aborted by us — with the lock
-         * released and a clear message — rather than sitting on a socket that
-         * may never answer.
-         */
-        internal const val COMPACT_TIMEOUT_MAX_MS = 300_000L
-
-        /**
-         * Wall-clock budget for compacting a transcript of [transcriptChars].
-         * Grows with input so long histories get room, capped so nothing can
-         * hang indefinitely.
-         */
-        internal fun compactTimeoutMsFor(transcriptChars: Int): Long {
-            val growth = (transcriptChars / 10_000L) * COMPACT_TIMEOUT_PER_10K_CHARS_MS
-            return (COMPACT_TIMEOUT_BASE_MS + growth).coerceAtMost(COMPACT_TIMEOUT_MAX_MS)
-        }
+        // nanoMuse: OpenMinis 1.15 observes stream activity; this single deadline
+        // bounds every segment together, rather than cancelling a healthy stream at 150s.
+        internal const val COMPACT_MAX_TOTAL_MS = 900_000L
 
         /**
          * Should a failed summary attempt be retried by splitting the input in
@@ -166,7 +158,11 @@ class ChatViewModel(
          * what produced the 15-20 minute apparent hang.
          */
         internal fun shouldSplitOnError(error: Throwable): Boolean {
+            // nanoMuse: silence, empty output and truncated output are not oversized input.
+            if (error is CompactSummaryIdleTimeoutException || error is CompactSummaryOutputException) return false
             if (error is CancellationException) return false
+            // nanoMuse: invalid request parameters do not improve when the input is halved.
+            if (ContextErrors.isParameterRejection(error)) return false
             // nanoMuse: a content check saying no (the relay's `content_rejected`, a provider's
             // `DataInspectionFailed`) is about the words, not the size; halving sends the same
             // words twice, and one long chat was refused two hundred times in an hour that way.
@@ -415,7 +411,6 @@ class ChatViewModel(
          * Mirrors iOS AIChatViewModel.maxAgentTurns.
          */
         private const val MAX_AGENT_TURNS = 200
-        private const val MIN_MAX_TOKENS = 1024
         /**
          * Hard ceiling on max_tokens we ever send to a provider, regardless
          * of what the model itself claims. Some models advertise 128K+
@@ -456,12 +451,11 @@ class ChatViewModel(
          * I/O so it can answer follow-ups that need verbatim detail rather than
          * the summary's distilled form. Mirrors iOS `compactKeepRecentUserTurns`.
          */
-        private const val COMPACT_KEEP_RECENT_USER_TURNS = 3
         /// Max per-tool-call retained `accumulated` JSON snapshots from
         /// `ToolInputDelta`. Drained on preflight failure for diagnosis.
         private const val TOOL_INPUT_CHUNK_RING_MAX = 10
-        /** Auto-retry backoff schedule (seconds). Mirrors iOS retryDelays, scaled to task spec: 1s → 2s → 4s. */
-        private val AUTO_RETRY_DELAYS_SEC = intArrayOf(1, 2, 4)
+        /** Auto-retry backoff schedule (seconds): generous patience before surfacing a failure. */
+        val AUTO_RETRY_DELAYS_SEC = intArrayOf(2, 4, 8, 12, 16)
 
         /**
          * Factory for use with `viewModel(factory = ...)`. Binds the ChatViewModel
@@ -886,6 +880,12 @@ class ChatViewModel(
      *  this, opening a session that previously fell back mid-run flashes the
      *  default model name for one frame before the persisted binding settles. */
     private val sessionLoaded = MutableStateFlow(false)
+    val nmSessionReady: Boolean get() = sessionLoaded.value // nanoMuse: guard UI clears before a send.
+
+    // nanoMuse: automated callers must wait for history, not merely the selected provider.
+    internal suspend fun nmAwaitSessionReady() {
+        sessionLoaded.first { it }
+    }
 
     private val _sessionTitle = MutableStateFlow("New Chat")
     val sessionTitle: StateFlow<String> = _sessionTitle.asStateFlow()
@@ -1133,6 +1133,8 @@ class ChatViewModel(
         val job = compactJob ?: return
         if (!job.isActive) return
         AppLogger.info(TAG, "[Compact] cancelled by user")
+        // nanoMuse: in-loop cancellation must also finalize the active bubble and resume state (#719).
+        if (_isStreaming.value) cancelStream()
         job.cancel(CancellationException("compact cancelled by user"))
     }
 
@@ -1156,6 +1158,12 @@ class ChatViewModel(
     private var streamJob: Job? = null
     private var currentProvider: LLMProvider? = null
     private var currentModel: LLMModel? = null
+
+    // nanoMuse: model-scoped calibration survives Continue and process restart. The request
+    // budget below is refreshed before each provider call, including model-group fallback.
+    private val nmCalibrationStore by lazy { ContextCalibrationStore(context) }
+    private var nmHistoryBudget: ContextBudget.Plan? = null
+    private var nmHistoryCalibration = ContextEstimate.Calibration()
 
     /**
      * Does the CURRENTLY RESOLVED main model natively consume image pixels?
@@ -1224,7 +1232,7 @@ class ChatViewModel(
      * fixed list of definition objects, no I/O.
      */
     private val agentTools: List<AgentToolDefinition>
-        get() = AgentTools.makeAgentTools(
+        get() = io.github.nanomuse.chat.PromptDiet.tools(AgentTools.makeAgentTools( // nanoMuse: browser_use worded densely (PromptDiet)
             // [T-android-vision-group / GH#182] The main model's own vision
             // capability. When false but a Vision Group is configured, read_image
             // is still exposed and routes through the group (see
@@ -1238,7 +1246,9 @@ class ChatViewModel(
                 providerRepository, context,
             ),
             memoryEnabled = _memoryEnabled.value,
-        )
+        ) + if (io.github.nanomuse.hands.Hands.enabled(context)) { // nanoMuse: use the in-app screen tool for chat tasks.
+            listOf(io.github.nanomuse.hands.HandsChatTool.definition())
+        } else emptyList())
 
     /**
      * Per-session loop detector. Reset alongside [agentHistory] whenever the
@@ -1601,11 +1611,15 @@ class ChatViewModel(
     /** Live-filtered candidate list. Combines the index's [FileMentionIndex.entries]
      * with [mentionFilter] so matches refresh as the user types and as the
      * background scan emits more entries. Capped at 50 like iOS. */
+    // nanoMuse: online devices share the file menu, only for a leading mention.
     val mentionEntries: StateFlow<List<FileMentionIndex.Entry>> = combine(
-        fileMentionIndex.entries,
-        _mentionFilter,
-    ) { _, filter -> fileMentionIndex.matches(filter, limit = 50) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        fileMentionIndex.entries, _mentionFilter, _mentionAnchor, _inputText, io.github.nanomuse.hub.Hub.devices,
+    ) { _, filter, anchor, text, devices ->
+        io.github.nanomuse.sync.DeviceMentionMenu.entries(
+            text, anchor, filter, devices.filter { it.id != io.github.nanomuse.hub.Hub.deviceId(context) },
+            fileMentionIndex.matches(filter, limit = 50),
+        )
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val isMentionScanning: StateFlow<Boolean>
         get() = fileMentionIndex.isScanning
@@ -1680,20 +1694,28 @@ class ChatViewModel(
      *      on Android — persisted by the group editor but never consulted at
      *      runtime.
      */
-    private fun effectiveContextWindowTokens(): Int? {
+    // nanoMuse: resolve live overrides only for the route receiving this request. A temporary
+    // Cloud retry or group fallback must not borrow the previous provider's model window.
+    private fun nmResolvedModel(provider: LLMProvider): LLMModel =
+        if (provider === currentProvider) {
+            providerRepository.config.value.modelEntries.find {
+                it.id == _activeEntryId.value && it.model.id == provider.model.id
+            }?.model ?: provider.model
+        } else provider.model
+
+    private fun effectiveContextWindowTokens(provider: LLMProvider? = currentProvider): Int? {
         val config = providerRepository.config.value
-        val liveModel = _activeEntryId.value
-            ?.let { id -> config.modelEntries.find { it.id == id }?.model }
-            ?: currentModel
-        val window = liveModel?.contextWindowTokens ?: return null
+        val liveModel = provider?.let { nmResolvedModel(it) } ?: currentModel ?: return null
+        val window = liveModel.contextWindowTokens
         val groupLimit = _selectedGroupId.value
             ?.let { gid -> config.modelGroups.find { it.id == gid }?.contextLimitTokens }
             ?.takeIf { it > 0 }
         return if (groupLimit != null) minOf(window, groupLimit) else window
     }
 
+    // nanoMuse: the usage sheet follows refreshed endpoint metadata and live overrides.
     val currentModelMaxOutputTokens: Int?
-        get() = currentModel?.maxOutputTokens
+        get() = (currentProvider?.let(::nmResolvedModel) ?: currentModel)?.maxOutputTokens
 
     // ── Session token usage (iOS parity: TokenUsageSheet data) ─────────────
 
@@ -2086,6 +2108,7 @@ class ChatViewModel(
         noinline onFinished: ((Boolean) -> Unit)?,
         markStarted: () -> Unit,
     ) {
+        if (!sessionLoaded.value) return // nanoMuse: compaction cannot cancel the only initial restore.
         AppLogger.info(TAG, "[Compact] compactAll() invoked streaming=${_isStreaming.value} compacting=${_isCompacting.value} historySize=${agentHistory.size} anchorOverride=$anchorIdxOverride inLoop=$allowDuringProcessing")
         if (_isStreaming.value && !allowDuringProcessing) {
             AppLogger.info(TAG, "[Compact] aborted: stream in progress")
@@ -2195,7 +2218,8 @@ class ChatViewModel(
         // tuned for a short one. Measured on the same truncated transcript the
         // request will carry, not the raw history.
         val transcriptChars = buildConversationTextForSummary(toCompact).length
-        val timeoutMs = compactTimeoutMsFor(transcriptChars)
+        // nanoMuse: the idle clock lives in CompactSummary.collect; total covers all splits.
+        val timeoutMs = COMPACT_MAX_TOTAL_MS
         compactCallsIssued.set(0)
         _compactProgress.value = CompactProgress(
             startedAtMs = System.currentTimeMillis(),
@@ -2209,6 +2233,7 @@ class ChatViewModel(
             "[Compact] starting: ${toCompact.size} entries, ${transcriptChars} transcript chars, " +
                 "timeout=${timeoutMs / 1000}s, callBudget=$MAX_COMPACT_LLM_CALLS",
         )
+        nmInvalidateSessionRestore() // nanoMuse: a committed checkpoint supersedes an idle restore.
         compactJob = viewModelScope.launch(Dispatchers.IO) {
             // [T-android-compact-queued-drain] Only a SUCCESSFUL compact kicks
             // the queued-prompt drain below; failure/cancel/empty-summary paths
@@ -2228,13 +2253,20 @@ class ChatViewModel(
                 // including every split segment. Without it the only ceiling was
                 // the provider's 10-minute readTimeout multiplied by however
                 // many sequential segments the split produced.
-                val summary = withTimeout(timeoutMs) {
+                // nanoMuse: only our own deadline returns null; provider/parent timeouts
+                // retain their cause instead of being reported as a 900-second timeout.
+                val summary = (withTimeoutOrNull(timeoutMs) {
                     generateCompactSummaryWithSplitting(
                         messages = toCompact,
                         previousSummary = existing,
                         depth = 0,
+                        summaryProvider = provider,
+                        // nanoMuse: Continue reminders carry no new task and cannot replace
+                        // the actual latest user request when constructing a checkpoint.
+                        activeTask = if (allowDuringProcessing) history.lastOrNull(ContextTurns::isUserRequest)
+                            ?.let { CompactSummary.activeTaskReference(it) } else null,
                     )
-                }.trim()
+                } ?: throw io.github.nanomuse.chat.CompactSummaryDeadlineException()).trim()
                 if (summary.isEmpty()) {
                     withContext(Dispatchers.Main) {
                         appendSystemInfo("Compaction produced no output — try again later.", "compact")
@@ -2256,23 +2288,14 @@ class ChatViewModel(
                 // (AIChatViewModel+Compaction.swift:644-657). Walk back from
                 // the original anchorIdx until we find an entry whose id is
                 // both non-empty AND present in rawDbIds.
-                val rawDbIds: Set<String> = try {
-                    chatRepository.dao.loadMessages(sid).map { it.id }.toSet()
-                } catch (e: Exception) {
-                    Log.w(TAG, "[Compact] loadMessages for raw-id verify failed: ${e.message}")
-                    emptySet()
-                }
-                val verifiedAnchorIdx: Int = if (rawDbIds.isEmpty()) {
-                    // DB read failed; trust the in-memory walk-back result.
-                    anchorIdx
-                } else {
-                    var i = anchorIdx
-                    while (i >= 0) {
-                        val id = history[i].dbMessageId
-                        if (!id.isNullOrEmpty() && id in rawDbIds) break
-                        i -= 1
-                    }
-                    i
+                // nanoMuse: verify the checkpoint anchor against durable messages. A failed
+                // read aborts this summary instead of committing an unverified replacement.
+                val rawDbIds = chatRepository.dao.messageIdsForSession(sid).toSet()
+                var verifiedAnchorIdx = anchorIdx
+                while (verifiedAnchorIdx >= 0) {
+                    val id = history[verifiedAnchorIdx].dbMessageId
+                    if (!id.isNullOrEmpty() && id in rawDbIds) break
+                    verifiedAnchorIdx -= 1
                 }
                 if (verifiedAnchorIdx < 0) {
                     Log.w(TAG, "[Compact] No agentHistory entry has a DB-persisted dbMessageId; aborting")
@@ -2309,10 +2332,19 @@ class ChatViewModel(
                     lastCompactedMessageId = lastCompactedDbId,
                     version = 2,
                 )
-                runCatching { chatRepository.dao.insertCompactMarker(marker) }
-                    .onFailure {
-                        Log.w(TAG, "Failed to persist compact marker: ${it.message}")
+                // nanoMuse: install only a complete, smaller checkpoint, and only after its
+                // marker is durable. Failed writes must leave the previous history usable.
+                val beforeSize = ContextEstimate.request(effectiveAgentHistory())
+                val candidate = dropOrphanedToolParts(effectiveAgentHistoryUncounted(summary, marker))
+                val afterSize = ContextEstimate.request(candidate)
+                if (afterSize >= beforeSize) {
+                    AppLogger.info(TAG, "[Compact] checkpoint rejected: before=$beforeSize after=$afterSize")
+                    withContext(Dispatchers.Main) {
+                        appendSystemInfo(context.getString(R.string.nm_context_compact_no_gain), "compact")
                     }
+                    return@launch
+                }
+                chatRepository.dao.insertCompactMarker(marker)
                 _compactSummary.value = summary
                 // Keep the marker in memory so effectiveAgentHistory() can
                 // resolve the boundary on the very next outgoing turn.
@@ -2377,7 +2409,17 @@ class ChatViewModel(
                     )
                 }
                 compactSucceeded = true
-            } catch (e: TimeoutCancellationException) {
+            } catch (e: CompactSummaryIdleTimeoutException) {
+                // nanoMuse: distinguish a silent stream from the absolute run deadline.
+                timedOut = true
+                withContext(Dispatchers.Main) {
+                    appendSystemInfo(
+                        context.getString(R.string.nm_context_compact_idle_timeout,
+                            (e.timeoutMs / 1000L).toInt(), compactCallsIssued.get()),
+                        "compact",
+                    )
+                }
+            } catch (e: io.github.nanomuse.chat.CompactSummaryDeadlineException) {
                 // [T-android-compact-runaway] MUST precede the CancellationException
                 // arm — TimeoutCancellationException extends it, so the generic
                 // re-throw would otherwise swallow our own timeout and surface it
@@ -2388,11 +2430,22 @@ class ChatViewModel(
                 Log.w(TAG, "[Compact] timed out after ${elapsed}s ($calls model call(s) issued)")
                 withContext(Dispatchers.Main) {
                     appendSystemInfo(
-                        text = "Compaction timed out after ${elapsed}s " +
-                            "($calls model call(s) attempted). The model may be slow or " +
-                            "rate-limited — you can try compacting again.",
+                        // nanoMuse: report timeout separately from capacity exhaustion (#719).
+                        text = context.getString(R.string.nm_context_compact_timeout, elapsed, calls),
                         iconKind = "compact",
                     )
+                }
+            } catch (e: CompactSummaryOutputException) {
+                // nanoMuse: failed summaries leave the previous checkpoint intact.
+                withContext(Dispatchers.Main) {
+                    appendSystemInfo(context.getString(R.string.nm_context_compact_incomplete), "compact")
+                }
+            } catch (e: TimeoutCancellationException) {
+                // nanoMuse: a provider-local deadline is not our 900s deadline; parent
+                // cancellation still propagates without a misleading completion notice.
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                withContext(Dispatchers.Main) {
+                    appendSystemInfo(context.getString(R.string.nm_context_compact_incomplete), "compact")
                 }
             } catch (e: CancellationException) {
                 // User-initiated (cancelCompact) or scope teardown. Tell the
@@ -2573,7 +2626,11 @@ class ChatViewModel(
      * Emits a one-shot [requestBudgetEvent] for the UI Snackbar so the
      * user knows older images were compacted into placeholders.
      */
-    private fun applyRequestImageBudget(messages: List<LLMMessage>): List<LLMMessage> {
+    // nanoMuse: estimates use a preview with no spillover writes or user notifications (#719).
+    private fun applyRequestImageBudget(
+        messages: List<LLMMessage>,
+        preview: Boolean = false,
+    ): List<LLMMessage> {
         // Collect every image in chronological order so the planner can
         // walk in reverse and protect the most recent images.
         // nanoMuse: `screenshot` marks a tool-result image (a screen the agent took), which the
@@ -2633,7 +2690,7 @@ class ChatViewModel(
             val existing = ref.image.linuxPath
             if (existing != null) {
                 resolvedPaths[id] = existing
-            } else if (attachmentsRoot != null) {
+            } else if (attachmentsRoot != null && !preview) { // nanoMuse: measuring must not write images (#719).
                 resolvedPaths[id] = ImageBudget.ensureSpillover(
                     attachmentsRoot, ref.image.data, ref.image.mimeType,
                 )
@@ -2676,11 +2733,13 @@ class ChatViewModel(
             mutated[mi] = msg.copy(contentParts = newParts)
         }
 
-        _requestBudgetEvent.tryEmit(plan)
-        AppLogger.info(
-            TAG,
-            "applyRequestImageBudget: dropped=${plan.droppedCount}/${plan.totalCount} keptBytes=${plan.keptBytes}B elidedBytes=${plan.elidedBytes}B",
-        )
+        if (!preview) { // nanoMuse: a size check is not a new image-budget event (#719).
+            _requestBudgetEvent.tryEmit(plan)
+            AppLogger.info(
+                TAG,
+                "applyRequestImageBudget: dropped=${plan.droppedCount}/${plan.totalCount} keptBytes=${plan.keptBytes}B elidedBytes=${plan.elidedBytes}B",
+            )
+        }
         return mutated
     }
 
@@ -2693,22 +2752,25 @@ class ChatViewModel(
     private fun effectiveAgentHistory(): List<LLMMessage> =
         dropOrphanedToolParts(effectiveAgentHistoryUncounted())
 
-    private fun effectiveAgentHistoryUncounted(): List<LLMMessage> {
-        val summary = _compactSummary.value
-        val marker = _cachedLatestMarker
+    // nanoMuse: explicit candidates let compaction validate a replacement before committing it.
+    private fun effectiveAgentHistoryUncounted(
+        summary: String? = _compactSummary.value,
+        marker: CompactMarkerEntity? = _cachedLatestMarker,
+    ): List<LLMMessage> {
         // No compact in play → return full history untouched.
         if (summary.isNullOrBlank() || marker == null) return agentHistory.toList()
 
         val summaryWrappedText = "<context-summary>\n" +
             "The following is a summary of the earlier conversation that was compacted to save context space.\n" +
-            "Treat it as background context only. The user's most recent message (below or in the next turn) takes precedence — if it changes the task, the goal, or any numbers/scope, follow the new instruction and do not resume the old plan from this summary. Do not re-run discovery (reading memory, scanning skills, re-reading files) unless the new instruction requires it.\n\n" +
+            // nanoMuse: the checkpoint can carry current work across an in-loop compaction.
+            "Completed work is background. Resume only the explicitly active task if it still agrees with the latest user request. New user instructions take precedence; never revive completed, cancelled or superseded work. Avoid repeating tools whose results are already available.\n\n" +
             summary +
             "\n</context-summary>"
 
         // ─── v2 markers (id-only anchor model) ─────────────────────────
         //
         // anchor = lastCompactedMessageId. What we send to the model:
-        //   1. last [COMPACT_KEEP_RECENT_USER_TURNS] user-text turns BEFORE
+        //   1. budgeted recent user-text turns BEFORE
         //      anchor (inclusive of anchor) — recent verbatim warm-up
         //   2. the summary, INLINED as a `<context-summary>` text part
         //      prepended to the first user message AFTER anchor (preserves
@@ -2730,113 +2792,49 @@ class ChatViewModel(
                 return agentHistory.toList()
             }
 
-            // Step 1: walk back from anchor collecting user-text turns. Stop
-            // when EITHER we've collected N user-text turns OR including the
-            // next turn would push preAnchor over 100 messages. Decisions
-            // happen only at user-message boundaries so we never split a
-            // user/assistant/tool round in half (which would orphan a
-            // tool_use with no matching tool_result).
-            //
-            // [T-compact-preanchor-prune, port iOS 8b76cd74]
-            val keepN = COMPACT_KEEP_RECENT_USER_TURNS
-            val preAnchorCap = 100
-            val walkBack = walkBackUserTurnsBounded(
-                anchorIdx = anchorIdx,
-                maxUserTextTurns = keepN,
-                maxMessages = preAnchorCap,
+            // nanoMuse: budget whole optional replay turns after charging the checkpoint,
+            // fixed instructions and all post-anchor messages. No 100-message cutoff or
+            // silent removal of >1k tool results from the active task.
+            val postAnchor = agentHistory.drop(anchorIdx + 1)
+            // nanoMuse: an internal Continue reminder does not make the real request optional.
+            val hasNewUser = postAnchor.any(ContextTurns::isUserRequest)
+            val plan = nmHistoryBudget ?: ContextBudget.forModel(
+                effectiveContextWindowTokens() ?: 128_000,
+                currentProvider?.let { it.effectiveMaxOutputTokens(it.model) } ?: 16_384,
             )
-            val priorIdxResolved: Int? = walkBack.priorIdx
-            val priorIdx = walkBack.priorIdx ?: (anchorIdx + 1) // empty preAnchor sentinel
-            if (walkBack.stopReason != "userTextTargetMet") {
-                AppLogger.info(TAG, "[CompactDiag] eAH v2 walkBack stopped: reason=${walkBack.stopReason} priorIdx=$priorIdx userTextTurnsFound=${walkBack.userTextTurnsFound} preAnchorMsgs=${walkBack.messageCount}")
+            val reserved = nmHistoryCalibration.estimate(ContextEstimate.request(
+                postAnchor + LLMMessage(LLMMessage.Role.USER, summaryWrappedText),
+                imageTokens = BPETokenizer::countImageTokens,
+            ))
+            val replayBudget = plan.replayBudget(reserved)
+            val wholeTurns = CompactHistory.retainRecentTurns(
+                agentHistory.subList(0, anchorIdx + 1),
+                maxTokens = replayBudget,
+                keepNewestTurn = !hasNewUser,
+                // nanoMuse: a manual anchor can separate a call from its uncovered result.
+                requiredToolIds = CompactHistory.externalToolResultIds(postAnchor),
+            ) { messages ->
+                nmHistoryCalibration.estimate(ContextEstimate.request(
+                    messages, imageTokens = BPETokenizer::countImageTokens,
+                ))
             }
-
-            // PRE-ANCHOR PRUNE (tool-heavy session fix):
-            // The walk-back-N-user-text strategy pulls in everything between
-            // the Nth-last and last user-text turn — in a heavy tool-call
-            // session that can be many messages of tool_result / tool_use,
-            // tens of thousands of tokens that the summary already covers.
-            // Drop any tool_result > 1000 chars in the preAnchor slice and
-            // strip the matching tool_use part (same id) from the assistant
-            // message so the model never sees a dangling tool_use/result.
-            val preAnchorRaw: List<LLMMessage> =
-                if (priorIdx <= anchorIdx) agentHistory.subList(priorIdx, anchorIdx + 1).toList()
-                else emptyList()
-
-            val droppedToolIds = mutableSetOf<String>()
-            var droppedToolResultCount = 0
-            for (msg in preAnchorRaw) {
-                for (part in msg.contentParts) {
-                    if (part is AgentContentPart.ToolResult && part.content.length > 1000) {
-                        droppedToolIds.add(part.id)
-                        droppedToolResultCount += 1
-                    }
-                }
+            // nanoMuse: the checkpoint covers the old steps of a very long single task.
+            // Replaying its entire tool chain would undo the space the summary recovered.
+            val recent = CheckpointReplay.retainCovered(wholeTurns, replayBudget) { messages ->
+                nmHistoryCalibration.estimate(ContextEstimate.request(
+                    messages, imageTokens = BPETokenizer::countImageTokens,
+                ))
             }
+            val result = recent.toMutableList()
 
-            val preAnchorPruned: MutableList<LLMMessage> = ArrayList(preAnchorRaw.size)
-            for (msg in preAnchorRaw) {
-                if (msg.contentParts.isEmpty()) {
-                    // Plain text-only message — nothing to prune.
-                    preAnchorPruned.add(msg)
-                    continue
-                }
-                val kept = msg.contentParts.filter { part ->
-                    when (part) {
-                        is AgentContentPart.ToolUse -> !droppedToolIds.contains(part.id)
-                        is AgentContentPart.ToolResult -> !droppedToolIds.contains(part.id)
-                        else -> true
-                    }
-                }
-                if (kept.isEmpty()) continue // skip empty shells
-                preAnchorPruned.add(msg.copy(contentParts = kept))
-            }
-
-            if (droppedToolResultCount > 0) {
-                AppLogger.info(TAG, "[CompactDiag] eAH v2 preAnchor prune: dropped $droppedToolResultCount toolResult(>1kc) + paired toolUse, ${preAnchorRaw.size - preAnchorPruned.size} messages emptied; pruned slice=${preAnchorPruned.size}")
-            }
-
-            // ROLE ALIGNMENT: the API requires the first message to be `user`.
-            // After clamp (cap may land on assistant) and after prune (the
-            // head user may have been emptied), peel any leading non-user
-            // messages so preAnchor starts on a user turn.
-            while (preAnchorPruned.isNotEmpty() && preAnchorPruned.first().role != LLMMessage.Role.USER) {
-                preAnchorPruned.removeAt(0)
-            }
-
-            // Step 2 & 3: copy the lookback window (post-prune), then splice
-            // in the summary as parts[0] of the first post-anchor user msg.
-            val result = mutableListOf<LLMMessage>()
-            result.addAll(preAnchorPruned)
-
-            val postAnchor = if (anchorIdx + 1 < agentHistory.size) {
-                agentHistory.subList(anchorIdx + 1, agentHistory.size)
-            } else {
-                emptyList()
-            }
-
-            // DIAG: explain how the slice was sized using post-prune /
-            // post-alignment counts so the log reflects what actually
-            // reaches the model.
-            val preAnchorRawCount = maxOf(0, anchorIdx - priorIdx + 1)
-            val priorIdxSource =
-                if (priorIdxResolved == null) "fallback=empty(<$keepN user-text turns before anchor or cap hit)"
-                else "userTextWalkBack(N=$keepN)"
-            AppLogger.info(TAG, "[CompactDiag] eAH v2 slice: priorIdx=$priorIdx anchorIdx=$anchorIdx agentHistory.size=${agentHistory.size} → preAnchorRaw=$preAnchorRawCount preAnchorSent=${preAnchorPruned.size} postAnchor=${postAnchor.size} summaryChars=${summary.length} priorIdxSource=$priorIdxSource markerId=${marker.id.take(8)}")
-
-            val firstUserOffset = postAnchor.indexOfFirst { it.role == LLMMessage.Role.USER }
+            val firstUserOffset = postAnchor.indexOfFirst(ContextTurns::isUserRequest)
             if (firstUserOffset >= 0) {
                 if (firstUserOffset > 0) {
                     result.addAll(postAnchor.subList(0, firstUserOffset))
                 }
                 val target = postAnchor[firstUserOffset]
-                // Prepend `<context-summary>...` to the user content. We
-                // edit `content` directly because Android LLMMessage uses
-                // `content: String` as the canonical text payload; any
-                // contentParts the message also carries get preserved.
-                val injected = target.copy(
-                    content = summaryWrappedText + "\n\n" + target.content,
-                )
+                // nanoMuse: providers read structured parts when present, so inject there too (#719).
+                val injected = CompactHistory.prependSummary(target, summaryWrappedText)
                 result.add(injected)
                 if (firstUserOffset + 1 < postAnchor.size) {
                     result.addAll(postAnchor.subList(firstUserOffset + 1, postAnchor.size))
@@ -3100,34 +3098,9 @@ class ChatViewModel(
      * output bodies so we stay well under any context window. Mirrors iOS
      * `buildConversationTextForSummary`.
      */
-    private fun buildConversationTextForSummary(history: List<LLMMessage>): String = buildString {
-        for (msg in history) {
-            val role = msg.role.name.lowercase()
-            val text = msg.content.take(500)
-            if (text.isNotEmpty()) {
-                append(role).append(": ").append(text).append('\n')
-            }
-            for (part in msg.contentParts) {
-                when (part) {
-                    is AgentContentPart.Text -> {
-                        append(role).append(": ").append(part.text.take(500)).append('\n')
-                    }
-                    is AgentContentPart.ToolUse -> {
-                        val preview = part.input.toString().take(200)
-                        append(role).append(" [tool:").append(part.name).append("]: ")
-                            .append(preview).append('\n')
-                    }
-                    is AgentContentPart.ToolResult -> {
-                        append(role).append(" [result:").append(part.name).append("]: ")
-                            .append(part.content.take(500)).append('\n')
-                    }
-                    is AgentContentPart.ImageData -> {
-                        append(role).append(" [image: ").append(part.mimeType).append("]\n")
-                    }
-                }
-            }
-        }
-    }
+    // nanoMuse: quote transcript records once, preserve user text, preview large tool bodies.
+    private fun buildConversationTextForSummary(history: List<LLMMessage>): String =
+        CompactSummary.transcript(history)
 
     /**
      * Summarize [messages], recursively halving when a whole-input attempt
@@ -3145,14 +3118,13 @@ class ChatViewModel(
         messages: List<LLMMessage>,
         previousSummary: String? = null,
         depth: Int = 0,
+        summaryProvider: LLMProvider,
+        activeTask: String?,
     ): String {
-        val transcript = buildConversationTextForSummary(messages)
-        val conversationText = if (previousSummary.isNullOrBlank()) {
-            transcript
-        } else {
-            "Previous context summary:\n$previousSummary\n\n" +
-                "New conversation to merge:\n$transcript"
-        }
+        // nanoMuse: keep the previous checkpoint and current task explicit at every split.
+        val conversationText = CompactSummary.userMessage(
+            buildConversationTextForSummary(messages), previousSummary, activeTask,
+        )
         // [T-android-compact-runaway] Spend one unit of the run's call budget.
         // The depth cap bounds how DEEP the recursion goes; this bounds how
         // WIDE it gets in total, which is what actually determines wall-clock
@@ -3170,7 +3142,7 @@ class ChatViewModel(
             callsIssued = spent,
         )
         return try {
-            generateCompactSummary(conversationText)
+            generateCompactSummary(conversationText, summaryProvider, activeTask != null)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -3194,31 +3166,14 @@ class ChatViewModel(
                 TAG,
                 "[Compact] Splitting ${messages.size} messages into ${firstHalf.size} + ${secondHalf.size} (depth=$depth)",
             )
-            val summary1 = generateCompactSummaryWithSplitting(firstHalf, null, depth + 1)
-            val summary2 = generateCompactSummaryWithSplitting(secondHalf, null, depth + 1)
-            // Join the partials textually — the caller stores a single summary
-            // string, so segmentation stays invisible downstream.
-            //
-            // This used to be a THIRD LLM call that re-summarised the two
-            // partials. Dropped, because the size premise behind it does not
-            // hold: each segment's output is already hard-capped (see
-            // maxOutputTokens in generateCompactSummary), so two partials are
-            // nowhere near a context boundary and not worth another round-trip
-            // to shrink.
-            //
-            // It was also the one genuinely fragile step: the merge went
-            // through generateCompactSummary directly, with no depth and no
-            // split retry of its own, so a failure there threw away the
-            // segments that had just succeeded. The mechanism that exists to
-            // rescue a failing compaction ended its own happy path on an
-            // unprotected call. A string join cannot fail.
-            //
-            // What is lost is the merge prompt's cross-part editing (prefer the
-            // newer half, de-duplicate shared background). Accepted: the parts
-            // are already ordered oldest-first, which is the same signal in
-            // positional form, and each is internally coherent because it was
-            // summarised under the full system prompt.
-            summary1 + "\n\n" + summary2
+            // nanoMuse: feed the first checkpoint into the second segment, preserving
+            // previous summaries without duplicating them or spending an extra merge call.
+            val summary1 = generateCompactSummaryWithSplitting(
+                firstHalf, previousSummary, depth + 1, summaryProvider, activeTask,
+            )
+            generateCompactSummaryWithSplitting(
+                secondHalf, summary1, depth + 1, summaryProvider, activeTask,
+            )
         }
     }
 
@@ -3227,48 +3182,29 @@ class ChatViewModel(
      * summary. Throws on provider error so the splitter above can detect
      * context-too-large failures and retry with halved input.
      */
-    private suspend fun generateCompactSummary(conversationText: String): String {
-        // Wrap the transcript in explicit BEGIN/END framing so the model
-        // treats it as material to summarize rather than as a chat turn to
-        // continue. Mirrors iOS AIChatViewModel+Compaction.swift
-        // `compactUserMessage` construction. Without this wrapper, fast models
-        // (e.g. deepseek-v4-flash) tend to "answer" whatever the last user
-        // turn in the transcript said — producing a single-line continuation
-        // instead of a structured summary.
-        val userMessage = buildString {
-            append("Compact this conversation into a context summary:\n\n")
-            append(conversationText)
-            append("\n\n---\nEND OF CONVERSATION TO COMPACT.\n\n")
-            append(
-                "Now generate a structured context summary following the system prompt " +
-                    "instructions. Do NOT continue the conversation above — summarize it. " +
-                    "Write everything in past tense, framed as \"what was discussed / what " +
-                    "was done\", NOT as an ongoing goal or todo list."
-            )
-        }
-        val model = currentModel
-        val contextWindow = model?.contextWindow ?: 128_000
-        val estimatedInput = userMessage.length / 4
-        val maxOut = maxOf(1024, minOf(8192, contextWindow - estimatedInput))
-        val provider = currentProvider
-            ?: throw IllegalStateException("No LLM provider available for compaction")
-        val response = provider.sendMessage(
-            messages = listOf(
-                LLMMessage(role = LLMMessage.Role.USER, content = userMessage)
-            ),
-            systemPrompt = compactSummarySystemPrompt,
+    // nanoMuse: observe every chunk, including reasoning, instead of waiting for sendMessage.
+    private suspend fun generateCompactSummary(
+        userMessage: String,
+        provider: LLMProvider,
+        hasActiveTask: Boolean,
+    ): String {
+        val prompt = CompactSummary.systemPrompt(hasActiveTask)
+        val messages = listOf(LLMMessage(LLMMessage.Role.USER, userMessage))
+        val window = effectiveContextWindowTokens(provider) ?: provider.model.contextWindowTokens
+        val input = ContextEstimate.request(messages, prompt)
+        // nanoMuse: reserve summary output before splitting, instead of starving its completion.
+        val maxOut = io.github.nanomuse.chat.CompactSummaryBudget.outputTokens(
+            input, window, provider.effectiveMaxOutputTokens(provider.model),
+        )
+        return CompactSummary.collect(provider.streamMessage(
+            messages = messages,
+            systemPrompt = prompt,
             maxTokens = maxOut,
-            // Mirror iOS AIChatViewModel.swift:12926 — null lets the
-            // provider/model use its default. gpt-5.x family rejects any
-            // temperature != 1 with HTTP 400, and Android
-            // OpenAIProvider.buildRequestBody omits the field entirely when
-            // temperature is null.
             temperature = null,
             imageParts = emptyList(),
             tools = emptyList(),
             thinkingLevel = ThinkingLevel.OFF,
-        )
-        return response.text
+        ))
     }
 
     /**
@@ -3312,28 +3248,8 @@ class ChatViewModel(
     private fun isSegmentRetryableError(error: Throwable): Boolean =
         shouldSplitOnError(error)
 
-    /**
-     * Match provider error text against the substring set iOS
-     * `isContextTooLargeError` used before T-compact-segment-retry-any-error.
-     *
-     * NO LONGER gates segment retry — [isSegmentRetryableError] does, for the
-     * reasons documented there. Retained only for user-facing wording, where
-     * guessing wrong costs a less specific message rather than a failed
-     * compaction.
-     */
-    @Suppress("unused")
-    private fun isContextTooLargeError(error: Throwable): Boolean {
-        val desc = (error.message ?: error.toString()).lowercase()
-        return desc.contains("too many tokens") ||
-            desc.contains("context length") ||
-            desc.contains("max_tokens") ||
-            desc.contains("content is too long") ||
-            desc.contains("exceeds the model") ||
-            desc.contains("request too large") ||
-            desc.contains("prompt is too long") ||
-            desc.contains("token limit") ||
-            desc.contains("context window")
-    }
+    // nanoMuse: only explicit input overflow permits a history-changing recovery attempt.
+    private fun isContextTooLargeError(error: Throwable): Boolean = ContextErrors.isContextOverflow(error)
 
     /**
      * Consult [ContextPolicy] before sending. Returns true to proceed. The
@@ -3403,6 +3319,8 @@ class ChatViewModel(
      * up. Mirrors iOS `pendingSendText` / `pendingSendAttachments`.
      */
     private var pendingSendText: String? = null
+    private var nmPendingFeedScope: String? = null // nanoMuse: parked alongside the composer text.
+    private var nmPendingLocalApproval = false // nanoMuse: preserve composer origin across compaction.
 
     private val _showCompactBeforeSendPrompt = MutableStateFlow(false)
     val showCompactBeforeSendPrompt: StateFlow<Boolean> = _showCompactBeforeSendPrompt.asStateFlow()
@@ -3417,13 +3335,10 @@ class ChatViewModel(
         _showCompactBeforeSendPrompt.value = false
         val text = pendingSendText ?: return
         pendingSendText = null
-        viewModelScope.launch {
-            val ok = awaitCompaction()
-            if (!ok) {
-                AppLogger.warning(TAG, "[Context] pre-send compaction failed — sending anyway")
-            }
-            sendMessage(text, skipContextCheck = true)
-        }
+        // nanoMuse: the outgoing-request guard performs one bounded attempt after the new
+        // message is saved. A pre-send failure must not start the same attempt again (#719).
+        sendMessage(text, skipContextCheck = true, feedScope = nmPendingFeedScope.also { nmPendingFeedScope = null },
+            localApproval = nmPendingLocalApproval.also { nmPendingLocalApproval = false }) // nanoMuse
     }
 
     /** Dialog action: send without compacting. */
@@ -3431,7 +3346,8 @@ class ChatViewModel(
         _showCompactBeforeSendPrompt.value = false
         val text = pendingSendText ?: return
         pendingSendText = null
-        sendMessage(text, skipContextCheck = true)
+        sendMessage(text, skipContextCheck = true, feedScope = nmPendingFeedScope.also { nmPendingFeedScope = null },
+            localApproval = nmPendingLocalApproval.also { nmPendingLocalApproval = false }) // nanoMuse
     }
 
     /** Dialog dismissed — restore the text to the composer so it isn't lost. */
@@ -3439,104 +3355,35 @@ class ChatViewModel(
         _showCompactBeforeSendPrompt.value = false
         pendingSendText?.let { _inputText.value = it }
         pendingSendText = null
+        nmPendingLocalApproval = false // nanoMuse: a dismissed draft has no live approval scope.
     }
 
-    /**
-     * [T-android-auto-compact-inloop] What the in-loop context guard decided.
-     */
-    private enum class InLoopContextAction {
-        /** Under threshold — issue the next API call as normal. */
-        PROCEED,
-
-        /** History was compacted in place; re-run the iteration. */
-        COMPACTED,
-
-        /** Cannot recover — stop the turn safely and let the user resume. */
-        STOP,
-    }
-
-    /**
-     * [T-android-auto-compact-inloop] Max in-loop compactions per runAgentLoop.
-     * Bounds compact-thrash within a single turn; the MAX_AGENT_TURNS ceiling is
-     * never reset by compaction, so this is a second, tighter backstop.
-     */
-    private val maxInLoopCompactions = 3
-
-    /**
-     * [T-android-auto-compact-inloop] Re-evaluate [ContextPolicy] between agent
-     * iterations and act on it (iOS f70ac173).
-     *
-     * Why this exists: [checkContextBeforeSend] only runs at the SEND entry
-     * point. A single turn that fans out into many tool iterations can cross the
-     * compact/exhausted thresholds mid-loop, and offload alone cannot recover
-     * when the bulk is the model's own text — the turn then slams into the
-     * provider's context ceiling.
-     *
-     * Blocks until the compaction attempt settles, because the next API call
-     * must read the freshly-compacted history.
-     */
-    private suspend fun inLoopContextCheck(compactionsSoFar: Int): InLoopContextAction {
-        val tokens = _lastTurnContextTokens.value
-        if (tokens <= 0) return InLoopContextAction.PROCEED
-        val window = effectiveContextWindowTokens() ?: return InLoopContextAction.PROCEED
-        val policy = ContextPolicy.forContextWindow(window)
-        return when (policy.check(tokens, window)) {
-            ContextPolicy.CheckResult.OK -> InLoopContextAction.PROCEED
-
-            ContextPolicy.CheckResult.NEEDS_COMPACT -> {
-                if (compactionsSoFar >= maxInLoopCompactions) {
-                    AppLogger.warning(
-                        TAG,
-                        "[AutoCompact] still over threshold after $compactionsSoFar compaction(s) — stopping",
-                    )
-                    return InLoopContextAction.STOP
-                }
-                // NOTE: deliberately NOT gated on AutoCompactPrefs. That flag
-                // governs the SEND-time decision (compact silently vs. ask
-                // first) — mid-loop there is nobody to ask, and the alternative
-                // to compacting is aborting the user's turn outright. iOS makes
-                // the same call: its in-loop branch
-                // (AIChatViewModel.swift:4739) never consults
-                // autoCompactEnabled either.
-                AppLogger.info(
-                    TAG,
-                    "[AutoCompact] mid-loop compact #${compactionsSoFar + 1}: $tokens / $window tokens " +
-                        "(autoCompactPref=${com.openminis.app.data.AutoCompactPrefs.isEnabled()}, not a gate here)",
-                )
-                appendSystemInfo(
-                    text = "Context is filling up ($tokens / $window tokens) — compacting to continue.",
-                    iconKind = "compact",
-                )
-                val ok = awaitCompaction()
-                if (!ok) return InLoopContextAction.STOP
-                // [T-android-auto-compact-inloop] Invalidate the stale reading.
-                // `_lastTurnContextTokens` is only refreshed by a usage chunk,
-                // which needs a COMPLETED API call — but this path compacts and
-                // `continue`s without one. Leaving the pre-compaction value in
-                // place made the very next iteration read the same number and
-                // compact again immediately, burning the whole budget in
-                // seconds (observed on device: two compactions 3s apart, both
-                // logging an identical 66358). Zeroing it makes the guard
-                // PROCEED once, so the next real response measures the
-                // post-compaction size and the decision is made on fresh data.
-                _lastTurnContextTokens.value = 0
-                InLoopContextAction.COMPACTED
-            }
-
-            // EXHAUSTED is only ever returned by `exhaustedOnly` tiers — windows
-            // under 64K, where ContextPolicy sets compactThreshold = 0 precisely
-            // BECAUSE the window is too small for auto-compact to pay for itself
-            // (the summary plus re-appended recent turns would eat the headroom
-            // it just freed). Attempting a "rescue" compaction here would
-            // contradict the policy, so stop and let the user decide.
-            ContextPolicy.CheckResult.EXHAUSTED -> {
-                AppLogger.warning(
-                    TAG,
-                    "[AutoCompact] exhausted on a no-auto-compact tier ($tokens / $window) — stopping",
-                )
-                InLoopContextAction.STOP
-            }
+    // nanoMuse: local trims precede summaries, and an early failure can still leave room.
+    private suspend fun inLoopContextCheck(
+        maintenance: ContextMaintenance,
+        budget: ContextBudget.Plan,
+        measureContextTokens: () -> Int,
+        measureRawTokens: () -> Int,
+        prepareAfterSummary: suspend () -> Unit,
+    ): ContextMaintenance.Action {
+        val wasDeferred = maintenance.softDeferred
+        val action = maintenance.check(budget, measureContextTokens, measureRawTokens) { tokens, attempt ->
+            AppLogger.info(TAG, "[AutoCompact] attempt=$attempt estimated=$tokens " +
+                "window=${budget.window} hardLimit=${budget.hardLimit}")
+            appendSystemInfo(
+                context.getString(R.string.nm_context_compacting, tokens, budget.window), "compact",
+            )
+            val installed = awaitCompaction()
+            prepareAfterSummary()
+            installed
         }
+        val afterTokens = measureContextTokens()
+        _lastTurnContextTokens.value = afterTokens
+        if (!wasDeferred && maintenance.softDeferred && maintenance.attempts > 0 && action == ContextMaintenance.Action.PROCEED) {
+            appendSystemInfo(context.getString(R.string.nm_context_compact_deferred), "compact")
+            AppLogger.info(TAG, "[AutoCompact] deferred: estimated=$afterTokens window=${budget.window}")
+        }
+        return action
     }
 
     /**
@@ -3547,44 +3394,25 @@ class ChatViewModel(
      * loop cannot simply call it and continue — the next API call would read the
      * pre-compaction history and the guard would fire again immediately.
      */
+    // nanoMuse: cancelling the turn also cancels its summary; user cancellation never resumes work (#719).
     private suspend fun awaitCompaction(): Boolean =
         kotlinx.coroutines.suspendCancellableCoroutine { cont ->
             var resumed = false
+            val previousJob = compactJob
+            var attemptJob: Job? = null
             compactAll(allowDuringProcessing = true) { ok ->
-                // compactAll guarantees exactly one callback, but guard anyway:
-                // resuming a continuation twice throws.
                 if (!resumed) {
                     resumed = true
-                    if (cont.isActive) cont.resume(ok) { _, _, _ -> }
+                    if (attemptJob?.isCancelled == true) {
+                        cont.cancel(CancellationException("compaction cancelled"))
+                    } else if (cont.isActive) {
+                        cont.resume(ok) { _, _, _ -> }
+                    }
                 }
             }
+            attemptJob = compactJob?.takeIf { it !== previousJob }
+            cont.invokeOnCancellation { attemptJob?.cancel() }
         }
-
-    /**
-     * System prompt for the single-shot summarisation call. Matches iOS
-     * wording so cross-device summaries stay stylistically aligned.
-     */
-    private val compactSummarySystemPrompt: String = """
-        You are a context compaction engine. Your summary will REPLACE the original messages in the conversation context window. The agent will read your summary as past context, then proceed based on the user's NEXT message — your summary is background, not a standing work order. Write the summary in the same language the user used in the conversation.
-
-        MUST PRESERVE (never omit or shorten):
-        - All file paths, directory names, URLs, UUIDs, and identifiers — copy verbatim
-        - Commands executed and their outcomes (success/failure/output)
-        - What was requested and what was done (record as past events, not as ongoing goals)
-        - Key decisions made and their rationale
-        - Errors encountered and how they were resolved
-        - Important constraints, rules, or user preferences mentioned
-        - Any tool calls and their results that affect current state
-
-        STRUCTURE:
-        1. Start with a one-line description of what the conversation was about (use past tense — "User asked X, agent did Y", NOT "Goal: X").
-        2. Then a concise narrative of what happened, preserving technical details.
-        3. End with a "What had been done so far" section listing completed work — NOT a "todo" or "pending" list. Do not invent ongoing objectives or carry-over tasks from old turns; if the user wants to continue, they will say so in their next message.
-
-        PRIORITIZE recent context over older history — recent decisions and recent file/path references are most useful for continuity.
-
-        Do NOT translate or alter code snippets, file paths, identifiers, or error messages. Be concise but never lose information the agent needs.
-    """.trimIndent()
 
     // T203 part 2: these MUST be declared before `init { loadSession() }` below.
     // viewModelScope.launch defaults to Dispatchers.Main.immediate, which runs
@@ -3613,8 +3441,14 @@ class ChatViewModel(
         sessionId.substringAfter("__fld__", "").substringBefore("__grp__")
             .takeIf { it.isNotEmpty() }
 
-    /** The real session ID (same as sessionId for existing sessions, generated on first message for drafts). */
+    // nanoMuse: observe draft promotion so presence follows the ID used by completion events.
+    private val nmDisplayedSessionId = MutableStateFlow(sessionId)
+    val displayedSessionId: StateFlow<String> = nmDisplayedSessionId.asStateFlow()
     internal var realSessionId: String = if (isDraft) "" else sessionId
+        set(value) {
+            field = value
+            nmDisplayedSessionId.value = value.ifEmpty { sessionId }
+        }
 
     // nanoMuse: the first conversation — scripted opening, "what should I call
     // you?", then the name chooser. Logic lives in io.github.nanomuse.onboarding;
@@ -3637,6 +3471,20 @@ class ChatViewModel(
         _nmFocusComposer.tryEmit(Unit)
     }
 
+    // nanoMuse: a newer reload supersedes an older read before either publishes history.
+    private var sessionLoadJob: Job? = null
+
+    // nanoMuse: synchronous mutation claims invalidate even a restore whose IO already ended.
+    private fun nmInvalidateSessionRestore() {
+        sessionLoadJob?.cancel()
+        sessionLoadJob = null
+    }
+
+    private fun nmStartStreaming() {
+        nmInvalidateSessionRestore()
+        _isStreaming.value = true
+    }
+
     init {
         loadSession()
         // nanoMuse: rows synced from the account's other devices land in this chat while it is
@@ -3650,9 +3498,16 @@ class ChatViewModel(
                     if (_isStreaming.value) nmPulledWhileStreaming = true else reloadSessionFromDb()
                 }
             }
+            // the chat's turn count, read by the relay headers as each call goes out (Provenance)
+            viewModelScope.coroutineContext[io.github.nanomuse.cloud.Provenance.Session]?.turns = { _messages.value.count { it.role == "user" } }
+            var nmWasStreaming = false
             _isStreaming.collect { streaming ->
                 // the turn is over: the reply goes up and the other devices hear "done" (C9)
                 if (!streaming) io.github.nanomuse.sync.ConversationSync.turnEnded(realSessionId.ifEmpty { sessionId })
+                // …and the record hears how it ended, when it ended short (TurnFeedback: a Stop was told at the Stop);
+                // only a turn that ran here counts, not the flag's first value when the chat opens
+                if (!streaming && nmWasStreaming) io.github.nanomuse.ui.feedback.TurnFeedback.turnEnded(realSessionId.ifEmpty { sessionId }, errored = _messages.value.lastOrNull()?.let { it.role == "assistant" && !it.error.isNullOrBlank() } == true)
+                nmWasStreaming = streaming
                 if (!streaming && nmPulledWhileStreaming) {
                     // a breath after the end: the turn's last rows are still being written
                     kotlinx.coroutines.delay(1_500)
@@ -3944,6 +3799,9 @@ class ChatViewModel(
     }
 
     /** Ensure the session exists in the database. Called before first message. */
+    // nanoMuse: called only after device authentication, never persist protection against a draft key.
+    suspend fun ensureSessionForProtection(): String = ensureSession()
+
     private suspend fun ensureSession(): String {
         if (realSessionId.isNotEmpty()) return realSessionId
         val modelId = currentModel?.id ?: providerRepository.allVisibleEntries().firstOrNull()?.model?.id ?: "unknown"
@@ -4083,6 +3941,7 @@ class ChatViewModel(
     }.getOrDefault(false)
 
     private fun loadSession() {
+        if (_isStreaming.value) return // nanoMuse: never replace a live turn with a disk snapshot.
         _nmContinueAsk.value = null // nanoMuse: the "continue?" card belongs to the session that hit the ceiling
         // T-android-crash-detected-halt: when CrashFrequencyDetector
         // tripped (#459, ≥3 crashes in last hour), skip the heavy
@@ -4104,7 +3963,8 @@ class ChatViewModel(
             )
             return
         }
-        viewModelScope.launch {
+        sessionLoadJob?.cancel() // nanoMuse: discard stale restores after sync or a retry.
+        sessionLoadJob = viewModelScope.launch {
             // [T-HANG-DIAG] timing markers to localise where session entry
             // stalls. Sentinel-tagged so a single grep -v can strip them
             // when this diagnostic is removed. Declared OUTSIDE the try
@@ -4220,8 +4080,11 @@ class ChatViewModel(
             // row is large. Stays inside the existing safe-mode guard above
             // (#466/#470) — we only move work, not gating.
             val tHangDiagBeforeLoad = System.currentTimeMillis()
+            // nanoMuse: retain only parsed model/UI state and small row headers. Raw JSON
+            // belongs to the current page, not a third whole-session collection or logger job.
             data class LoadedSessionData(
-                val messages: List<com.openminis.app.data.db.MessageEntity>,
+                val marker: com.openminis.app.data.db.CompactMarkerEntity?,
+                val headers: List<io.github.nanomuse.chat.RestoredMessageHeader>,
                 val ordered: List<ChatMessage>,
                 val llmHistory: List<LLMMessage>,
                 val loadMs: Long,
@@ -4229,149 +4092,64 @@ class ChatViewModel(
             )
             com.openminis.app.diagnostics.PerfLongCtx.step(sessionId, "db.query.begin")
             val loaded = withContext(Dispatchers.IO) {
-                val tIoBeforeLoad = System.currentTimeMillis()
-                val rows = chatRepository.loadMessages(sessionId)
-                val tIoAfterLoad = System.currentTimeMillis()
-                com.openminis.app.diagnostics.PerfLongCtx.step(
-                    sessionId,
-                    "db.query.end",
-                    "count=${rows.size}",
-                )
-                val chatUi = rows.toChatMessages()
-                val tIoAfterTransform = System.currentTimeMillis()
-                com.openminis.app.diagnostics.PerfLongCtx.step(
-                    sessionId,
-                    "toChatMessages.end",
-                    "count=${chatUi.size}",
-                )
-                // Pre-build the LLM history list off-Main too — toLLMMessage
-                // re-parses partsJson for every row, which is the second
-                // contributor to the GC storm. Build into a local list and
-                // bulk-append to `agentHistory` on Main below; loadSession
-                // runs once at init before any other writer touches
-                // agentHistory, so a bulk addAll is race-free.
-                val llm = ArrayList<LLMMessage>(rows.size)
-                var totalPartsChars = 0L
-                for (entity in rows) {
-                    totalPartsChars += entity.partsJson.length
-                    llm.add(entity.toLLMMessage())
-                }
-                com.openminis.app.diagnostics.PerfLongCtx.step(
-                    sessionId,
-                    "toLLMMessage.end",
-                    "count=${llm.size} totalPartsChars=$totalPartsChars",
-                )
-                LoadedSessionData(
-                    messages = rows,
-                    ordered = chatUi,
-                    llmHistory = llm,
-                    loadMs = tIoAfterLoad - tIoBeforeLoad,
-                    transformMs = tIoAfterTransform - tIoAfterLoad,
-                )
-            }
-            val messages = loaded.messages
-            val ordered = loaded.ordered
-            val tHangDiagAfterLoad = tHangDiagBeforeLoad + loaded.loadMs
-            val tHangDiagAfterTransform = tHangDiagAfterLoad + loaded.transformMs
-            println(
-                "[T-HANG-DIAG] loadMessages session=$sessionId count=${messages.size} " +
-                    "tookMs=${loaded.loadMs}",
-            )
-            println(
-                "[T-HANG-DIAG] toChatMessages session=$sessionId tookMs=${loaded.transformMs}",
-            )
-            // Per-message size sketch + oversize-row scan. Pure diagnostics —
-            // does a full second pass over partsJson with several substring
-            // searches per row, so on a 405-row session with 1MB total it
-            // adds material main-thread time. Fire-and-forget on the IO
-            // dispatcher so it can't contribute to the GC-storm hang the
-            // rest of this task is trying to fix.
-            viewModelScope.launch(Dispatchers.IO) {
-                var totalChars = 0L
-                var maxChars = 0
-                var withTools = 0
-                var withAttachments = 0
-                for (m in messages) {
-                    val len = m.partsJson.length
-                    totalChars += len
-                    if (len > maxChars) maxChars = len
-                    // ContentPart serialises its discriminator in camelCase
-                    // ("toolUse" / "toolResult" — see ContentPart.PartType), so
-                    // the snake_case probe this used to run matched NOTHING and
-                    // reported toolMessages=0 on every session, including ones
-                    // whose history is almost entirely tool traffic. That is
-                    // the opposite of the signal this diagnostic exists to give
-                    // — it is here to finger oversized tool_result inlines as
-                    // the GC-storm culprit, and it was reporting them absent.
-                    if (m.partsJson.contains("\"toolUse\"") || m.partsJson.contains("\"toolResult\"")) {
-                        withTools++
+                // nanoMuse: a sync write cannot split the LLM and UI halves of this restore.
+                var snapshot: LoadedSessionData? = null
+                chatRepository.dao.withMessageReadTransaction {
+                    val tIoBeforeLoad = System.currentTimeMillis()
+                    val headers = ArrayList<io.github.nanomuse.chat.RestoredMessageHeader>()
+                    val llm = ArrayList<LLMMessage>()
+                    val toolResults = mutableMapOf<String, ToolResultData>()
+                    var totalPartsChars = 0L
+                    var maxChars = 0
+                    chatRepository.visitMessagePages(sessionId) { page ->
+                        ensureActive()
+                        for (entity in page) {
+                            headers.add(io.github.nanomuse.chat.RestoredMessageHeader(
+                                entity.id, entity.createdAt,
+                            ))
+                            totalPartsChars += entity.partsJson.length
+                            maxChars = maxOf(maxChars, entity.partsJson.length)
+                            val modelMessage = entity.toLLMMessage()
+                            llm.add(modelMessage)
+                            // nanoMuse: reuse parsed result strings instead of parsing and retaining
+                            // another full copy of every tool output just for the UI previews.
+                            for (part in modelMessage.contentParts) {
+                                if (part is AgentContentPart.ToolResult && part.id.isNotEmpty()) {
+                                    toolResults[part.id] = ToolResultData(part.content, !part.isError)
+                                }
+                            }
+                        }
                     }
-                    // Same casing trap: attachments serialise as "mediaRef",
-                    // never as "image"/"attachment".
-                    if (m.partsJson.contains("\"mediaRef\"")) {
-                        withAttachments++
+                    val tIoAfterLoad = System.currentTimeMillis()
+                    val chatUi = ArrayList<ChatMessage>()
+                    chatRepository.visitMessagePages(sessionId) { page ->
+                        ensureActive()
+                        chatUi.addAll(page.toChatMessages(toolResults))
                     }
-                }
-                println(
-                    "[T-HANG-DIAG] messages-shape session=$sessionId total=${messages.size} " +
-                        "totalChars=$totalChars maxChars=$maxChars toolMessages=$withTools " +
-                        "attachmentMessages=$withAttachments",
-                )
-
-                // [T-HANG-DIAG] for any message ≥ 50_000 chars, log size /
-                // role / createdAt / structural type markers only — NEVER
-                // the partsJson content (or any prefix/suffix of it). Earlier
-                // versions echoed head500/tail500 to localise the culprit;
-                // now that the cause is known (oversized tool_result inlines)
-                // and FileReadTool / AIChatViewModel.executeFileRead enforce
-                // an 80 KB hard cap upstream, only metadata is needed for
-                // future audits.
-                val OVERSIZE_THRESHOLD = 50_000
-                val oversized = messages.filter { it.partsJson.length >= OVERSIZE_THRESHOLD }
-                if (oversized.isNotEmpty()) {
-                    println(
-                        "[T-HANG-DIAG] oversized-messages session=$sessionId " +
-                            "count=${oversized.size} threshold=${OVERSIZE_THRESHOLD}",
+                    val ordered = mergeAssistantMessages(chatUi)
+                    println("[T-HANG-DIAG] messages-shape session=$sessionId total=${headers.size} " +
+                        "totalChars=$totalPartsChars maxChars=$maxChars")
+                    snapshot = LoadedSessionData(
+                        marker = chatRepository.dao.latestCompactMarker(sessionId),
+                        headers = headers,
+                        ordered = ordered,
+                        llmHistory = llm,
+                        loadMs = tIoAfterLoad - tIoBeforeLoad,
+                        transformMs = System.currentTimeMillis() - tIoAfterLoad,
                     )
-                    for (m in oversized) {
-                        val raw = m.partsJson
-                        val len = raw.length
-                        val hasToolUse = raw.contains("\"toolUse\"")
-                        val hasToolResult = raw.contains("\"toolResult\"")
-                        val hasImage = raw.contains("\"image\"") || raw.contains("\"image_url\"")
-                        val hasBase64 = raw.contains("data:image") || raw.contains(";base64,")
-                        println(
-                            "[T-HANG-DIAG] oversized id=${m.id} role=${m.role} " +
-                                "createdAt=${m.createdAt} len=$len " +
-                                "hasToolUse=$hasToolUse hasToolResult=$hasToolResult " +
-                                "hasImage=$hasImage hasBase64=$hasBase64 " +
-                                "streamInterrupts=${m.streamInterruptCount}",
-                        )
-                    }
                 }
+                checkNotNull(snapshot)
             }
-
-            // Rebuild agentHistory from persisted messages.
-            // Pre-built off-Main inside the withContext(Dispatchers.IO) block
-            // above to avoid re-parsing partsJson on the UI thread. Safe to
-            // bulk-addAll here because loadSession runs once at init before
-            // any sender writes into agentHistory.
-            agentHistory.addAll(loaded.llmHistory)
-            val tHangDiagAfterAgentHistory = System.currentTimeMillis()
-            println(
-                "[T-HANG-DIAG] agentHistory rebuilt session=$sessionId tookMs=${tHangDiagAfterAgentHistory - tHangDiagAfterTransform}",
-            )
+            if (_isStreaming.value) return@launch // nanoMuse: a send may have started during IO.
+            val ordered = loaded.ordered
 
             // Restore the most-recent compact summary, if any, so the first
             // outgoing turn after reopening a compacted session still sees
             // the folded-away context via [effectiveAgentHistory]. Also gray
             // out every UI message that falls before the marker's boundary —
             // mirrors iOS Phase 2.5 restore (AIChatViewModel.swift:3360+).
-            val marker = runCatching { chatRepository.dao.latestCompactMarker(sessionId) }
-                .onFailure { Log.w(TAG, "latestCompactMarker failed: ${it.message}") }
-                .getOrNull()
-            _compactSummary.value = marker?.summary
-            _cachedLatestMarker = marker
+            val marker = loaded.marker
+            var restoredMarker = marker // nanoMuse: publish a self-healed marker with its matching history.
 
             com.openminis.app.diagnostics.PerfLongCtx.step(
                 sessionId,
@@ -4383,8 +4161,7 @@ class ChatViewModel(
             // this a freshly opened session would inherit the previous
             // session's enlarged cap (set via loadOlderMessages), defeating
             // the windowing intent on the first paint of every new session.
-            _visibleMessageCap.value = INITIAL_VISIBLE_MESSAGE_CAP
-            _messages.value = if (marker == null) {
+            val restoredMessages = if (marker == null) {
                 ordered
             } else {
                 // Phase 2.5: build the historyDbIds set used by the
@@ -4396,8 +4173,20 @@ class ChatViewModel(
                         m.dbMessageId?.takeIf { it.isNotEmpty() }?.let { add(it) }
                     }
                 }
-                applyCompactMarkerGraying(ordered, marker, loaded.messages, historyDbIds)
+                applyCompactMarkerGraying(ordered, marker, loaded.headers, historyDbIds) { restoredMarker = it }
             }
+            // nanoMuse: publish without suspending after the last IO operation. A live
+            // turn or superseding reload must not be replaced by this older snapshot.
+            ensureActive()
+            if (_isStreaming.value) return@launch
+            agentHistory.clear()
+            agentHistory.addAll(loaded.llmHistory)
+            _compactSummary.value = marker?.summary
+            _cachedLatestMarker = restoredMarker
+            _visibleMessageCap.value = INITIAL_VISIBLE_MESSAGE_CAP
+            _messages.value = restoredMessages
+            println("[T-HANG-DIAG] agentHistory restored session=$sessionId count=${agentHistory.size} " +
+                "loadMs=${loaded.loadMs} transformMs=${loaded.transformMs}")
             nmSeedFirstConversation() // nanoMuse: re-seat the virtual opening in the session it belongs to
 
             // Cold-start interrupt detection: an agent loop that was killed by
@@ -4514,7 +4303,7 @@ class ChatViewModel(
                 // T201: open the gate even on early `return@launch` (draft path,
                 // missing-session path) and on exception, so the init-time
                 // config.collect can never deadlock waiting for us.
-                sessionLoaded.value = true
+                if (isActive) sessionLoaded.value = true // nanoMuse: stale reloads cannot open the gate.
                 // [T-HANG-DIAG] total time spent in loadSession from ENTER to
                 // either successful completion or early return. tHangDiagStart
                 // was captured just inside `try` so this covers the whole
@@ -4577,8 +4366,9 @@ class ChatViewModel(
     private suspend fun applyCompactMarkerGraying(
         messages: List<ChatMessage>,
         marker: com.openminis.app.data.db.CompactMarkerEntity,
-        rawMessages: List<com.openminis.app.data.db.MessageEntity>,
+        rawMessages: List<io.github.nanomuse.chat.RestoredMessageHeader>,
         historyDbIds: Set<String>,
+        onHealed: (com.openminis.app.data.db.CompactMarkerEntity) -> Unit, // nanoMuse: defer state publication.
     ): List<ChatMessage> {
         // Some legacy rows have empty-string boundaries instead of NULL —
         // treat both as "no boundary" so the compactAll path below kicks in.
@@ -4683,12 +4473,8 @@ class ChatViewModel(
         if (healedMarker != null) {
             runCatching { chatRepository.dao.updateCompactMarker(healedMarker) }
                 .onFailure { Log.w(TAG, "updateCompactMarker (self-heal) failed: ${it.message}") }
-            // Refresh in-memory cache so effectiveAgentHistory and the
-            // next compact pass see the upgraded marker. The caller
-            // (loadSession) sets _cachedLatestMarker = marker BEFORE
-            // calling us, so overwrite with the healed one now.
-            _cachedLatestMarker = healedMarker
-            _compactSummary.value = healedMarker.summary
+            // nanoMuse: the caller publishes this with the matching restored history.
+            onHealed(healedMarker)
         }
 
         // ─── Apply graying ────────────────────────────────────────────
@@ -4742,11 +4528,12 @@ class ChatViewModel(
      *
      * Mirrors iOS AIChatViewModel+Compaction.swift:125.
      */
+    // nanoMuse: checkpoint recovery needs row headers, never raw JSON bodies.
     private fun anchorByCreatedAt(
-        rawMessages: List<com.openminis.app.data.db.MessageEntity>,
+        rawMessages: List<io.github.nanomuse.chat.RestoredMessageHeader>,
         markerCreatedAt: Long,
         historyDbIds: Set<String>,
-    ): com.openminis.app.data.db.MessageEntity? {
+    ): io.github.nanomuse.chat.RestoredMessageHeader? {
         return rawMessages.lastOrNull { raw ->
             raw.createdAt < markerCreatedAt &&
                 (historyDbIds.isEmpty() || raw.id in historyDbIds)
@@ -4762,10 +4549,11 @@ class ChatViewModel(
      *
      * Mirrors iOS AIChatViewModel+Compaction.swift:150.
      */
+    // nanoMuse: the healed pointer uses the same lightweight persisted row headers.
     private fun rewriteMarkerForHeal(
         original: com.openminis.app.data.db.CompactMarkerEntity,
-        newAnchor: com.openminis.app.data.db.MessageEntity,
-        lastRaw: com.openminis.app.data.db.MessageEntity?,
+        newAnchor: io.github.nanomuse.chat.RestoredMessageHeader,
+        lastRaw: io.github.nanomuse.chat.RestoredMessageHeader?,
     ): com.openminis.app.data.db.CompactMarkerEntity {
         // Legacy sort-order fallback writes a past-end sentinel so any
         // hypothetical v1 reader sees "everything compacted, nothing
@@ -5146,6 +4934,8 @@ class ChatViewModel(
      * Cancels any in-flight stream first so the UI doesn't race the wipe.
      */
     fun clearChat() {
+        if (!sessionLoaded.value) return // nanoMuse: keep drafts/history intact until initial restore completes.
+        nmInvalidateSessionRestore() // nanoMuse: Clear must also cancel an idle snapshot read.
         if (_isStreaming.value) cancelStream()
         val sid = activeSessionId
         io.github.nanomuse.guard.Grants.clearSession(sid) // nanoMuse: "allow for this chat" ends with the chat
@@ -5180,6 +4970,8 @@ class ChatViewModel(
         runCatching {
             java.io.File(context.filesDir, "browser_tabs/$sid.json").delete()
         }
+        // nanoMuse: invalidate completed and in-flight Hands notes before clearing this conversation.
+        io.github.nanomuse.hands.HandsRunMemory.shared.clear(sid)
         // Persist: drop messages + compact markers. Files (workspace,
         // attachments, offloads) intentionally retained.
         viewModelScope.launch {
@@ -5296,7 +5088,7 @@ class ChatViewModel(
      * of truth.
      */
     fun rerunFromToolBlock(assistantMessageId: String, blockId: String): Boolean {
-        if (_isStreaming.value) return false
+        if (!sessionLoaded.value || _isStreaming.value) return false // nanoMuse: wait for initial history.
         val messages = _messages.value
         val asstIdx = messages.indexOfFirst { it.id == assistantMessageId }
         if (asstIdx < 0) return false
@@ -5365,7 +5157,7 @@ class ChatViewModel(
         // Claim the streaming flag synchronously so a rapid second tap is
         // rejected by the entry guard (same rationale as retryFromMessage T145).
         AppLogger.info(TAG_STREAM, "rerunFromToolBlock _isStreaming=true (sync, sid=$activeSessionId)")
-        _isStreaming.value = true
+        nmStartStreaming() // nanoMuse: a live turn supersedes a disk reload.
 
         viewModelScope.launch {
             var streamLaunched = false
@@ -5496,6 +5288,7 @@ class ChatViewModel(
      * Mirrors iOS's edit/retry behavior — no duplicate user messages.
      */
     fun retryFromMessage(messageId: String) {
+        if (!sessionLoaded.value) return // nanoMuse: keep drafts/history intact until initial restore completes.
         if (_isStreaming.value) return
         _canResume.value = false
         _nmContinueAsk.value = null // nanoMuse
@@ -5553,7 +5346,7 @@ class ChatViewModel(
         // The orphaned first job's `_isStreaming = false` at completion would
         // then flip the UI to "stopped" while the second job was still running.
         AppLogger.info(TAG_STREAM, "retry _isStreaming=true (sync, sid=$activeSessionId)")
-        _isStreaming.value = true
+        nmStartStreaming() // nanoMuse: a live turn supersedes a disk reload.
 
         viewModelScope.launch {
             // If setup throws before the inner streamJob is launched, the
@@ -5645,6 +5438,7 @@ class ChatViewModel(
      * [agentHistory] describing messages that no longer exist.
      */
     fun deleteFromMessage(messageId: String) {
+        if (!sessionLoaded.value) return // nanoMuse: keep drafts/history intact until initial restore completes.
         if (_isStreaming.value) return
         _canResume.value = false
         _nmContinueAsk.value = null // nanoMuse
@@ -5655,6 +5449,7 @@ class ChatViewModel(
         // Snapshot what's about to go so any memory_write tool blocks inside
         // can be revoked — otherwise the on-disk daily log keeps entries from
         // messages the user just deleted.
+        nmInvalidateSessionRestore() // nanoMuse: deleted history cannot return from an older reload.
         val deletedMessages = messages.subList(index, messages.size).toList()
 
         // Truncate the UI to everything BEFORE the target message, and drop
@@ -5852,8 +5647,8 @@ class ChatViewModel(
                     // non-null excerpt. Reading _messages here is safe:
                     // we're in the finally block of the agent loop and
                     // the stream has already flushed its last delta.
-                    publishOverlayReplyExcerpt(activeSessionId)
-                    SessionActivityTracker.setInactive(activeSessionId)
+
+                    finishTrackedReply(activeSessionId)
                     SessionConcurrencyManager.releaseSlot(activeSessionId)
                     AppLogger.info(TAG_STREAM, "$label streamJob FINALLY exit")
                 }
@@ -5890,6 +5685,7 @@ class ChatViewModel(
      * Mirrors iOS AIChatViewModel.editMessage(_:) (L2468).
      */
     fun editMessage(messageId: String): String? {
+        if (!sessionLoaded.value) return null // nanoMuse: keep drafts/history intact until initial restore completes.
         if (_isStreaming.value) return null
         val msg = _messages.value.firstOrNull { it.id == messageId } ?: return null
         if (msg.role != "user") return null
@@ -6102,7 +5898,7 @@ class ChatViewModel(
      * current agent loop finishes, drainQueuedPrompts() consumes the queue.
      * Mirrors iOS AIChatViewModel.enqueuePrompt().
      */
-    fun enqueuePrompt(text: String) {
+    fun enqueuePrompt(text: String, feedScope: String? = null, localApproval: Boolean = false) { // nanoMuse: background callers have no local receipt.
         val trimmed = text.trim()
         val pendingAttachments = _attachments.value
         if ((trimmed.isBlank() && pendingAttachments.isEmpty()) || !_isStreaming.value) return
@@ -6111,6 +5907,8 @@ class ChatViewModel(
             id = "queued_${System.currentTimeMillis()}_${(Math.random() * 1_000_000).toInt()}",
             text = trimmed,
             attachments = pendingAttachments,
+            feedScope = feedScope, // nanoMuse: preserve local composer origin while queued.
+            localApproval = localApproval, // nanoMuse: preserve the origin through the queue.
         )
         _promptQueue.value = _promptQueue.value + prompt
 
@@ -6263,6 +6061,11 @@ class ChatViewModel(
             bodyPartsJson = queuedPaste?.partsJson,
         )
         val userEntity = chatRepository.appendMessage(sid, "user", userPartsJson)
+        // nanoMuse: an injected non-composer turn cannot inherit the previous turn's local receipt.
+        if (queued.any { !it.localApproval }) {
+            kotlin.coroutines.coroutineContext[io.github.nanomuse.guard.LocalApprovalScope]?.enabled = false
+        }
+        io.github.nanomuse.feed.FeedChatEvidence.recorded(context, queued.map { it.feedScope }.distinct().singleOrNull(), userEntity, _memoryEnabled.value) // nanoMuse: only wholly composer-authored turns.
         io.github.nanomuse.sync.ConversationSync.sent(sid) // nanoMuse: pushed at send (C8), then "working" (C9)
         agentHistory.add(
             LLMMessage(
@@ -6409,7 +6212,8 @@ class ChatViewModel(
                 prepared.attachedFilesXml,
                 bodyPartsJson = drainPaste?.partsJson,
             )
-            chatRepository.appendMessage(sid, "user", userPartsJson)
+            val savedUser = chatRepository.appendMessage(sid, "user", userPartsJson)
+            io.github.nanomuse.feed.FeedChatEvidence.recorded(context, queued.map { it.feedScope }.distinct().singleOrNull(), savedUser, _memoryEnabled.value) // nanoMuse
             io.github.nanomuse.sync.ConversationSync.sent(sid) // nanoMuse: pushed at send (C8), then "working" (C9)
 
             agentHistory.add(LLMMessage(
@@ -6423,12 +6227,18 @@ class ChatViewModel(
             ))
 
             try {
-                runAgentLoop(
-                    provider = provider,
-                    systemPrompt = systemPrompt,
-                    fallbackProviders = fallbackProviders,
-                    fallbackStrategy = fallbackStrategy,
-                )
+                // nanoMuse: merge only wholly local prompts into a quiet turn.
+                withContext(io.github.nanomuse.guard.LocalApprovalScope(
+                    queued.all { it.localApproval },
+                    io.github.nanomuse.guard.SafetyLevels.userProvidedMatcher { _messages.value.asSequence().filter { it.role == "user" }.map { it.content }.toList() },
+                )) {
+                    runAgentLoop(
+                        provider = provider,
+                        systemPrompt = systemPrompt,
+                        fallbackProviders = fallbackProviders,
+                        fallbackStrategy = fallbackStrategy,
+                    )
+                }
                 nmAfterTurn() // nanoMuse: queued prompts complete turns too
             } catch (e: CancellationException) {
                 Log.d(TAG, "Agent loop (queued-drain) cancelled")
@@ -6462,17 +6272,105 @@ class ChatViewModel(
     /** Whether the turn that just ended was one of the person's; reading it clears it. */
     fun nmTakeCountableTurn(): Boolean = nmCountableTurn.also { nmCountableTurn = false }
 
-    fun sendMessage(text: String) {
-        // nanoMuse: "change your avatar to …" (and a pick while the options are
-        // up) is handled in the app, not by the model.
+    // nanoMuse: cancellation targets the receipt belonging to the current stream.
+    private var nmHeadlessReceipt: io.github.nanomuse.hub.HeadlessTurn.Receipt? = null
+
+    // nanoMuse: persistent remote turns must start now and own their saved user row.
+    internal fun nmSendHeadless(text: String, receipt: io.github.nanomuse.hub.HeadlessTurn.Receipt) {
+        if (!sessionLoaded.value || _isStreaming.value || _isCompacting.value || nmHeadlessReceipt?.pending == true || text.isBlank()) return
+        if (checkContextBeforeSend() == PreSendContextAction.ASK_USER) return
+        // Auto-compaction still runs in the normal outgoing-request guard. Do not
+        // enqueue or leave a prompt for a later dialog after reporting refusal.
+        sendMessage(text, skipContextCheck = true, headless = receipt)
+    }
+
+    // nanoMuse: an expired wait cannot cancel a later local or remote turn.
+    internal fun nmCancelHeadless(receipt: io.github.nanomuse.hub.HeadlessTurn.Receipt) {
+        if (nmHeadlessReceipt === receipt) nmCancelHeadless(receipt.turnId)
+    }
+
+    // nanoMuse: remote Stop cannot end local queued work after its own turn completed.
+    internal fun nmCancelHeadless(turnId: String): Boolean =
+        io.github.nanomuse.hub.HeadlessTurn.stop(nmHeadlessReceipt, turnId) { cancelStream() }
+
+    // nanoMuse: only a send from the local composer may nominate personal Feed material.
+    fun sendMessage(text: String) = nmRouteMessage(text, null)
+    fun nmSendComposer(text: String) = nmRouteMessage(text,
+        io.github.nanomuse.feed.FeedChatEvidence.scope(context, realSessionId.ifEmpty { sessionId }, _memoryEnabled.value),
+        localApproval = true)
+    private fun nmRouteMessage(text: String, feedScope: String?, localApproval: Boolean = false) {
+        if (!sessionLoaded.value) return // nanoMuse: keep drafts/history intact until initial restore completes.
+        // nanoMuse: explicit device work is routed before any local model or avatar action.
+        if (nmRemoteBridge.send(text, io.github.nanomuse.hub.Hub.others(context),
+                _attachments.value.isNotEmpty() || _pastedTexts.value.isNotEmpty(), _isCompacting.value)) return
+        if (_isStreaming.value) { enqueuePrompt(text, feedScope, localApproval); return } // nanoMuse: carry the author through the queue.
         if (nmInterceptAvatar(text)) { nmCountableTurn = false; return }
-        // nanoMuse: "@Mac …" opens a turn for that device — the mention comes out of the text,
-        // a one-turn note sends the work there through nanomuse-pc (contract C7, rule 8).
-        val nmText = io.github.nanomuse.sync.DeviceMention.apply(context, realSessionId.ifEmpty { sessionId }, text)
-        // nanoMuse: during the first conversation the text goes to the model as
-        // it is; the model says what it meant in a `nanomuse-naming` block and
-        // nmAfterTurn moves the phase (see FirstConversation).
-        sendMessage(nmText, skipContextCheck = false)
+        sendMessage(text, skipContextCheck = false, feedScope = feedScope, localApproval = localApproval) // nanoMuse: composer origin.
+    }
+
+    // nanoMuse: only the adapter touches upstream state; the lifecycle lives in RemoteChatBridge.
+    private val nmRemoteBridge: io.github.nanomuse.sync.RemoteChatBridge by lazy {
+        val host = object : io.github.nanomuse.sync.RemoteChatBridge.Host {
+            override val busy: Boolean get() = _isStreaming.value
+            override fun setBusy(value: Boolean) {
+                if (value) nmStartStreaming() else _isStreaming.value = false // nanoMuse: invalidate stale restores.
+            }
+            override fun error(issue: io.github.nanomuse.sync.RemoteChatBridge.Issue, device: String) {
+                val resource = when (issue) {
+                    io.github.nanomuse.sync.RemoteChatBridge.Issue.AMBIGUOUS -> R.string.nm_remote_ambiguous
+                    io.github.nanomuse.sync.RemoteChatBridge.Issue.OFFLINE -> R.string.nm_remote_offline
+                    io.github.nanomuse.sync.RemoteChatBridge.Issue.ATTACHMENTS -> R.string.nm_remote_attachments
+                    io.github.nanomuse.sync.RemoteChatBridge.Issue.BUSY -> R.string.nm_remote_chat_busy
+                    io.github.nanomuse.sync.RemoteChatBridge.Issue.FAILED -> R.string.nm_hub_err_generic
+                }
+                _error.value = context.getString(resource, device)
+            }
+            override fun clearDraft() {
+                _error.value = null; _inputText.value = ""; _canResume.value = false
+            }
+            override fun restoreDraft(text: String) { if (_inputText.value.isEmpty()) _inputText.value = text }
+            override suspend fun session(): String = ensureSession()
+            override suspend fun user(sessionId: String, text: String) = nmAppendUserLine(sessionId, text)
+            override fun started(sessionId: String) {
+                SessionActivityTracker.setActive(sessionId) { nmRemoteBridge.cancel() }
+            }
+            override fun ended(sessionId: String, completed: Boolean) {
+                if (!completed) SessionActivityTracker.markReplyIncomplete(sessionId)
+                publishOverlayReplyExcerpt(sessionId)
+                SessionActivityTracker.setInactive(sessionId)
+            }
+            override fun show(id: String, task: io.github.nanomuse.sync.RemoteChatBridge.Task) {
+                val message = ChatMessage(id = "nm_remote_$id", role = "assistant", content = task.text,
+                    toolBlocks = task.blocks, isStreaming = true, isAwaitingModelResponse = task.blocks.size <= 1)
+                _messages.value = if (_messages.value.any { it.id == message.id }) _messages.value.map { if (it.id == message.id) message else it } else _messages.value + message
+            }
+            override suspend fun finish(sessionId: String, id: String, task: io.github.nanomuse.sync.RemoteChatBridge.Task) {
+                nmAppendAssistantLine(sessionId, task.text)
+                val savedId = _messages.value.lastOrNull()?.id
+                _messages.value = _messages.value.filterNot { it.id == "nm_remote_$id" }.map {
+                    if (it.id == savedId) it.copy(toolBlocks = task.blocks, error = if (task.failed) task.text else null) else it
+                }
+            }
+            override fun afterTurn() { nmSendNextQueued() }
+        }
+        io.github.nanomuse.sync.RemoteChatBridge(viewModelScope, host) { device, text, id ->
+            io.github.nanomuse.sync.RemoteTaskChat(context, device, text, id)
+        }
+    }
+
+    private fun nmSendNextQueued() {
+        if (_isStreaming.value || _promptQueue.value.isEmpty()) return
+        val next = _promptQueue.value.first()
+        _promptQueue.value = _promptQueue.value.drop(1)
+        _messages.value = _messages.value.filterNot { it.queuedPromptId == next.id }
+        val draft = _inputText.value
+        val draftAttachments = _attachments.value
+        _attachments.value = next.attachments
+        nmRouteMessage(next.text, next.feedScope, next.localApproval) // nanoMuse: restore the origin of this queued message.
+        if (_inputText.value.isEmpty() || _inputText.value == draft) {
+            _inputText.value = draft
+            _attachments.value = draftAttachments
+        }
     }
 
     // ─── nanoMuse: changing the face from the chat ─────────────────────────
@@ -6837,13 +6735,18 @@ class ChatViewModel(
         // prompt addendum, are settled first — they apply to every session.
         io.github.nanomuse.chat.SessionAddenda.onTurnFinished(sid)
         nmAllowanceHeadsUp()
-        _messages.value.lastOrNull { it.role == "assistant" }?.content?.let { text ->
+        // Only the reply this turn produced: a turn that failed before its own assistant
+        // message existed leaves the previous reply as the last one, with the error pinned on
+        // it, and a feed run that read that reply wrote yesterday's posts again under today's
+        // date (#637). The reply counts when it follows the turn's user message and carries
+        // no error.
+        val reply = nmReplyOfThisTurn()
+        reply?.let { text ->
             io.github.nanomuse.goals.GoalFlow.afterTurn(context, sid, text)
             io.github.nanomuse.feed.FeedFlow.afterTurn(context, sid, text)
         }
         val fc = nmFirstConversation
         if (!fc.isBoundTo(sid)) return
-        val reply = _messages.value.lastOrNull { it.role == "assistant" }?.content
         val phaseBefore = fc.phase
         if (fc.afterTurn(reply)) {
             // The chooser sits under the latest question, so it moves down when the model
@@ -6857,6 +6760,15 @@ class ChatViewModel(
             io.github.nanomuse.feed.FeedFlow.writeFirstDay(context)
         }
     }
+
+    /**
+     * The text of the assistant message this turn produced, or null when the turn left none:
+     * the last assistant message must come after the last user message and carry no error
+     * (a terminal error is pinned on the last assistant message, whichever turn wrote it).
+     */
+    private fun nmReplyOfThisTurn(): String? = io.github.nanomuse.chat.TurnReply.ofThisTurn(
+        _messages.value.map { io.github.nanomuse.chat.TurnReply.Row(it.role, it.content, it.error) },
+    )
     // ───────────────────────────────────────────────────────────────────────
 
     /**
@@ -6866,7 +6778,9 @@ class ChatViewModel(
      *   chunk) token count and pop the dialog again — iOS guards the identical
      *   re-entry with `skipCompactCheck`.
      */
-    private fun sendMessage(text: String, skipContextCheck: Boolean) {
+    // nanoMuse: the optional receipt identifies the exact headless invocation's user row.
+    private fun sendMessage(text: String, skipContextCheck: Boolean, headless: io.github.nanomuse.hub.HeadlessTurn.Receipt? = null,
+                            feedScope: String? = null, localApproval: Boolean = false) { // nanoMuse: local composer consent.
         // [T-android-paste-mediaref] `[Pasted#N]` markers are NOT expanded here
         // any more.
         //
@@ -6883,10 +6797,11 @@ class ChatViewModel(
         // The buffer is cleared where the mediaRefs are actually written, not
         // here — clearing at this point would strip the content out from under
         // a send that then bails on the context-check paths below.
+        if (!sessionLoaded.value) return // nanoMuse: do not consume attachments before restoring history.
         val trimmed = text.trim()
         // While streaming, enqueue instead of silently dropping (iOS: send vs enqueuePrompt).
         if (_isStreaming.value) {
-            enqueuePrompt(text)
+            enqueuePrompt(text, feedScope, localApproval) // nanoMuse: preserve the origin if streaming started.
             return
         }
         // T180: allow attachments-only sends (no caption). Mirrors iOS, where
@@ -6908,6 +6823,8 @@ class ChatViewModel(
             when (checkContextBeforeSend()) {
                 PreSendContextAction.PROCEED -> {}
                 PreSendContextAction.COMPACT_THEN_SEND -> {
+                    nmPendingFeedScope = feedScope // nanoMuse: retain consent across pre-send compaction.
+                    nmPendingLocalApproval = localApproval // nanoMuse: retain composer origin.
                     pendingSendText = text
                     _inputText.value = ""
                     compactAndSendPending()
@@ -6916,6 +6833,8 @@ class ChatViewModel(
                 PreSendContextAction.ASK_USER -> {
                     // Park the text on the VM (not the composer) so the dialog
                     // owns it; cancelCompactBeforeSend puts it back.
+                    nmPendingFeedScope = feedScope // nanoMuse: retain consent across pre-send compaction.
+                    nmPendingLocalApproval = localApproval // nanoMuse: retain composer origin.
                     pendingSendText = text
                     _inputText.value = ""
                     _showCompactBeforeSendPrompt.value = true
@@ -6952,7 +6871,9 @@ class ChatViewModel(
         // T145: claim _isStreaming synchronously so a rapid second tap can't
         // slip past the entry guard during DB/OAuth setup. See retryFromMessage.
         AppLogger.info(TAG_STREAM, "send _isStreaming=true (sync, sid=$activeSessionId)")
-        _isStreaming.value = true
+        nmStartStreaming() // nanoMuse: a live turn supersedes a disk reload.
+        nmHeadlessReceipt = headless // nanoMuse: a local turn replaces the previous receipt.
+        headless?.start() // nanoMuse: record acceptance before asynchronous setup can finish.
 
         // [T-android-thinking-indicator-linger] Invariant sweep: a fresh send
         // only reaches here when no turn is streaming (the _isStreaming guard
@@ -6977,10 +6898,15 @@ class ChatViewModel(
         val editingId = _editingMessageId.value
         if (editingId != null) _editingMessageId.value = null
 
-        viewModelScope.launch {
+        val headlessJob = viewModelScope.launch { // nanoMuse: retain the parent job that owns setup and streaming.
             streamJob = coroutineContext[Job] // nanoMuse: Stop during the setup (session, attachments, the user row) cancels it too, not only the agent loop launched below (#340)
             var streamLaunched = false
-            var userRowShown = false // nanoMuse: set once the person's line is on screen; a Stop before that gives the composer its text back (#340)
+            var userRowSaved = false // nanoMuse: the database commit is the retry boundary.
+            fun restoreUnsentDraft() {
+                if (userRowSaved || headless != null) return
+                if (_inputText.value.isEmpty()) _inputText.value = text
+                if (_attachments.value.isEmpty()) _attachments.value = currentAttachments
+            }
             try {
             // Ensure session exists in DB (creates on first message for draft sessions)
             val activeSessionId = ensureSession()
@@ -6995,12 +6921,6 @@ class ChatViewModel(
             // BEFORE persisting, so the stored message carries a mediaRef per
             // paste instead of one huge text part.
             val pasted = buildPastedParts(trimmed, activeSessionId)
-            if (pasted != null) {
-                // Safe to clear now: the content is on disk and the parts JSON
-                // below references it, so nothing depends on the buffer any more.
-                _pastedTexts.value = _pastedTexts.value.filterNot { it.id in pasted.consumedIds }
-            }
-
             // Save user message — text + persisted mediaRef parts so images survive
             // a session reload (T128). Non-image attachments still only contribute
             // their name (rendered as a file tile) and are not persisted.
@@ -7011,6 +6931,10 @@ class ChatViewModel(
                 bodyPartsJson = pasted?.partsJson,
             )
             val persistedUser = chatRepository.appendMessage(activeSessionId, "user", userPartsJson)
+            userRowSaved = true // nanoMuse: errors after this point must not re-stage the same message.
+            if (pasted != null) _pastedTexts.value = _pastedTexts.value.filterNot { it.id in pasted.consumedIds }
+            io.github.nanomuse.feed.FeedChatEvidence.recorded(context, feedScope, persistedUser, _memoryEnabled.value) // nanoMuse: keeps only the row reference.
+            headless?.saved(persistedUser.id) // nanoMuse: publish identity only after persistence.
             io.github.nanomuse.sync.ConversationSync.sent(activeSessionId) // nanoMuse: the person's line reaches the other devices at send (C8), then "working" (C9)
             io.github.nanomuse.chat.RoutineWakes.claim(activeSessionId, persistedUser.id) // nanoMuse: a routine's prompt is marked as such on its row
 
@@ -7037,7 +6961,6 @@ class ChatViewModel(
                 attachmentUris = prepared.nonImageUris + (pasted?.uiUris ?: emptyList()),
             )
             _messages.value = _messages.value + userMsg
-            userRowShown = true // nanoMuse: (#340)
             val imageParts = prepared.imageParts
 
             // T132: build the user contentParts in iOS order — caption first
@@ -7113,7 +7036,10 @@ class ChatViewModel(
 
             // Start agent loop with fallback. _isStreaming was set synchronously at top.
             streamLaunched = true
-            streamJob = launch(Dispatchers.IO) {
+            streamJob = launch(Dispatchers.IO + io.github.nanomuse.guard.LocalApprovalScope(
+                localApproval,
+                io.github.nanomuse.guard.SafetyLevels.userProvidedMatcher { _messages.value.asSequence().filter { it.role == "user" }.map { it.content }.toList() },
+            )) { // nanoMuse: same native origin through the tool calls.
                 AppLogger.info(TAG_STREAM, "send streamJob ENTER sid=$activeSessionId")
                 try {
                     // [T-STALL-DIAG] Snapshot BEFORE the (possibly blocking)
@@ -7149,15 +7075,22 @@ class ChatViewModel(
                             fallbackStrategy = activeFallbackStrategy,
                         )
                         AppLogger.info(TAG_STREAM, "send runAgentLoop RETURN normal")
+                        // nanoMuse: settle this turn before draining unrelated queued prompts.
+                        if (headless != null) {
+                            if (_canResume.value || !_messages.value.lastOrNull { it.role == "assistant" }?.error.isNullOrBlank()) headless.fail()
+                            else headless.complete(chatRepository.dao.loadMessages(activeSessionId))
+                        }
                         nmAfterTurn() // nanoMuse: the first conversation steps forward when a turn completes
                         // Drain any prompts the user queued while this loop was running.
                         // Skipped on cancel: cancelled job won't reach here.
                         drainQueuedPrompts(provider, systemPrompt, fallbackProviders, activeFallbackStrategy)
                         AppLogger.info(TAG_STREAM, "send drainQueuedPrompts RETURN")
                     } catch (e: CancellationException) {
+                        headless?.requestStop() // nanoMuse: idle does not imply successful completion.
                         AppLogger.info(TAG_STREAM, "send runAgentLoop CANCELLED")
                         Log.d(TAG, "Agent loop cancelled")
                     } catch (e: Exception) {
+                        headless?.fail() // nanoMuse: a partial reply cannot turn an error into success.
                         AppLogger.error(TAG_STREAM, "send runAgentLoop EXCEPTION ${e.javaClass.simpleName}: ${e.message}")
                         Log.e(TAG, "Agent loop error (all fallbacks exhausted)", e)
                         setInlineError(e.message ?: "Unknown error")
@@ -7172,12 +7105,13 @@ class ChatViewModel(
                         // non-null excerpt. Reading _messages here is safe:
                         // we're in the finally block of the agent loop and
                         // the stream has already flushed its last delta.
-                        publishOverlayReplyExcerpt(activeSessionId)
-                        SessionActivityTracker.setInactive(activeSessionId)
+
+                        finishTrackedReply(activeSessionId)
                         SessionConcurrencyManager.releaseSlot(activeSessionId)
                         AppLogger.info(TAG_STREAM, "send streamJob FINALLY exit")
                     }
                 } catch (e: CancellationException) {
+                    headless?.requestStop() // nanoMuse: cancellation while waiting never completes a turn.
                     AppLogger.info(TAG_STREAM, "send streamJob CANCELLED waiting for slot")
                     Log.d(TAG, "Cancelled while waiting for concurrency slot")
                 }
@@ -7192,19 +7126,27 @@ class ChatViewModel(
                 AppLogger.info(TAG_STREAM, "send streamJob EXIT")
             }
             } catch (e: CancellationException) {
+                headless?.requestStop() // nanoMuse: setup cancellation belongs to this receipt.
                 // nanoMuse: Stop before the user row is on screen means the message was not sent; the
                 // composer gets its text and attachments back instead of losing them (#340)
-                if (!streamLaunched && !userRowShown) {
-                    if (_inputText.value.isEmpty()) _inputText.value = text
-                    if (_attachments.value.isEmpty()) _attachments.value = currentAttachments
-                }
+                if (!streamLaunched) restoreUnsentDraft()
                 throw e
+            } catch (e: Exception) {
+                // nanoMuse: a missing chat or a failed draft write must not escape the UI coroutine.
+                AppLogger.error(TAG_STREAM, "send setup failed: ${e.javaClass.simpleName}")
+                restoreUnsentDraft()
+                _error.value = context.getString(R.string.nm_chat_setup_failed)
             } finally {
                 if (!streamLaunched) {
+                    headless?.fail() // nanoMuse: setup ended without an executable turn.
                     AppLogger.info(TAG_STREAM, "send _isStreaming=false (setup aborted)")
                     _isStreaming.value = false
                 }
             }
+        }
+        // nanoMuse: setup and its child stream must finish before Stop becomes a terminal result.
+        headless?.let { receipt ->
+            headlessJob.invokeOnCompletion { cause -> receipt.jobEnded(cause is CancellationException) }
         }
     }
 
@@ -7224,8 +7166,12 @@ class ChatViewModel(
         // realistic source. Coalesce to a generic non-empty message.
         // nanoMuse: a turn refused for a spent allowance gets the plain sentence and the ways-on card;
         // a Claude sign-in on a build without its identifier gets its sentence in the person's language (#373).
+        // nanoMuse: show interrupted-response details in the app's selected language.
+        val streamError = io.github.nanomuse.chat.StreamFailure.userText(
+            errorText, context.getString(R.string.nm_stream_interrupted),
+        )
         val safeError = nmAllowanceErrorText(
-            io.github.nanomuse.cloud.ClaudeSignIn.userText(context, errorText).ifBlank { context.getString(R.string.error_empty_response_generic) },
+            io.github.nanomuse.cloud.ClaudeSignIn.userText(context, streamError).ifBlank { context.getString(R.string.error_empty_response_generic) },
         )
         // T-streaming-side-channel: before mutating the canonical message,
         // drain any in-flight streaming delta so the error frame carries
@@ -7272,7 +7218,10 @@ class ChatViewModel(
         val lastAssistantIdx = msgs.indexOfLast { it.role == "assistant" }
         if (lastAssistantIdx < 0) return
         val msg = msgs[lastAssistantIdx]
-        msgs[lastAssistantIdx] = msg.copy(error = errorText)
+        // nanoMuse: the retry countdown uses the same translated failure as the final card.
+        msgs[lastAssistantIdx] = msg.copy(error = io.github.nanomuse.chat.StreamFailure.userText(
+            errorText, context.getString(R.string.nm_stream_interrupted),
+        ))
         _messages.value = msgs
     }
 
@@ -7354,6 +7303,7 @@ class ChatViewModel(
     }
 
     fun retryLast() {
+        if (!sessionLoaded.value) return // nanoMuse: keep drafts/history intact until initial restore completes.
         if (_isStreaming.value) return
         // T-streaming-side-channel: belt-and-suspenders flush in case any
         // delta survived an earlier abnormal exit; retryLast is gated on
@@ -7423,7 +7373,7 @@ class ChatViewModel(
 
         // T145: claim _isStreaming synchronously — see retryFromMessage for rationale.
         AppLogger.info(TAG_STREAM, "retryLast _isStreaming=true (sync, sid=$activeSessionId)")
-        _isStreaming.value = true
+        nmStartStreaming() // nanoMuse: a live turn supersedes a disk reload.
 
         viewModelScope.launch {
             var streamLaunched = false
@@ -7530,8 +7480,8 @@ class ChatViewModel(
                         // non-null excerpt. Reading _messages here is safe:
                         // we're in the finally block of the agent loop and
                         // the stream has already flushed its last delta.
-                        publishOverlayReplyExcerpt(activeSessionId)
-                        SessionActivityTracker.setInactive(activeSessionId)
+
+                        finishTrackedReply(activeSessionId)
                         SessionConcurrencyManager.releaseSlot(activeSessionId)
                         AppLogger.info(TAG_STREAM, "retryLast streamJob FINALLY exit")
                     }
@@ -7654,13 +7604,14 @@ class ChatViewModel(
     /**
      * Compute max output tokens that fits within the remaining context window.
      * Logic mirrors iOS's dynamicMaxTokens():
-     *   result = min(provider.defaultMaxTokens, max(contextWindow - inputTokens, MIN_MAX_TOKENS))
+     *   result = min(provider.defaultMaxTokens, max(contextWindow - inputTokens, 1))
      *
      * @param provider The current LLM provider (carries defaultMaxTokens).
      * @param lastContextTokens API-reported input token count from the last call (0 = first call).
      */
     private fun dynamicMaxTokens(provider: LLMProvider, lastContextTokens: Int = 0): Int {
-        val model = currentModel ?: return minOf(GLOBAL_MAX_TOKENS_CEILING, provider.defaultMaxOutputTokens)
+        // nanoMuse: use the provider that will actually receive this request, including fallback.
+        val model = nmResolvedModel(provider)
         // Ceiling: min(global cap, model.maxOutputTokens-or-provider-default).
         // The global cap means we never send more than 128K regardless of
         // what the model claims it can output.
@@ -7670,299 +7621,18 @@ class ChatViewModel(
         // LLMModel.contextWindowTokens so the corrected Claude-1M / Gemini-1M
         // values apply here too, instead of the stale local "everything 200K"
         // copy that under-reported modern Claude/Gemini windows.
-        val contextWindow = model.contextWindowTokens
+        // nanoMuse: honor the user's configured group cap as well as the selected model.
+        val contextWindow = effectiveContextWindowTokens(provider) ?: model.contextWindowTokens
         if (contextWindow <= 0) return maxOutputCeiling
         val inputTokens = if (lastContextTokens > 0) lastContextTokens else 0
         val remaining = contextWindow - inputTokens
-        val clamped = maxOf(remaining, MIN_MAX_TOKENS)
+        // nanoMuse: never ask for more output than the remaining window can hold.
+        val clamped = maxOf(remaining, 1)
         val result = minOf(maxOutputCeiling, clamped)
         if (result < maxOutputCeiling) {
             android.util.Log.i(TAG, "dynamicMaxTokens: $result (remaining=$remaining, ceiling=$maxOutputCeiling, window=$contextWindow, input=$inputTokens, model=${model.id})")
         }
         return result
-    }
-
-    // ─── Context Window Offload ──────────────────────────────────────────────
-    //
-    // Mirrors iOS `AIChatViewModel.swift`:
-    //   - estimateContextTokens()        (line 7451)
-    //   - offloadContextIfNeeded()       (line 7481)
-    // Per-tool writers live in [com.openminis.app.data.ContextOffload].
-    //
-    // The agent loop calls [offloadContextIfNeeded] once per turn just before
-    // the next API call. When token usage crosses the policy threshold, large
-    // tool outputs in older messages are written to disk under
-    // `filesDir/minis-sessions/<sid>/offloads/tools/` and replaced in
-    // [agentHistory] by `[CONTEXT OFFLOADED] … <linux path>` stubs. The model
-    // can later `file_read` the path to retrieve the original content.
-    //
-    // Why this matters: without offloading, a session that runs many large
-    // shell tools fills the context window and either trips compact (lossy)
-    // or hits the model's context-exhausted error. Offload is lossless —
-    // the data still exists, just on disk instead of in-prompt.
-
-    /**
-     * Char-based fallback estimate when the API hasn't reported a token
-     * baseline yet (first call in a turn). Mirrors iOS line 7451.
-     *
-     * Uses ~3.5 chars per token for mixed text + adds the tokenizer's
-     * image-aware count for image bytes. Underestimates JSON-heavy tool
-     * inputs slightly but is adequate as a "should we offload" gate —
-     * offload itself uses precise [BPETokenizer.countTokens] per-part
-     * for the candidate ranking.
-     */
-    private fun estimateContextTokens(): Int {
-        var totalChars = 0
-        var imageTokens = 0
-        for (msg in agentHistory) {
-            for (part in msg.contentParts) {
-                when (part) {
-                    is AgentContentPart.Text -> totalChars += part.text.length
-                    is AgentContentPart.ToolUse -> totalChars += part.input.toString().length
-                    is AgentContentPart.ToolResult -> {
-                        totalChars += part.content.length
-                        part.imageData?.let { imageTokens += BPETokenizer.countImageTokens(it) }
-                    }
-                    is AgentContentPart.ImageData -> {
-                        imageTokens += BPETokenizer.countImageTokens(part.data)
-                    }
-                }
-            }
-        }
-        return (totalChars / 3.5).toInt() + imageTokens
-    }
-
-    /**
-     * Approximate token count for a single agent content part. Used to rank
-     * offload candidates by size. Matches iOS `BPETokenizer.countPartTokens`
-     * — text uses BPE, images use the grid-cell heuristic.
-     */
-    private fun countPartTokens(part: AgentContentPart): Int = when (part) {
-        is AgentContentPart.Text -> BPETokenizer.countTokens(part.text)
-        is AgentContentPart.ToolUse -> BPETokenizer.countTokens(part.input.toString())
-        is AgentContentPart.ToolResult -> {
-            BPETokenizer.countTokens(part.content) +
-                (part.imageData?.let { BPETokenizer.countImageTokens(it) } ?: 0)
-        }
-        is AgentContentPart.ImageData -> BPETokenizer.countImageTokens(part.data)
-    }
-
-    /**
-     * Offload candidate descriptor. `msgIdx` and `partIdx` index back into
-     * [agentHistory] so we can mutate the part in place after writing the
-     * stub to disk.
-     */
-    private data class OffloadCandidate(
-        val msgIdx: Int,
-        val partIdx: Int,
-        val tokens: Int,
-        val bytes: Int,
-        val toolId: String,
-        val toolName: String,
-    )
-
-    /**
-     * Walk [agentHistory], identify large tool outputs in the older
-     * (non-protected) message range, and offload the highest-token ones to
-     * disk until we're back under [ContextPolicy.offloadTarget]. Mirrors iOS
-     * `offloadContextIfNeeded(model:lastContextTokens:force:)` (line 7481).
-     *
-     * Protection rules (parity with iOS line 7535):
-     *   - Last 4 messages are never offloaded — the model needs them
-     *     verbatim to plan the current turn coherently.
-     *   - Already-offloaded parts (prefix [ContextOffload.OFFLOADED_PREFIX])
-     *     are skipped — second pass would rewrite the stub uselessly.
-     *
-     * Eligibility (parity with iOS lines 7556-7596):
-     *   - `ToolResult` with content > 500 chars OR image data > 1 KB
-     *   - `ToolUse` for `file_write` / `file_edit` whose `content` arg > 500 chars
-     *   - bare `ImageData` part > 1 KB
-     *
-     * Candidates are sorted by token count descending and offloaded greedily
-     * until current usage drops below [policy.offloadTarget] (or all
-     * candidates are exhausted). When [force] is true, all eligible
-     * candidates are offloaded regardless of remaining headroom — used by
-     * post-compact code paths to slim down the kept-tail aggressively.
-     */
-    private fun offloadContextIfNeeded(
-        contextWindow: Int,
-        lastContextTokens: Int,
-        force: Boolean = false,
-    ) {
-        val sid = activeSessionId
-        val policy = ContextPolicy.forContextWindow(contextWindow)
-
-        if (!force && policy.offloadThreshold == 0) {
-            // Small-window tier: offload disabled — UI surfaces "exhausted"
-            // when the user crosses the threshold. Nothing to do here.
-            return
-        }
-
-        val effectiveTokens =
-            if (lastContextTokens > 0) lastContextTokens else estimateContextTokens()
-
-        if (!force && effectiveTokens < policy.offloadThreshold) {
-            // Below threshold — no work needed. Caller logs at debug level
-            // via dynamicMaxTokens; we stay silent to keep logs readable.
-            return
-        }
-
-        val targetTokens = if (force) 0 else policy.offloadTarget
-        val beforeTokens = effectiveTokens
-        var currentTokens = effectiveTokens
-        val pct = (effectiveTokens.toLong() * 100 / contextWindow.coerceAtLeast(1)).toInt()
-        val remaining = contextWindow - beforeTokens
-
-        AppLogger.info(TAG, "━━━ Context Offload Triggered ━━━")
-        AppLogger.info(TAG, "  Window: $contextWindow tokens")
-        AppLogger.info(TAG, "  Before: $beforeTokens tokens ($pct% of window, ~$remaining remaining)")
-        if (force) {
-            AppLogger.info(TAG, "  Mode: FORCE — offloading all eligible candidates")
-        } else {
-            AppLogger.info(TAG, "  Threshold: ${policy.offloadThreshold} → Target: $targetTokens")
-            AppLogger.info(TAG, "  Need to free: ~${beforeTokens - targetTokens} tokens")
-        }
-        AppLogger.info(TAG, "  Agent history: ${agentHistory.size} messages")
-
-        val protectedCount = minOf(4, agentHistory.size)
-        val candidateUpper = agentHistory.size - protectedCount
-        AppLogger.info(TAG, "  Scanning messages 0..<$candidateUpper (last $protectedCount protected)")
-
-        val candidates = mutableListOf<OffloadCandidate>()
-        var skippedAlreadyOffloaded = 0
-        var skippedTooSmall = 0
-
-        for (msgIdx in 0 until candidateUpper) {
-            val msg = agentHistory[msgIdx]
-            for ((partIdx, part) in msg.contentParts.withIndex()) {
-                when (part) {
-                    is AgentContentPart.ToolResult -> {
-                        if (part.content.startsWith(ContextOffload.OFFLOADED_PREFIX)) {
-                            skippedAlreadyOffloaded++
-                            continue
-                        }
-                        val hasLargeContent = part.content.length > 500
-                        val hasLargeImage = (part.imageData?.size ?: 0) > 1024
-                        if (!hasLargeContent && !hasLargeImage) {
-                            skippedTooSmall++
-                            continue
-                        }
-                        val tokens = countPartTokens(part)
-                        val bytes = part.content.toByteArray(Charsets.UTF_8).size +
-                            (part.imageData?.size ?: 0)
-                        candidates.add(OffloadCandidate(msgIdx, partIdx, tokens, bytes, part.id, part.name))
-                    }
-                    is AgentContentPart.ToolUse -> {
-                        if (part.name != "file_write" && part.name != "file_edit") continue
-                        val content = part.input.optString("content", "")
-                        if (content.length <= 500) continue
-                        val tokens = countPartTokens(part)
-                        val bytes = content.toByteArray(Charsets.UTF_8).size
-                        candidates.add(OffloadCandidate(msgIdx, partIdx, tokens, bytes, part.id, part.name))
-                    }
-                    is AgentContentPart.ImageData -> {
-                        if (part.data.size <= 1024) {
-                            skippedTooSmall++
-                            continue
-                        }
-                        val tokens = countPartTokens(part)
-                        // Synthesize a tool id since bare images don't carry one.
-                        val synthId = "img${msgIdx}_$partIdx"
-                        candidates.add(OffloadCandidate(msgIdx, partIdx, tokens, part.data.size, synthId, "image"))
-                    }
-                    is AgentContentPart.Text -> Unit
-                }
-            }
-        }
-
-        candidates.sortByDescending { it.tokens }
-        val totalCandidateTokens = candidates.sumOf { it.tokens }
-        AppLogger.info(TAG, "  Candidates: ${candidates.size} parts (~$totalCandidateTokens tokens total)")
-        AppLogger.info(TAG, "  Skipped: $skippedAlreadyOffloaded already offloaded, $skippedTooSmall too small")
-
-        var offloadedCount = 0
-        var freedTokens = 0
-
-        for (candidate in candidates) {
-            if (currentTokens <= targetTokens) break
-
-            val msg = agentHistory[candidate.msgIdx]
-            val parts = msg.contentParts.toMutableList()
-            val part = parts[candidate.partIdx]
-            var linuxPath = ""
-
-            val newPart: AgentContentPart? = when (part) {
-                is AgentContentPart.ToolResult -> {
-                    if (part.content.length > 500) {
-                        linuxPath = ContextOffload.offloadContent(
-                            context, sid, part.content,
-                            toolId = part.id, toolName = part.name,
-                        )
-                    }
-                    val imgPath = part.imageData?.let { data ->
-                        if (data.size > 1024) {
-                            ContextOffload.offloadImage(
-                                context, sid, data,
-                                toolId = part.id,
-                                mimeType = part.imageMimeType ?: "image/png",
-                            )
-                        } else ""
-                    } ?: ""
-                    if (linuxPath.isEmpty()) linuxPath = imgPath
-                    val stub = ContextOffload.stub(candidate.tokens, candidate.bytes, linuxPath)
-                    part.copy(content = stub, imageData = null, imageMimeType = null)
-                }
-                is AgentContentPart.ToolUse -> {
-                    val content = part.input.optString("content", "")
-                    linuxPath = ContextOffload.offloadContent(
-                        context, sid, content,
-                        toolId = part.id, toolName = part.name,
-                    )
-                    val newInput = org.json.JSONObject(part.input.toString())
-                    newInput.put(
-                        "content",
-                        ContextOffload.stub(candidate.tokens, candidate.bytes, linuxPath),
-                    )
-                    part.copy(input = newInput)
-                }
-                is AgentContentPart.ImageData -> {
-                    linuxPath = ContextOffload.offloadImage(
-                        context, sid, part.data,
-                        toolId = candidate.toolId,
-                        mimeType = part.mimeType,
-                    )
-                    // Bare ImageData has no toolUseId pairing — replace with a
-                    // text part carrying the stub. Mirrors iOS line 7653.
-                    AgentContentPart.Text(
-                        ContextOffload.stub(candidate.tokens, candidate.bytes, linuxPath),
-                    )
-                }
-                is AgentContentPart.Text -> null
-            }
-
-            if (newPart == null) continue
-            parts[candidate.partIdx] = newPart
-            agentHistory[candidate.msgIdx] = msg.copy(contentParts = parts)
-
-            currentTokens -= candidate.tokens
-            freedTokens += candidate.tokens
-            offloadedCount++
-            val afterPct = (currentTokens.toLong() * 100 / contextWindow.coerceAtLeast(1)).toInt()
-            AppLogger.info(
-                TAG,
-                "  ✂ Offloaded #$offloadedCount: [${candidate.toolName}] id:${candidate.toolId.take(8)} ~${candidate.tokens} tokens (${candidate.bytes} bytes) → $linuxPath [now $currentTokens ($afterPct%)]",
-            )
-        }
-
-        if (offloadedCount > 0) {
-            val afterPct = (currentTokens.toLong() * 100 / contextWindow.coerceAtLeast(1)).toInt()
-            AppLogger.info(TAG, "━━━ Context Offload Complete ━━━")
-            AppLogger.info(TAG, "  Parts offloaded: $offloadedCount")
-            AppLogger.info(TAG, "  Tokens freed: ~$freedTokens")
-            AppLogger.info(TAG, "  Before: $beforeTokens/$contextWindow ($pct%)")
-            AppLogger.info(TAG, "  After:  $currentTokens/$contextWindow ($afterPct%)")
-            AppLogger.info(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-        }
     }
 
     private suspend fun runAgentLoop(
@@ -8087,6 +7757,93 @@ class ChatViewModel(
 
         // Fallback state — mirrors iOS streamWithGroupFallback
         var currentProvider = provider
+        // nanoMuse: prepare one outbound view and use it for both measurement and sending.
+        // Original messages remain intact. Rebuilding the view on Continue reuses hashed files.
+        var contextEstimate = ContextEstimate.Calibration()
+        val usageMeter = ContextUsageMeter()
+        var calibrationKey: String? = null
+        var calibratedModel: String? = null
+        var preparedMessages: List<LLMMessage>? = null
+        var requestBudget = ContextBudget.forModel(0, 0)
+        var contextOverflowRetried = false
+        val contextMaintenance = ContextMaintenance()
+        val trimStore = ContextTrimStore(java.io.File(context.filesDir,
+            "minis-sessions/${realSessionId.ifEmpty { sessionId }}/offloads/tools"))
+
+        fun alignContextEstimate() {
+            val config = providerRepository.config.value
+            val entry = config.modelEntries.find { it.id == _activeEntryId.value }
+                ?.takeIf { it.model.id == currentProvider.model.id }
+            val instance = entry?.let { e -> config.instances.find { it.id == e.providerInstanceId } }
+            // Store only the hashed identity. An unbound one-off provider gets an isolated key.
+            val key = if (instance != null && this@ChatViewModel.currentProvider === currentProvider) {
+                "${instance.id}|${instance.providerType}|${instance.customBaseURL.orEmpty()}|" +
+                    "${instance.appendV1Suffix}|${instance.useResponsesAPI}"
+            } else "${currentProvider.javaClass.name}|${System.identityHashCode(currentProvider)}"
+            if (key != calibrationKey || calibratedModel != currentProvider.model.id) {
+                contextEstimate = nmCalibrationStore.load(key, currentProvider.model.id)
+                usageMeter.clear()
+                calibrationKey = key
+                calibratedModel = currentProvider.model.id
+                preparedMessages = null
+            }
+            nmHistoryCalibration = contextEstimate
+            val window = effectiveContextWindowTokens(currentProvider) ?: currentProvider.model.contextWindowTokens
+            val fixed = contextEstimate.estimate(ContextEstimate.request(
+                emptyList(), systemPrompt, agentTools,
+            ))
+            requestBudget = ContextBudget.forModel(window,
+                currentProvider.effectiveMaxOutputTokens(nmResolvedModel(currentProvider)), fixed)
+            nmHistoryBudget = requestBudget
+        }
+        fun rawTokens(messages: List<LLMMessage>): Int = ContextEstimate.request(
+            messages, systemPrompt, agentTools, imageTokens = BPETokenizer::countImageTokens,
+        )
+        fun measureRawTokens(): Int = rawTokens(preparedMessages ?:
+            applyRequestImageBudget(effectiveAgentHistory(), preview = true))
+        fun usageSnapshot(messages: List<LLMMessage>) = usageMeter.snapshot(
+            calibrationKey.orEmpty(), currentProvider.model.id, messages, systemPrompt, agentTools,
+            requestVariant = "${currentProvider.javaClass.name}|${_thinkingLevel.value}",
+        )
+        fun measureContextTokens(): Int {
+            alignContextEstimate()
+            val messages = preparedMessages ?: applyRequestImageBudget(effectiveAgentHistory(), preview = true)
+            return usageMeter.estimate(usageSnapshot(messages), rawTokens(messages), contextEstimate)
+                .also { lastContextTokens = it }
+        }
+        fun measureProbeTokens(): Int = if (usageMeter.lastEstimateUsedAnchor) {
+            // A provider's measured prefix cannot be overruled by a lower raw heuristic.
+            lastContextTokens
+        } else measureRawTokens()
+        suspend fun prepareContext(force: Boolean = false) {
+            alignContextEstimate()
+            val source = if (force) preparedMessages ?: effectiveAgentHistory() else effectiveAgentHistory()
+            val messages = applyRequestImageBudget(source)
+            preparedMessages = messages
+            // nanoMuse: trial/pre-trim views must not invalidate known usage. Only the final
+            // prepared request is fingerprint-checked by measureContextTokens before dispatch.
+            val before = contextEstimate.estimate(rawTokens(messages))
+            if (force || before >= requestBudget.offloadThreshold) {
+                val tight = force || before >= requestBudget.hardLimit
+                val result = ContextTrimming.trim(
+                    messages,
+                    targetTokens = if (force) minOf(requestBudget.targetTokens, (before.toLong() * 3 / 4).toInt())
+                        else requestBudget.targetTokens,
+                    measure = { contextEstimate.estimate(rawTokens(it)) },
+                    spill = { trimStore.write(it) },
+                    options = ContextTrimming.Options(
+                        keepRecentIterations = if (tight) 1 else 3,
+                        allowCollapse = tight && (force || contextMaintenance.attempts > 0),
+                        allowOversizedLatestResult = tight,
+                    ),
+                )
+                preparedMessages = result.messages
+                if (result.afterTokens < result.beforeTokens) {
+                    AppLogger.info(TAG, "[ContextTrim] ${result.beforeTokens} -> ${result.afterTokens}; " +
+                        "stages=${result.steps.joinToString()}")
+                }
+            }
+        }
         val remainingFallbacks = fallbackProviders.toMutableList()
         val fallbackReasons = mutableListOf<String>()
 
@@ -8117,11 +7874,6 @@ class ChatViewModel(
         // which previously slapped a fake "200 turns hit" error on every
         // ordinary completion.
         var loopExitedNormally = false
-        // [T-android-auto-compact-inloop] How many times the in-loop guard has
-        // compacted during THIS runAgentLoop. Bounds compact-thrash: once the
-        // cap is hit, a still-over-threshold history stops the turn rather than
-        // compacting forever. Mirrors iOS maxInLoopCompactions.
-        var inLoopCompactions = 0
         // [T-android-empty-after-toolresult-reminder] One-shot guard for the
         // "<system-reminder> + retry one round" recovery when the server returns
         // an empty response right after a tool result. Fires at most once per
@@ -8135,135 +7887,106 @@ class ChatViewModel(
         // that emits text across several turns doesn't re-fire it and cut off
         // its own speech mid-sentence.
         var didStopStaleReadAloud = false
-        for (turn in 0 until MAX_AGENT_TURNS) {
+        // nanoMuse: the same divider/bubble transition applies after a fallback summary.
+        suspend fun resumeAfterCompaction() {
+            // nanoMuse: the next request reads the new summary; ContextMaintenance
+            // owns the attempt limit and prevents immediate soft-budget retries (#719).
+
+            // [T-android-inloop-compact-divider-order / GH#235] Seal the
+            // bubble this run has been writing into and continue in a
+            // FRESH one below the divider.
+            //
+            // `assistantId` is normally ONE bubble for the whole agent
+            // loop, appended before the loop starts. compactAll() then
+            // tail-appends the "N messages compacted" divider, which
+            // lands AFTER that still-streaming bubble — and the loop
+            // `continue`s and keeps appending thinking / tool blocks
+            // into it. So every token produced after the compaction
+            // rendered ABOVE the divider, reading as if fresh output had
+            // been filed into already-compacted history. That is the
+            // reported symptom.
+            //
+            // Starting a new bubble rather than moving the divider is
+            // plan B, matching the iOS fix (e65540b69) so both platforms
+            // carry the same semantics: output produced BEFORE the
+            // compaction genuinely is pre-compaction history and belongs
+            // above the line; output after it belongs below. It also
+            // leaves compactAll()/appendSystemInfo untouched, so the
+            // user-initiated `/compact` path — which anchors on a
+            // finished message and is already correct — takes zero
+            // regression risk.
+            //
+            // Reuses the seal+swap contract the queued-prompt injection
+            // path already established (see injectQueuedPromptsAsNewTurn
+            // and its call site): flush the finished bubble, clear the
+            // per-turn accumulators, and point `assistantId` at a fresh
+            // placeholder so subsequent writes target it.
+            val sealedId = assistantId
+            val freshAssistantId = "assistant_${System.currentTimeMillis()}"
+            withContext(Dispatchers.Main) {
+                // Flush whatever the sealed bubble accumulated and stop
+                // it streaming, so it renders as finished history.
+                updateAssistantMessage(
+                    sealedId,
+                    accumulatedText,
+                    false,
+                    allToolBlocks,
+                    isAwaitingModelResponse = false,
+                )
+                // If compaction fired before the bubble produced
+                // anything, it would render as an empty row stranded
+                // above the divider — drop it. Mirrors the iOS branch.
+                val sealed = _messages.value.firstOrNull { it.id == sealedId }
+                if (sealed != null &&
+                    sealed.content.isEmpty() &&
+                    sealed.toolBlocks.isEmpty()
+                ) {
+                    _messages.value = _messages.value.filterNot { it.id == sealedId }
+                    AppLogger.info(
+                        TAG,
+                        "[Compact] in-loop: dropped empty sealed bubble $sealedId",
+                    )
+                }
+                _messages.value = _messages.value + ChatMessage(
+                    id = freshAssistantId,
+                    role = "assistant",
+                    content = "",
+                    isStreaming = true,
+                    isAwaitingModelResponse = true,
+                    thinkingLevel = turnThinkingLevel,
+                )
+            }
+            clearStreamFlushState(sealedId)
+            if (_streamingById.value.containsKey(sealedId)) {
+                _streamingById.value = _streamingById.value - sealedId
+            }
+            // Same loop-scope reset the queued-prompt swap performs, so
+            // the new bubble starts empty and buildTurnParts slices only
+            // the new turn's blocks.
+            assistantId = freshAssistantId
+            accumulatedText = ""
+            allToolBlocks.clear()
+            allToolInputs.clear()
+            toolInputChunkRings.clear()
+            AppLogger.info(
+                TAG,
+                "[Compact] in-loop: sealed $sealedId, continuing in $freshAssistantId below the divider",
+            )
+        }
+        agentTurns@ for (turn in 0 until MAX_AGENT_TURNS) {
             // Sanitize history before each API call (mirrors iOS pre-API validation)
             sanitizeAgentHistory()
 
-            // Context window management: offload large tool outputs in older
-            // messages to disk when the policy threshold for this model's
-            // context window is crossed. Stubs in agentHistory still tell the
-            // model where to file_read the original content. Mirrors iOS
-            // AIChatViewModel.swift:4549.
-            // [T-anthropic-context-window] Use contextWindowTokens (heuristic-
-            // backed) instead of the raw nullable field, so offload triggers at
-            // the correct fraction for heuristic-only Claude/Gemini models (1M)
-            // rather than never firing when contextWindow is unset.
-            // [T-context-window-live-read] Live read per loop turn — a stale
-            // snapshot inside a long-running agent turn is exactly the iOS
-            // fcc22b66 item-3 bug.
-            effectiveContextWindowTokens()?.takeIf { it > 0 }?.let { window ->
-                offloadContextIfNeeded(
-                    contextWindow = window,
-                    lastContextTokens = lastContextTokens,
-                )
-            }
-
-            // [T-android-auto-compact-inloop] In-loop context guard (iOS
-            // f70ac173). checkContextBeforeSend only runs at the SEND entry
-            // point, so a single turn that fans out into many tool iterations
-            // could blow past the thresholds mid-loop. Offload alone can't
-            // recover when the bulk is the model's own text, and the turn would
-            // slam into the provider's context ceiling.
-            //
-            // Runs AFTER offload so it judges the post-offload size.
-            when (inLoopContextCheck(inLoopCompactions)) {
-                InLoopContextAction.PROCEED -> {}
-                InLoopContextAction.COMPACTED -> {
-                    // The next API call reads the freshly-compacted
-                    // effectiveAgentHistory automatically — compaction already
-                    // re-appends the recent turns, so no resume handoff is
-                    // needed. A compaction iteration is space management, not
-                    // task progress, so it must NOT consume a turn slot:
-                    // decrementing cancels this iteration's advance. The
-                    // MAX_AGENT_TURNS ceiling is never reset, and
-                    // maxInLoopCompactions bounds compact-thrash within a turn,
-                    // so a loop that keeps compacting cannot defeat the runaway
-                    // backstop.
-                    inLoopCompactions++
-
-                    // [T-android-inloop-compact-divider-order / GH#235] Seal the
-                    // bubble this run has been writing into and continue in a
-                    // FRESH one below the divider.
-                    //
-                    // `assistantId` is normally ONE bubble for the whole agent
-                    // loop, appended before the loop starts. compactAll() then
-                    // tail-appends the "N messages compacted" divider, which
-                    // lands AFTER that still-streaming bubble — and the loop
-                    // `continue`s and keeps appending thinking / tool blocks
-                    // into it. So every token produced after the compaction
-                    // rendered ABOVE the divider, reading as if fresh output had
-                    // been filed into already-compacted history. That is the
-                    // reported symptom.
-                    //
-                    // Starting a new bubble rather than moving the divider is
-                    // plan B, matching the iOS fix (e65540b69) so both platforms
-                    // carry the same semantics: output produced BEFORE the
-                    // compaction genuinely is pre-compaction history and belongs
-                    // above the line; output after it belongs below. It also
-                    // leaves compactAll()/appendSystemInfo untouched, so the
-                    // user-initiated `/compact` path — which anchors on a
-                    // finished message and is already correct — takes zero
-                    // regression risk.
-                    //
-                    // Reuses the seal+swap contract the queued-prompt injection
-                    // path already established (see injectQueuedPromptsAsNewTurn
-                    // and its call site): flush the finished bubble, clear the
-                    // per-turn accumulators, and point `assistantId` at a fresh
-                    // placeholder so subsequent writes target it.
-                    val sealedId = assistantId
-                    val freshAssistantId = "assistant_${System.currentTimeMillis()}"
-                    withContext(Dispatchers.Main) {
-                        // Flush whatever the sealed bubble accumulated and stop
-                        // it streaming, so it renders as finished history.
-                        updateAssistantMessage(
-                            sealedId,
-                            accumulatedText,
-                            false,
-                            allToolBlocks,
-                            isAwaitingModelResponse = false,
-                        )
-                        // If compaction fired before the bubble produced
-                        // anything, it would render as an empty row stranded
-                        // above the divider — drop it. Mirrors the iOS branch.
-                        val sealed = _messages.value.firstOrNull { it.id == sealedId }
-                        if (sealed != null &&
-                            sealed.content.isEmpty() &&
-                            sealed.toolBlocks.isEmpty()
-                        ) {
-                            _messages.value = _messages.value.filterNot { it.id == sealedId }
-                            AppLogger.info(
-                                TAG,
-                                "[Compact] in-loop: dropped empty sealed bubble $sealedId",
-                            )
-                        }
-                        _messages.value = _messages.value + ChatMessage(
-                            id = freshAssistantId,
-                            role = "assistant",
-                            content = "",
-                            isStreaming = true,
-                            isAwaitingModelResponse = true,
-                            thinkingLevel = turnThinkingLevel,
-                        )
-                    }
-                    clearStreamFlushState(sealedId)
-                    if (_streamingById.value.containsKey(sealedId)) {
-                        _streamingById.value = _streamingById.value - sealedId
-                    }
-                    // Same loop-scope reset the queued-prompt swap performs, so
-                    // the new bubble starts empty and buildTurnParts slices only
-                    // the new turn's blocks.
-                    assistantId = freshAssistantId
-                    accumulatedText = ""
-                    allToolBlocks.clear()
-                    allToolInputs.clear()
-                    toolInputChunkRings.clear()
-                    AppLogger.info(
-                        TAG,
-                        "[Compact] in-loop: sealed $sealedId, continuing in $freshAssistantId below the divider",
-                    )
+            // nanoMuse: deterministic trimming runs first and never edits saved history.
+            prepareContext()
+            when (inLoopContextCheck(contextMaintenance, requestBudget,
+                ::measureContextTokens, ::measureProbeTokens, { prepareContext() })) {
+                ContextMaintenance.Action.PROCEED -> {}
+                ContextMaintenance.Action.COMPACTED -> {
+                    resumeAfterCompaction()
                     continue
                 }
-                InLoopContextAction.STOP -> {
+                ContextMaintenance.Action.STOP -> {
                     // The loop cannot present a modal mid-flight, so stop
                     // safely: user-visible notice + resumable, without the
                     // turn-limit error overwrite.
@@ -8310,8 +8033,8 @@ class ChatViewModel(
                     // are not in scope. Everything from previous turns was
                     // already persisted by those turns.
                     appendSystemInfo(
-                        text = "Context is full and could not be reduced further. " +
-                            "Tap Continue to resume, or start a new chat.",
+                        // nanoMuse: this path now means the actual capacity reserve was reached (#719).
+                        text = context.getString(R.string.nm_context_limit_reached),
                         iconKind = "compact",
                     )
                     // [T-android-group-pause-badge-restamp] A LIVE interruption just
@@ -8379,7 +8102,6 @@ class ChatViewModel(
             // log it at turn-end alongside the empty-turn warning.
             var turnFinishReason: String? = null
             var lastUsage: LLMUsage? = null
-            val maxTokens = dynamicMaxTokens(provider, lastContextTokens)
             val toolCalls = mutableListOf<Triple<String, String, JSONObject>>() // id, name, args
             // [T-android-gemini3-thoughtsig / #179] toolCallId -> Gemini 3.x
             // thoughtSignature for this turn's calls (null for other providers).
@@ -8478,10 +8200,40 @@ class ChatViewModel(
                     // [_compactSummary] is prepended as a `<context-summary>`
                     // user message. Falls through to the raw agentHistory when
                     // no compact has happened, so the common path stays zero-copy.
+                    // nanoMuse: pair reported usage with this request, before any later tool output (#719).
+                    // nanoMuse: a fallback provider must rebuild its own budgeted view.
+                    alignContextEstimate()
+                    if (preparedMessages == null) {
+                        prepareContext()
+                        // nanoMuse: fallback to a smaller model must pass the same guard.
+                        when (inLoopContextCheck(contextMaintenance, requestBudget,
+                            ::measureContextTokens, ::measureProbeTokens, { prepareContext() })) {
+                            ContextMaintenance.Action.PROCEED -> Unit
+                            ContextMaintenance.Action.COMPACTED -> {
+                                resumeAfterCompaction()
+                                continue@agentTurns
+                            }
+                            ContextMaintenance.Action.STOP -> throw LLMError.ProviderError(
+                                context.getString(R.string.nm_context_limit_reached))
+                        }
+                    }
+                    val requestMessages = checkNotNull(preparedMessages)
+                    val requestTools = agentTools
+                    var requestUsage: LLMUsage? = null
+                    val requestSnapshot = usageSnapshot(requestMessages)
+                    val requestEstimate = io.github.nanomuse.chat.ContextEstimate.request(
+                        requestMessages, systemPrompt, requestTools,
+                        imageTokens = BPETokenizer::countImageTokens,
+                    )
+                    alignContextEstimate()
+                    // nanoMuse: a calibration-only probe uses the raw input estimate so a
+                    // false high ratio cannot squeeze the answer to a single output token.
+                    lastContextTokens = if (contextMaintenance.calibrationProbeGranted) requestEstimate
+                        else usageMeter.estimate(requestSnapshot, requestEstimate, contextEstimate)
                     currentProvider.streamMessage(
-                        applyRequestImageBudget(effectiveAgentHistory()),
+                        requestMessages,
                         systemPrompt, dynamicMaxTokens(currentProvider, lastContextTokens),
-                        tools = agentTools,
+                        tools = requestTools,
                         thinkingLevel = if (currentModelSupportsReasoning) _thinkingLevel.value else ThinkingLevel.OFF,
                     ).collect { chunk ->
                 // [T-STALL-DIAG] Mark first byte back from the provider and log
@@ -8732,12 +8484,13 @@ class ChatViewModel(
                             )
                             // nanoMuse: the words under the face follow the pill — as soon as the
                             // model's tool_title is in, the status line says it (not only at dispatch).
-                            if (!partialTitle.isNullOrEmpty() && partialTitle != SessionActivityTracker.currentToolTitle.value) {
+                            if (!partialTitle.isNullOrEmpty() && partialTitle != SessionActivityTracker.sessionTools.value[activeSessionId]?.toolTitle) {
                                 SessionActivityTracker.updateToolStatus(
                                     status = "Running: ${prev.toolName}",
                                     toolName = prev.toolName,
                                     isRunning = true,
                                     toolTitle = partialTitle,
+                                    sessionId = activeSessionId,
                                 )
                             }
                             // T256 tier 2: gate UI push by tool kind. file_write/file_edit
@@ -8797,22 +8550,17 @@ class ChatViewModel(
                     }
                     is LLMStreamChunk.Usage -> {
                         lastUsage = chunk.usage
+                        // nanoMuse: retain the last nonempty input count and observe it once.
+                        if (ContextEstimate.inputTokens(chunk.usage) > 0) requestUsage = chunk.usage
                         // Update context token count for next turn's dynamicMaxTokens()
                         // and publish to _lastTurnContextTokens so the ContextPolicy
                         // gate in [checkContextBeforeSend] can see the latest pressure
                         // without a DB round-trip.
-                        if (chunk.usage.latestContextTokens > 0) {
-                            lastContextTokens = chunk.usage.latestContextTokens
-                        } else if (chunk.usage.inputTokens > 0) {
-                            // Fallback when a provider omits latestContextTokens: inputTokens is
-                            // now fresh-only (cached portion subtracted in the parser), so add the
-                            // cache back to recover the true context size — otherwise a high
-                            // cache-hit turn would under-report context pressure and skip offload.
-                            lastContextTokens = chunk.usage.inputTokens +
-                                (chunk.usage.cacheReadInputTokens ?: 0) +
-                                (chunk.usage.cacheCreationInputTokens ?: 0)
-                        }
-                        if (lastContextTokens > 0) {
+                        // nanoMuse: calibrate only input actually reported by this chunk (#719).
+                        val actualContextTokens =
+                            io.github.nanomuse.chat.ContextEstimate.inputTokens(chunk.usage)
+                        if (actualContextTokens > 0) {
+                            lastContextTokens = actualContextTokens
                             _lastTurnContextTokens.value = lastContextTokens
                         }
                     }
@@ -8839,6 +8587,15 @@ class ChatViewModel(
                     }
                 }
                     }  // end collect
+                    // nanoMuse: persist one final input sample, never partial or failed requests.
+                    requestUsage?.let { usage ->
+                        usageMeter.observe(requestSnapshot, ContextEstimate.inputTokens(usage), requestEstimate)
+                        if (contextEstimate.observe(ContextEstimate.inputTokens(usage), requestEstimate)) {
+                            calibrationKey?.let { key ->
+                                nmCalibrationStore.save(key, currentProvider.model.id, contextEstimate)
+                            }
+                        }
+                    }
                     // T94 fix 2: flush any text that landed in the throttle
                     // window after the last UI tick. The retry-rollback /
                     // turn-finalize paths below assume _messages reflects all
@@ -8883,25 +8640,42 @@ class ChatViewModel(
                     if (e is CancellationException && e.cause == null) throw e  // real job cancellation
                     val actual = unwrapFlowException(e)
                     val isRateLimit = actual is com.openminis.app.data.model.LLMError.RateLimited
+                    val isPermanentQuota = (actual as? com.openminis.app.data.model.LLMError.RateLimited)?.isPermanentQuota == true
                     val is5xx = actual is com.openminis.app.data.model.LLMError.ProviderError &&
                         actual.detail.contains(Regex("[5][0-9]{2}"))
-                    // Auto-retry on transient network/5xx/transient errors on the SAME provider
-                    // before considering a fallback (mirrors iOS streamWithAutoRetry).
-                    // Rate limits are provider-level signals that should trigger fallback immediately,
-                    // not retry on the same provider.
+                    val isTransientProviderMsg = actual is com.openminis.app.data.model.LLMError.ProviderError &&
+                        io.github.nanomuse.cloud.RelayRefusal.isTransientErrorText(actual.detail)
+                    // Auto-retry transient network / 5xx / busy / non-quota 429 errors on the SAME provider
+                    // before considering a fallback or interrupting the user's session.
                     val isTransient = actual is com.openminis.app.data.model.LLMError.NetworkError ||
                         actual is com.openminis.app.data.model.LLMError.TransientError ||
-                        is5xx
-                    if (isTransient && retryAttempt < AUTO_RETRY_DELAYS_SEC.size) {
-                        val delaySec = AUTO_RETRY_DELAYS_SEC[retryAttempt]
+                        (isRateLimit && !isPermanentQuota) ||
+                        is5xx ||
+                        isTransientProviderMsg
+                    // nanoMuse: one server-overflow retry is allowed only after local work
+                    // measurably shrinks the same request. No blind resend of identical history.
+                    var recoveredContext = false
+                    if (!contextOverflowRetried && isContextTooLargeError(actual)) {
+                        contextOverflowRetried = true
+                        val before = measureRawTokens()
+                        prepareContext(force = true)
+                        recoveredContext = measureRawTokens() < before
+                    }
+                    if ((isTransient || recoveredContext) && retryAttempt < AUTO_RETRY_DELAYS_SEC.size) {
+                        val hintedRetryAfter = when (actual) {
+                            is com.openminis.app.data.model.LLMError.TransientError -> actual.retryAfterS
+                            is com.openminis.app.data.model.LLMError.RateLimited -> actual.retryAfterS
+                            else -> null
+                        }
+                        val baseDelaySec = if (recoveredContext) 0 else AUTO_RETRY_DELAYS_SEC[retryAttempt]
+                        val delaySec = if (recoveredContext) 0 else maxOf(baseDelaySec, (hintedRetryAfter ?: 0).coerceAtMost(30))
                         retryAttempt += 1
                         val errDesc = actual.message ?: actual.javaClass.simpleName
                         Log.w(TAG, "🔁 Transient error on ${currentProvider.model.displayName}, retry $retryAttempt/${AUTO_RETRY_DELAYS_SEC.size} in ${delaySec}s: $errDesc")
                         withContext(Dispatchers.Main) {
                             _autoRetryAttempt.value = retryAttempt
-                            // Show the error inline on the streaming assistant message during countdown.
-                            // Keeps isStreaming=true so the UI doesn't tear down the streaming state.
-                            setTransientInlineError("$errDesc — retrying ($retryAttempt/${AUTO_RETRY_DELAYS_SEC.size})…")
+                            // Keep streaming UI calm via NmWaitLine instead of flashing a red error banner.
+                            clearInlineError()
                         }
                         try {
                             for (remaining in delaySec downTo 1) {
@@ -8971,7 +8745,7 @@ class ChatViewModel(
                     // makes the intent explicit and avoids a one-frame
                     // flash of the stale banner.
                     withContext(Dispatchers.Main) { clearInlineError() }
-                    val shouldFallback = isRateLimit || is5xx ||
+                    val shouldFallback = isRateLimit || is5xx || isTransient ||
                         fallbackStrategy == com.openminis.app.data.model.FallbackStrategy.always
                     val nextCandidate = if (shouldFallback) remainingFallbacks.removeFirstOrNull() else null
                     val next = nextCandidate?.provider
@@ -9298,6 +9072,7 @@ class ChatViewModel(
                     toolName = name,
                     isRunning = true,
                     toolTitle = dispatchToolTitle,
+                    sessionId = activeSessionId,
                 )
                 // JSON repair (T-tool-json-repair b2c4f8a6): salvage truncated /
                 // type-mismatched / typo'd args BEFORE preflight rejects them.
@@ -9530,10 +9305,12 @@ class ChatViewModel(
                         ToolBlockStatus.FAILED -> com.openminis.app.service.ToolOutcome.Error
                         else -> com.openminis.app.service.ToolOutcome.Unknown
                     }
-                    SessionActivityTracker.clearToolRunning(toolOutcome)
+                    SessionActivityTracker.clearToolRunning(toolOutcome, sessionId = activeSessionId)
                     android.util.Log.d("ToolChain[VM]", "[turn=$turn] block[$blockIdx] status→$finalStatus title=${result.toolTitle} contentLen=${finalContent.length}")
                     allToolBlocks[blockIdx] = allToolBlocks[blockIdx].copy(
                         toolStatus = finalStatus,
+                        handsRunId = io.github.nanomuse.hands.HandsReplay.receiptId(name, argsStr, result.output), // nanoMuse
+                        handsProgress = null, // nanoMuse: live status is not part of the saved turn.
                         content = finalContent,
                         toolTitle = result.toolTitle.ifEmpty { allToolBlocks[blockIdx].toolTitle },
                         durationMs = elapsed,
@@ -9789,6 +9566,15 @@ class ChatViewModel(
             // bindMounts map and would surface another session's
             // /var/minis/{workspace,attachments,offloads,browser} files.
             ReadImageTool.NAME -> executeReadImageTool(argsJson)
+            io.github.nanomuse.hands.HandsChatTool.NAME -> { // nanoMuse: keep the native chat turn through screen approvals.
+                val session = activeSessionId
+                val progress = observeHandsProgress(session, toolId, toolBlocks, assistantId, currentText)
+                try {
+                    io.github.nanomuse.hands.HandsChatTool.execute(context, session, argsJson)
+                } finally {
+                    progress.cancel()
+                }
+            }
             "shell_execute" -> executeShellCommand(argsJson, toolId, toolBlocks, assistantId, currentText)
             "browser_use" -> executeBrowserUseTool(argsJson)
             "memory_write" -> executeMemoryWriteTool(argsJson)
@@ -9932,6 +9718,42 @@ class ChatViewModel(
             "bash /tmp/.minis-exec-\$\$.sh; rc=\$?; rm -f /tmp/.minis-exec-\$\$.sh; exit \$rc )"
     }
 
+    // nanoMuse: show background Hands progress for both native chat and existing shell calls.
+    private fun observeHandsProgress(
+        dispatchSessionId: String,
+        toolId: String,
+        toolBlocks: MutableList<AssistantBlock>,
+        assistantId: String,
+        currentText: String,
+    ): Job {
+        val preexistingOwner = io.github.nanomuse.hands.HandsRunProgress.state.value
+            ?.takeIf { it.active }
+            ?.owner
+        return viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var acceptedRunId: String? = null
+            io.github.nanomuse.hands.HandsRunProgress.state.collect { snapshot ->
+                if (snapshot == null || !snapshot.background ||
+                    snapshot.sessionId != dispatchSessionId ||
+                    snapshot.owner == preexistingOwner
+                ) {
+                    return@collect
+                }
+                if (acceptedRunId == null) {
+                    if (!snapshot.active) return@collect
+                    acceptedRunId = snapshot.runId
+                }
+                if (snapshot.runId != acceptedRunId) return@collect
+                val idx = toolBlocks.indexOfFirst { it.id == toolId }
+                if (idx >= 0) {
+                    toolBlocks[idx] = toolBlocks[idx].copy(
+                        handsProgress = io.github.nanomuse.hands.HandsRunProgress.describe(context, snapshot),
+                    )
+                    updateAssistantMessage(assistantId, currentText, true, toolBlocks)
+                }
+            }
+        }
+    }
+
     private suspend fun executeShellCommand(
         argsJson: String,
         toolId: String,
@@ -9939,6 +9761,7 @@ class ChatViewModel(
         assistantId: String,
         currentText: String,
     ): ToolExecutionResult {
+        var handsProgressJob: Job? = null
         return try {
             val args = JSONObject(argsJson)
             var command = args.optString("command", "")
@@ -9948,6 +9771,19 @@ class ChatViewModel(
 
             if (command.isBlank()) {
                 return ToolExecutionResult("Error: 'command' is required", false, toolTitle = toolTitle)
+            }
+
+            // nanoMuse: old chat history may still name the shell route. Guide it before any input runs.
+            val isHandsRun = io.github.nanomuse.hands.HandsReplay.isRunCommand("shell_execute", argsJson)
+            if (isHandsRun && io.github.nanomuse.guard.SafetyLevels.autoApprovesLocal &&
+                kotlin.coroutines.coroutineContext[io.github.nanomuse.guard.LocalApprovalScope]?.enabled == true &&
+                io.github.nanomuse.hands.Hands.enabled(context)
+            ) {
+                return ToolExecutionResult(
+                    "The screen task has not started. Call hands_run directly with the same task and app. " +
+                        "This keeps the current chat's Unattended approval scope. There is no separate Hands switch.",
+                    false, toolTitle = toolTitle,
+                )
             }
 
             // nanoMuse: delete / send / pay stop for the user's yes; installs run with a notice.
@@ -10002,7 +9838,6 @@ class ChatViewModel(
             val dispatchSessionId = activeSessionId
             android.util.Log.w("ShellExecDiag",
                 "executeShell dispatch=$dispatchSessionId rawSessionId=$sessionId realSessionId=$realSessionId isDraft=$isDraft cmd=${command.take(120).replace('\n', ' ')}")
-
             // [T-bash-on-demand] Detect busybox-ash-incompatible bash syntax and,
             // if found, transparently install + switch to bash. Install time is
             // NOT charged against the command timeout (OnDemandBash has its own
@@ -10034,6 +9869,10 @@ class ChatViewModel(
                     is OnDemandBash.Outcome.Unavailable ->
                         bashReminder = BashismReminder.build(bashism.hits, outcome.reason)
                 }
+            }
+
+            if (isHandsRun) {
+                handsProgressJob = observeHandsProgress(dispatchSessionId, toolId, toolBlocks, assistantId, currentText) // nanoMuse
             }
 
             var result = ExecutionCoordinator.execute(
@@ -10126,6 +9965,8 @@ class ChatViewModel(
             )
         } catch (e: Exception) {
             ToolExecutionResult("Error: ${e.message}", false)
+        } finally {
+            handsProgressJob?.cancel()
         }
     }
 
@@ -10756,6 +10597,11 @@ Memory system (currently DISABLED):
 - If the user asks why earlier memories aren't visible, or asks you to save something, tell them memory is currently disabled and point them at the /memory slash command or [Settings → Memory](minis://settings/memory) to re-enable it.
 - SOUL.md (personality / identity) is unaffected by this toggle; the persona section above still applies."""
         }
+        // nanoMuse: these former interpolation points stay empty; their unchanged text is emitted
+        // in the deterministic volatile suffix after RiskPolicy and Hands. The Feed line below
+        // teaches the agent the read-only feedback contract without treating silence as dislike.
+        val memoryToolListInStablePrefix = ""
+        val memoryGuidanceInStablePrefix = ""
         val base = identitySection + """You should proactively use shell commands to accomplish the user's tasks — installing packages (apk add), writing and running scripts, managing files, networking, and any other operations a Linux terminal can perform.
 
 Available tools:
@@ -10763,10 +10609,10 @@ Available tools:
 - file_read: Read file contents (faster than cat).
 - file_write: Create new files or overwrite existing files (faster than echo/tee).
 - file_edit: Edit existing files with exact string replacement (old_string → new_string). Preferred over file_write for modifications — always file_read first.
-- browser_use: Web browsing (navigate, screenshot, click, type, get_text, scroll, scroll_and_collect, get_readable, get_backbone, fetch, etc.). Starts with a desktop Chrome user agent. Use screenshot to see the page.
-  当 browser_use 触达 Google 登录 / OAuth 页（accounts.google.com、signin.google.com、myaccount.google.com、oauth2.googleapis.com 等）或网页返回 "disallowed_useragent" / 403 包含 "browser is not secure" 字样时，**不要重试或尝试登录** — Google 永久禁止 in-app WebView 完成登录，重试只会浪费 turn。改为告诉用户："此页面需要在系统 Chrome 完成登录" 并给出可点击的 Markdown link [在 Chrome 中打开](https://accounts.google.com/...)。点该 link 时 app 会跳出 Custom Tab；用户在 Chrome 完成操作后，请他**把所需结果（邮件正文 / 文档摘要 / 表格数据）粘贴回 chat**，你再继续帮他处理。这是 Android 平台限制，不是 bug。${toolListMemoryBullets}
+- browser_use: Web browsing (navigate, screenshot, click, type, hand_over, get_text, scroll, scroll_and_collect, get_readable, get_backbone, fetch, etc.). Starts with a desktop Chrome user agent. Use screenshot to see the page. Whenever a webpage needs login, QR scan, SMS/email code, CAPTCHA, or human confirmation (and credentials were not provided upfront in this chat), ALWAYS call browser_use(action="hand_over", reason="...") to pop up the live in-app browser for the user instead of asking them in prose to log in manually.
+  当 browser_use 触达 Google 登录 / OAuth 页（accounts.google.com、signin.google.com、myaccount.google.com、oauth2.googleapis.com 等）或网页返回 "disallowed_useragent" / 403 包含 "browser is not secure" 字样时，**不要重试或尝试登录** — Google 永久禁止 in-app WebView 完成登录，重试只会浪费 turn。改为告诉用户："此页面需要在系统 Chrome 完成登录" 并给出可点击的 Markdown link [在 Chrome 中打开](https://accounts.google.com/...)。点该 link 时 app 会跳出 Custom Tab；用户在 Chrome 完成操作后，请他**把所需结果（邮件正文 / 文档摘要 / 表格数据）粘贴回 chat**，你再继续帮他处理。这是 Android 平台限制，不是 bug。${memoryToolListInStablePrefix}
 
-Shared directory /var/minis/ (bidirectional read/write between shell and app):
+Sandbox directory /var/minis/ (writeability is stated per path):
   /var/minis/attachments/ — Media files (images, audio, video). Display inline with ![desc](minis://attachments/filename).
   /var/minis/workspace/   — Working files (scripts, data, configs). Link with [name](minis://workspace/filename).
   /var/minis/offloads/    — Auto-saved large outputs. Read with file_read.
@@ -10774,6 +10620,7 @@ Shared directory /var/minis/ (bidirectional read/write between shell and app):
   /var/minis/shared/      — Cross-session shared storage for artifacts and documents. Organize by project or topic (e.g. shared/myproject/, shared/datasets/). Do NOT store temporary files here.
   /var/minis/memory/GLOBAL.md    — Persistent global memory (read-only, user-maintained via Settings).
   /var/minis/memory/YYYY-MM-DD.md — Daily memory log.
+  /var/minis/feed/YYYY-MM-DD/NN.md — Read-only Feed posts. "liked: true" is explicit positive feedback; no liked field means only "not liked yet", never dislike. Use aggregate patterns to improve future Feed topics, not to infer a negative preference from silence.
   /var/minis/mounts/<name>/      — User-mounted external folders from Settings → Mount External Folders. Presence and names vary per user; check this directory first when the task references external/user files. Some mounts may be read-only — file_write / file_edit will reject writes with a clear error message.
 
 The minis:// URL scheme:
@@ -10844,13 +10691,12 @@ Environment variables:
 - Shell environment variables may contain sensitive API keys, tokens, or passwords. NEVER echo, print, cat, or otherwise output their values to stdout/stderr. Always reference them by variable name (e.g. ${'$'}API_KEY) inside scripts or commands — never inline the literal value.
 - When a skill or task requires an environment variable that is not set, tell the user which variable is missing and provide a tappable deep link to create it: [Set ENV_NAME](minis://settings/environments?create_key=ENV_NAME&create_value=) — the user can tap it to open the Environment Variables page with the key pre-filled.
 - Settings deep links: when you tell the user "go to Settings → X" or want to point them at a specific setting, prefer a Markdown link `[Label](minis://settings/<path>)` over plain prose. Available paths: providers (list), providers/<instanceId> (one provider), model-groups (incl. Agent Loop), model-groups/<groupId>, usage (token usage), skills, memory, storage, shared-folders (Shared Folders: /var/minis/{shared,skills,memory}), mount-external (Mount External Folders), logs, appearance, background, about, permissions, environments[?create_key=K&create_value=V[&create_note=N]], rootfs (also reachable as mirrors). Unknown paths fall back to Settings home, but prefer the exact path so users land where they want. These settings/action links are app deep links — render them as Markdown links in chat (same action-vs-resource rule as the minis:// section above: only /var/minis resource URLs may go to browser_use).
-- To check if a variable is set, use `[ -n "${'$'}VAR" ] && echo 'set' || echo 'not set'`. NEVER use echo ${'$'}VAR, printenv VAR, or any command that would output the actual value into the conversation context.${memorySystemSection}
+- To check if a variable is set, use `[ -n "${'$'}VAR" ] && echo 'set' || echo 'not set'`. NEVER use echo ${'$'}VAR, printenv VAR, or any command that would output the actual value into the conversation context.${memoryGuidanceInStablePrefix}
 
 Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended, so in-app scheduled scripts may not run as expected. For recurring tasks that must fire while the app is backgrounded, use the native alarm tool (AlarmManager) or tell the user to set up a system-level schedule (Google Calendar event, Tasker automation, etc.). (Waiting or polling WITHIN the current turn is different — that is what shell_execute `delay` chains are for, per the shell_execute notes above.)"""
 
-        // Match iOS order exactly: skills → global memory → recent daily memory.
-        // See ios/Agent/Chat/AIChatViewModel.swift:4375-4387. Each fragment is
-        // appended only when non-null; absent fragments leave no separator.
+        // nanoMuse: match iOS suffix groups: model/tool/session state, then memory and USER.md;
+        // PromptCacheLayout appends runtime context last by contract.
         // T-skillscan: rescan disk before reading the fragment so a skill
         // that an earlier turn dropped via shell `git clone` (which bypasses
         // the file_write hook below) becomes visible on the very next user
@@ -10886,56 +10732,43 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                 "dailyChars=${dailyMemoryFragment?.length ?: 0}",
         )
 
-        return buildString {
-            append(base)
-            if (skillFragment != null) {
-                append("\n\n")
-                append(skillFragment)
-            }
-            if (mcpFragment != null) {
-                append("\n\n")
-                append(mcpFragment)
-            }
-            if (globalMemoryFragment != null) {
-                append("\n\n")
-                append(globalMemoryFragment)
-            }
-            if (dailyMemoryFragment != null) {
-                append("\n\n")
-                append(dailyMemoryFragment)
-            }
-            // nanoMuse: USER.md — what the agent knows about the person, kept as a file they can edit.
-            io.github.nanomuse.sysfiles.UserFile.promptFragment(context)?.let { append("\n\n").append(it) }
-            // Runtime context goes last so the prefix above stays byte-stable
-            // across requests within the same day. Keep ordering deterministic
-            // (date → tz → lang → model count) — any reorder defeats the cache.
-            append("\n\nRuntime context:\n")
-            append("- Current date: ").append(dateStr).append(" (").append(tzId).append(")\n")
-            append("- Device language: ").append(lang).append("\n")
-            append("- minis-model-use models available: ").append(modelUseCount)
-            // nanoMuse: the first-conversation addendum — a few lines for two
-            // turns, then null. Last so the cacheable prefix stays untouched.
-            if (nmFirstConversation.isBoundTo(realSessionId.ifEmpty { sessionId })) {
-                nmFirstConversation.promptAddendum()?.let { append("\n\n").append(it) }
-            }
-            // nanoMuse: how approvals work here.
-            append("\n\n").append(io.github.nanomuse.guard.RiskPolicy.promptParagraph())
-            // nanoMuse: the three models (chat / image / video) and what is not set.
-            append("\n\n").append(io.github.nanomuse.media.MediaModels.promptParagraph(context))
-            // nanoMuse: the ladder for apps without an API, and the screen as the last rung.
-            append("\n\n").append(io.github.nanomuse.hands.Hands.promptParagraph(context))
-            // nanoMuse: the paired computers and nanomuse-pc.
-            append("\n\n").append(io.github.nanomuse.reach.Computers.promptParagraph(context))
-            // nanoMuse: turn-limited addenda for this session (goal creation).
-            io.github.nanomuse.chat.SessionAddenda.forPrompt(realSessionId.ifEmpty { sessionId })
-                ?.let { append("\n\n").append(it) }
-            // nanoMuse: a goal's conversation carries the goal's context and reporting protocol.
-            io.github.nanomuse.goals.GoalFlow.systemAddendum(context, realSessionId.ifEmpty { sessionId })
-                ?.let { append("\n\n").append(it) }
-            // nanoMuse: the feed's conversation carries the user's feed preferences and the post protocol.
-            io.github.nanomuse.feed.FeedFlow.systemAddendum(context, realSessionId.ifEmpty { sessionId })
-                ?.let { append("\n\n").append(it) }
+        // nanoMuse: cache providers match a byte prefix. Keep the safety policy and Hands ladder
+        // ahead of every memory/runtime/session fragment, then append volatile data deterministically.
+        val sessionKey = realSessionId.ifEmpty { sessionId }
+        val runtimeContext = """
+            Runtime context:
+            - Current date: $dateStr ($tzId)
+            - Device language: $lang
+            - minis-model-use models available: $modelUseCount
+        """.trimIndent()
+        val namingAddendum = if (nmFirstConversation.isBoundTo(sessionKey)) {
+            nmFirstConversation.promptAddendum()
+        } else {
+            null
         }
+        return io.github.nanomuse.chat.PromptCacheLayout.build(
+            stableSections = listOf(
+                io.github.nanomuse.chat.PromptDiet.prompt(base), // nanoMuse: the minis-* paragraphs condensed (PromptDiet)
+                io.github.nanomuse.guard.RiskPolicy.promptParagraph(),
+                io.github.nanomuse.hands.Hands.promptParagraph(context),
+            ),
+            volatileSections = listOf(
+                skillFragment,
+                mcpFragment,
+                namingAddendum,
+                io.github.nanomuse.media.MediaModels.promptParagraph(context),
+                io.github.nanomuse.reach.Computers.promptParagraph(context),
+                io.github.nanomuse.chat.SessionAddenda.forPrompt(sessionKey),
+                io.github.nanomuse.goals.GoalFlow.systemAddendum(context, sessionKey),
+                io.github.nanomuse.feed.FeedFlow.systemAddendum(context, sessionKey),
+                toolListMemoryBullets,
+                memorySystemSection,
+                globalMemoryFragment,
+                dailyMemoryFragment,
+                io.github.nanomuse.sysfiles.UserFile.promptFragment(context),
+            ),
+            runtimeContext = runtimeContext,
+        ).prompt
     }
 
     // ─── Legacy tool execution methods (kept for compatibility) ───────────
@@ -11966,9 +11799,32 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
         }?.content
         SessionActivityTracker.publishLastReply(sessionId, text)
     }
+    // nanoMuse: every stream path shares completion classification before publishing its badge.
+    private suspend fun finishTrackedReply(id: String) {
+        if (kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.isCancelled == true) {
+            SessionActivityTracker.markReplyIncomplete(id)
+        }
+        publishOverlayReplyExcerpt(id)
+        SessionActivityTracker.setInactive(id)
+    }
+
 
     fun cancelStream() {
+        // nanoMuse: the background screen runs in a native worker, outside the shell process.
+        // Stop only the run owned by this chat, including either side of a draft-id rename.
+        linkedSetOf(activeSessionId, sessionId, realSessionId)
+            .filter { it.isNotEmpty() }
+            .forEach {
+                io.github.nanomuse.hands.Hands.stopCurrentForSession(
+                    it,
+                    "stopped from this chat",
+                )
+            }
+        // nanoMuse: Stop belongs to the remote call; no local shell was started.
+        if (nmRemoteBridge.cancel()) return
+        nmHeadlessReceipt?.requestStop() // nanoMuse: request local Stop before publishing idle.
         AppLogger.info(TAG_STREAM, "cancelStream invoked _isStreaming=false (sid=$activeSessionId)")
+        if (_isStreaming.value) io.github.nanomuse.ui.feedback.TurnFeedback.stopped(activeSessionId) // nanoMuse: the record hears the Stop; the chat asks why, once (relay 0.31)
         streamJob?.cancel()
         _isStreaming.value = false
         // T-streaming-side-channel: flush any in-flight delta back into the
@@ -11986,10 +11842,13 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
         // surface any reply we already streamed + tag outcome as
         // Cancelled so the overlay's glyph reflects the actual end
         // state (⊘) instead of carrying over the prior tool's outcome.
+        // nanoMuse: cancellation must be recorded before the immediate tracker teardown.
+        SessionActivityTracker.markReplyIncomplete(activeSessionId)
         publishOverlayReplyExcerpt(activeSessionId)
-        SessionActivityTracker.clearToolRunning(com.openminis.app.service.ToolOutcome.Cancelled)
+        SessionActivityTracker.clearToolRunning(com.openminis.app.service.ToolOutcome.Cancelled, sessionId = activeSessionId)
         SessionActivityTracker.setInactive(activeSessionId)
         if (isDraft && realSessionId.isNotEmpty() && activeSessionId != sessionId) {
+            SessionActivityTracker.markReplyIncomplete(sessionId)
             SessionActivityTracker.setInactive(sessionId)
         }
         // Stop whichever shell the agent loop is actually dispatching against.
@@ -12085,7 +11944,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
             // the streamJob so a concurrent send/retry tap is rejected by the
             // entry guard. Mirrors sendMessage discipline.
             AppLogger.info(TAG_STREAM, "resumeQueueAfterCancel _isStreaming=true (sync, sid=$activeSessionId)")
-            _isStreaming.value = true
+            nmStartStreaming() // nanoMuse: a live turn supersedes a disk reload.
             _canResume.value = false
             _error.value = null
 
@@ -12118,6 +11977,8 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                         AppLogger.error(TAG_STREAM, "resumeQueueAfterCancel drain EXCEPTION ${e.javaClass.simpleName}: ${e.message}")
                         Log.e(TAG, "Queued drain error (resumeQueueAfterCancel)", e)
                         setInlineError(e.message ?: "Unknown error")
+                        // nanoMuse: a failed resumed run is not a new unread answer.
+                        SessionActivityTracker.markReplyIncomplete(activeSessionId)
                     } finally {
                         AppLogger.info(TAG_STREAM, "resumeQueueAfterCancel streamJob FINALLY enter")
                         // [T-android-overlay-reply-status-34599] Surface
@@ -12127,8 +11988,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                         // non-null excerpt. Reading _messages here is safe:
                         // we're in the finally block of the agent loop and
                         // the stream has already flushed its last delta.
-                        publishOverlayReplyExcerpt(activeSessionId)
-                        SessionActivityTracker.setInactive(activeSessionId)
+                        finishTrackedReply(activeSessionId)
                         SessionConcurrencyManager.releaseSlot(activeSessionId)
                         AppLogger.info(TAG_STREAM, "resumeQueueAfterCancel streamJob FINALLY exit")
                     }
@@ -12318,6 +12178,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
      * Clears [_canResume] on entry so repeated taps don't stack.
      */
     fun resume() {
+        if (!sessionLoaded.value) return // nanoMuse: keep drafts/history intact until initial restore completes.
         if (_isStreaming.value || !_canResume.value) return
         val provider = currentProvider ?: run {
             _error.value = context.getString(R.string.nm_chat_no_model) // nanoMuse: where to fix it, in the person's language
@@ -12372,7 +12233,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                 } else baseSystemPrompt
 
             AppLogger.info(TAG_STREAM, "resume _isStreaming=true (sid=$activeSessionId)")
-            _isStreaming.value = true
+            nmStartStreaming() // nanoMuse: a live turn supersedes a disk reload.
             streamJob = launch(Dispatchers.IO) {
                 AppLogger.info(TAG_STREAM, "resume streamJob ENTER sid=$activeSessionId")
                 try {
@@ -12405,6 +12266,8 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                         AppLogger.error(TAG_STREAM, "resume runAgentLoop EXCEPTION ${e.javaClass.simpleName}: ${e.message}")
                         Log.e(TAG, "Agent loop error (resume)", e)
                         setInlineError(e.message ?: "Unknown error")
+                        // nanoMuse: a failed resumed run is not a new unread answer.
+                        SessionActivityTracker.markReplyIncomplete(activeSessionId)
                     } finally {
                         AppLogger.info(TAG_STREAM, "resume streamJob FINALLY enter")
                         // [T-android-overlay-reply-status-34599] Surface
@@ -12414,8 +12277,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                         // non-null excerpt. Reading _messages here is safe:
                         // we're in the finally block of the agent loop and
                         // the stream has already flushed its last delta.
-                        publishOverlayReplyExcerpt(activeSessionId)
-                        SessionActivityTracker.setInactive(activeSessionId)
+                        finishTrackedReply(activeSessionId)
                         SessionConcurrencyManager.releaseSlot(activeSessionId)
                         AppLogger.info(TAG_STREAM, "resume streamJob FINALLY exit")
                     }
@@ -12467,12 +12329,16 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
     fun cleanupIfEmptyOnExit() {
         val sid = realSessionId
         if (sid.isEmpty()) return
+        // nanoMuse: explicitly protected empty conversations are intentional saved rows.
+        if (io.github.nanomuse.guard.SessionAccess.isProtected(sid)) return
         if (_isStreaming.value) return
         if (_attachments.value.isNotEmpty()) return
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
                 val count = chatRepository.messageCount(sid)
                 if (count > 0) return@launch
+                // nanoMuse: protection may have been enabled while the message count was loading.
+                if (io.github.nanomuse.guard.SessionAccess.isProtected(sid)) return@launch
                 AppLogger.info(
                     TAG,
                     "cleanupIfEmptyOnExit: deleting empty session $sid (no persisted messages)",
@@ -12553,27 +12419,32 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
         }
     }
 
-    private fun List<MessageEntity>.toChatMessages(): List<ChatMessage> {
-        // First pass: extract all toolResult data keyed by toolUseId
-        val toolResultMap = mutableMapOf<String, ToolResultData>()
-        for (entity in this) {
-            if (entity.role != "user") continue
-            try {
-                val array = org.json.JSONArray(entity.partsJson)
-                for (i in 0 until array.length()) {
-                    val obj = array.getJSONObject(i)
-                    if (obj.optString("type") == "toolResult") {
-                        val value = obj.getJSONObject("value")
-                        val toolUseId = value.optString("toolUseId", "")
-                        if (toolUseId.isNotEmpty()) {
-                            toolResultMap[toolUseId] = ToolResultData(
-                                output = value.optString("output", ""),
-                                success = value.optBoolean("success", true),
-                            )
-                        }
+    // nanoMuse: tool-result previews are collected once and reused across page boundaries.
+    private fun collectToolResults(entity: MessageEntity, toolResultMap: MutableMap<String, ToolResultData>) {
+        if (entity.role != "user") return
+        try {
+            val array = org.json.JSONArray(entity.partsJson)
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                if (obj.optString("type") == "toolResult") {
+                    val value = obj.getJSONObject("value")
+                    val toolUseId = value.optString("toolUseId", "")
+                    if (toolUseId.isNotEmpty()) {
+                        toolResultMap[toolUseId] = ToolResultData(
+                            output = value.optString("output", ""),
+                            success = value.optBoolean("success", true),
+                        )
                     }
                 }
-            } catch (_: Exception) { /* skip malformed */ }
+            }
+        } catch (_: Exception) { /* skip malformed */ }
+    }
+
+    private fun List<MessageEntity>.toChatMessages(
+        restoredToolResults: Map<String, ToolResultData>? = null, // nanoMuse: shared by all restore pages.
+    ): List<ChatMessage> {
+        val toolResultMap = restoredToolResults ?: mutableMapOf<String, ToolResultData>().also { results ->
+            for (entity in this) collectToolResults(entity, results)
         }
 
         // Second pass: convert messages, merging tool results into blocks
@@ -12666,6 +12537,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                                 toolName = value.optString("name", ""),
                                 toolTitle = value.optString("description", ""),
                                 toolArgs = toolInput,
+                                handsRunId = io.github.nanomuse.hands.HandsReplay.receiptId(value.optString("name"), toolInput, result?.output), // nanoMuse
                                 content = result?.output?.lines()?.takeLast(80)?.joinToString("\n") ?: "",
                                 toolStatus = when {
                                     result == null -> ToolBlockStatus.SUCCESS
@@ -12764,50 +12636,56 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                 // legacy/other-writer "" row.
                 error = entity.errorInfo?.takeIf { it.isNotBlank() },
             )
-        }.let { messages ->
-            // Merge consecutive assistant messages into one:
-            // agent loop persists each turn separately, but UI should show them as a single message.
-            val merged = mutableListOf<ChatMessage>()
-            for (msg in messages) {
-                val prev = merged.lastOrNull()
-                if (msg.role == "assistant" && prev?.role == "assistant") {
-                    // Merge: combine tool blocks, append text, keep the last id.
-                    // Deduplicate by block.id — the agent loop may persist the same tool
-                    // use in multiple consecutive turns (as it carries tool state across),
-                    // and duplicated ids would crash LazyColumn's key uniqueness check.
-                    // Keep the LAST occurrence so the most recent status (e.g. SUCCESS with
-                    // output) wins over an earlier STREAMING placeholder.
-                    val seen = mutableSetOf<String>()
-                    val combinedBlocks = (prev.toolBlocks + msg.toolBlocks)
-                        .asReversed()
-                        .filter { seen.add(it.id) }
-                        .asReversed()
-                    val combinedText = when {
-                        prev.content.isBlank() -> msg.content
-                        msg.content.isBlank() -> prev.content
-                        else -> prev.content + "\n\n" + msg.content
-                    }
-                    merged[merged.lastIndex] = prev.copy(
-                        id = msg.id,
-                        content = combinedText,
-                        toolBlocks = combinedBlocks,
-                        // T126-marker: keep every source dbId so Phase 2.5
-                        // can resolve markers that point at any of the
-                        // pre-merge rows (lastCompactedMessageId is often
-                        // an assistant row that gets folded into a later
-                        // assistant turn).
-                        sourceDbIds = prev.sourceDbIds + msg.sourceDbIds,
-                        // [T-error-persist-android] The error sticker is written
-                        // to the LAST assistant row of the turn, so the later row
-                        // (`msg`) wins; fall back to `prev` if only it carried one.
-                        error = msg.error ?: prev.error,
-                    )
-                } else {
-                    merged.add(msg)
+        }.let(::mergeAssistantMessages)
+    }
+
+    // nanoMuse: final merging also joins assistant rows that straddle raw database pages.
+    private fun mergeAssistantMessages(messages: List<ChatMessage>): List<ChatMessage> {
+        // Merge consecutive assistant messages into one:
+        // agent loop persists each turn separately, but UI should show them as a single message.
+        val merged = mutableListOf<ChatMessage>()
+        for (msg in messages) {
+            val prev = merged.lastOrNull()
+            // nanoMuse: a local check-in or a synced final answer is a distinct incoming message.
+            if (msg.role == "assistant" && prev?.role == "assistant" &&
+                !io.github.nanomuse.feed.ChatCheckIns.isMessage(msg.id) && !io.github.nanomuse.feed.ChatCheckIns.isMessage(prev.id) &&
+                msg.id !in io.github.nanomuse.sync.ConversationSync.remoteRows.value && prev.id !in io.github.nanomuse.sync.ConversationSync.remoteRows.value) {
+                // Merge: combine tool blocks, append text, keep the last id.
+                // Deduplicate by block.id — the agent loop may persist the same tool
+                // use in multiple consecutive turns (as it carries tool state across),
+                // and duplicated ids would crash LazyColumn's key uniqueness check.
+                // Keep the LAST occurrence so the most recent status (e.g. SUCCESS with
+                // output) wins over an earlier STREAMING placeholder.
+                val seen = mutableSetOf<String>()
+                val combinedBlocks = (prev.toolBlocks + msg.toolBlocks)
+                    .asReversed()
+                    .filter { seen.add(it.id) }
+                    .asReversed()
+                val combinedText = when {
+                    prev.content.isBlank() -> msg.content
+                    msg.content.isBlank() -> prev.content
+                    else -> prev.content + "\n\n" + msg.content
                 }
+                merged[merged.lastIndex] = prev.copy(
+                    id = msg.id,
+                    content = combinedText,
+                    toolBlocks = combinedBlocks,
+                    // T126-marker: keep every source dbId so Phase 2.5
+                    // can resolve markers that point at any of the
+                    // pre-merge rows (lastCompactedMessageId is often
+                    // an assistant row that gets folded into a later
+                    // assistant turn).
+                    sourceDbIds = prev.sourceDbIds + msg.sourceDbIds,
+                    // [T-error-persist-android] The error sticker is written
+                    // to the LAST assistant row of the turn, so the later row
+                    // (`msg`) wins; fall back to `prev` if only it carried one.
+                    error = msg.error ?: prev.error,
+                )
+            } else {
+                merged.add(msg)
             }
-            merged
         }
+        return merged
     }
 
     private data class ToolResultData(val output: String, val success: Boolean)

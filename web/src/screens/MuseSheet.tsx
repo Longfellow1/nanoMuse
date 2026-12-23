@@ -16,17 +16,21 @@ import {
   Share2,
   ShieldCheck,
   ShieldOff,
+  Smartphone,
   Square,
   Webhook,
   X,
 } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../api";
 import { Avatar } from "../components/Avatar";
 import { AvatarShareSheet } from "../components/AvatarShareSheet";
 import { ApprovalCard, RiskBadge, grantSubject, scopeLabel, toolIcon } from "../components/Cards";
+import { noteStopped } from "../components/Feedback";
 import { LoadError } from "../components/LoadError";
 import { Sheet } from "../components/Sheet";
+import { SentinelReviewSettings } from "../components/SentinelReviewSettings";
+import { SentinelReviewRow } from "../components/SentinelReviewRow";
 import { intlLocale, localReason, useT } from "../i18n";
 import { useStore } from "../store";
 import type {
@@ -86,8 +90,10 @@ export function MuseSheet({ open, onClose }: { open: boolean; onClose: () => voi
   const stop = async () => {
     setStopping(true);
     try {
-      const r = await api.stopThread(state.status.thread || "main");
+      const thread = state.status.thread || "main";
+      const r = await api.stopThread(thread);
       if (!r.ok) toast(t("Nothing to stop"));
+      else noteStopped(thread); // the chat asks why, once, where its cards go
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -269,7 +275,7 @@ function ApprovalsView({ onDone }: { onDone: () => void }) {
             {titleOf(ev.thread)} · {timeShort(ev.ts)}
           </button>
           <div className="rounded-[22px] border border-border/70">
-            <ApprovalCard event={ev} onDecide={(approved, scope) => decide(ev.id, approved, scope).catch((e: Error) => toast(e.message))} />
+            <ApprovalCard event={ev} onDecide={(approved, scope, reason) => decide(ev.id, approved, scope, reason).catch((e: Error) => toast(e.message))} />
           </div>
         </div>
       ))}
@@ -286,16 +292,33 @@ function UpcomingView({ onSettings }: { onSettings: () => void }) {
   const name = state.profile?.name ?? "nanoMuse";
   const t = useT();
 
-  const load = () =>
-    api
+  // a finished goal and a neighbouring reminder bump the two versions together: a
+  // slower earlier answer must not land over a newer one's view
+  const loadGen = useRef(0);
+  const active = useRef(false);
+  const load = () => {
+    if (!active.current) return Promise.resolve();
+    const mine = ++loadGen.current;
+    return api
       .upcoming()
       .then((d) => {
+        if (loadGen.current !== mine) return;
         setData(d);
         setLoadError(null);
       })
-      .catch((e: Error) => (data === null ? setLoadError(e.message) : toast(e.message)));
+      .catch((e: Error) => {
+        if (loadGen.current !== mine) return;
+        if (data === null) setLoadError(e.message);
+        else toast(e.message);
+      });
+  };
   useEffect(() => {
+    active.current = true;
     void load();
+    return () => {
+      active.current = false;
+      loadGen.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.goalsVersion, state.remindersVersion, state.profile?.proactive, state.profile?.goal_interval_minutes]);
 
@@ -625,7 +648,7 @@ function ReminderForm({ onDone, onCancel }: { onDone: () => void; onCancel: () =
 }
 
 // ------------------------------------------------------------------ triggers
-const TRIGGER_ICON: Record<TriggerKind, typeof Mail> = { mail: Mail, event: CalendarClock, hook: Webhook };
+const TRIGGER_ICON: Record<TriggerKind, typeof Mail> = { mail: Mail, event: CalendarClock, hook: Webhook, device: Smartphone };
 
 /** The condition in words, for the list and the confirmation line of the form. */
 export function describeTrigger(tr: Pick<Trigger, "kind" | "match" | "lead_minutes">, t: (k: string, v?: Record<string, string | number>) => string): string {
@@ -634,6 +657,7 @@ export function describeTrigger(tr: Pick<Trigger, "kind" | "match" | "lead_minut
     const what = tr.match ? t("events matching “{match}”", { match: tr.match }) : t("any event");
     return t("{n} min before {what}", { n: tr.lead_minutes, what });
   }
+  if (tr.kind === "device") return tr.match ? t("device “{match}” coming online", { match: tr.match }) : t("any device coming online");
   return tr.match ? t("webhook “{match}”", { match: tr.match }) : t("webhook");
 }
 
@@ -770,7 +794,7 @@ function TriggersSection({ data, name, onChange }: { data: TriggersData; name: s
 function TriggerForm({ available, onDone, onCancel }: { available: Record<TriggerKind, boolean>; onDone: () => void; onCancel: () => void }) {
   const { toast } = useStore();
   const t = useT();
-  const firstKind = (["mail", "event", "hook"] as TriggerKind[]).find((k) => available[k]) ?? "hook";
+  const firstKind = (["mail", "event", "hook", "device"] as TriggerKind[]).find((k) => available[k]) ?? "hook";
   const [kind, setKind] = useState<TriggerKind>(firstKind);
   const [match, setMatch] = useState("");
   const [lead, setLead] = useState("30");
@@ -818,21 +842,30 @@ function TriggerForm({ available, onDone, onCancel }: { available: Record<Trigge
     ["mail", t("New mail")],
     ["event", t("Before an event")],
     ["hook", t("Webhook")],
+    ["device", t("Device online")],
   ];
+  const hint =
+    kind === "mail"
+      ? t("Words in the sender or subject (empty: any mail)")
+      : kind === "event"
+        ? t("Words in the title or place (empty: any event)")
+        : kind === "device"
+          ? t("Words in the device name or kind (empty: any device)")
+          : t("A name for this hook");
   return (
     <div className="mb-2 rounded-2xl border border-border p-3 space-y-2">
       <Segment options={kinds} value={kind} onChange={(v) => setKind(v as TriggerKind)} />
       {!available[kind] && (
         <div className="text-[12.5px] text-rose-600 dark:text-rose-300">
-          {kind === "mail" ? t("Connect a mailbox under Connections first.") : t("Add a calendar under Connections first.")}
+          {kind === "mail" ? t("Connect a mailbox under Connections first.") : kind === "event" ? t("Add a calendar under Connections first.") : t("Join the hub under Devices first.")}
         </div>
       )}
       <div className="flex gap-1.5">
         <input
           value={match}
           onChange={(e) => setMatch(e.target.value)}
-          placeholder={kind === "mail" ? t("Words in the sender or subject (empty: any mail)") : kind === "event" ? t("Words in the title or place (empty: any event)") : t("A name for this hook")}
-          aria-label={kind === "mail" ? t("Words in the sender or subject (empty: any mail)") : kind === "event" ? t("Words in the title or place (empty: any event)") : t("A name for this hook")}
+          placeholder={hint}
+          aria-label={hint}
           className={cx(field, "min-w-0 flex-1")}
         />
         {kind === "event" && (
@@ -920,8 +953,9 @@ function ActivityView({ open }: { open: boolean }) {
   const { state } = useStore();
   const t = useT();
   const name = state.profile?.name ?? "nanoMuse";
-  const entries = (data?.audit ?? []).filter((e) => e.event === "tool_call").reverse();
-  const gui = entries.filter((e) => e.channel === "gui").length;
+  const calls = (data?.audit ?? []).filter((e) => e.event === "tool_call");
+  const entries = (data?.audit ?? []).filter((e) => e.event === "tool_call" || e.event === "sentinel_review").reverse();
+  const gui = calls.filter((e) => e.channel === "gui").length;
   return (
     <div className="pb-2">
       <p className="text-[12.5px] text-muted mb-2">
@@ -931,8 +965,8 @@ function ActivityView({ open }: { open: boolean }) {
         <p className="text-[12.5px] text-muted mb-2">
           {t("On the phone's screen: {gui} of {total} steps ({pct}%). The screen is the last resort; a skill, a fetch or the browser comes first.", {
             gui: String(gui),
-            total: String(entries.length),
-            pct: String(Math.round((gui / entries.length) * 100)),
+            total: String(calls.length),
+            pct: String(Math.round((gui / calls.length) * 100)),
           })}
         </p>
       )}
@@ -947,7 +981,9 @@ function ActivityView({ open }: { open: boolean }) {
       )}
       <ul className="space-y-1.5">
         {entries.map((e, i) => (
-          <AuditRow key={`${e.ts}-${i}`} entry={e} />
+          e.event === "sentinel_review"
+            ? <SentinelReviewRow key={`${e.ts}-${i}`} entry={e} />
+            : <AuditRow key={`${e.ts}-${i}`} entry={e} />
         ))}
       </ul>
     </div>
@@ -956,7 +992,7 @@ function ActivityView({ open }: { open: boolean }) {
 
 // ------------------------------------------------------------------ permissions
 function PermissionsView({ open }: { open: boolean }) {
-  const { state, toast } = useStore();
+  const { state, toast, refreshSettings } = useStore();
   const t = useT();
   const [data, reload] = useActivity(open);
 
@@ -986,12 +1022,14 @@ function PermissionsView({ open }: { open: boolean }) {
     <div className="space-y-4 pb-2">
       <div className="rounded-2xl border border-border p-3.5">
         <div className="flex items-center gap-2 font-medium">
-          <ShieldCheck size={18} className="text-accent" /> {t("Sentinel mode:")} <span className="capitalize">{mode === "ask" ? t("balanced") : mode === "strict" ? t("cautious") : mode === "auto" ? t("hands-off") : mode}</span>
+          <ShieldCheck size={18} className="text-accent" /> {t("Sentinel mode:")} <span className="capitalize">{mode === "ask" ? t("balanced") : mode === "strict" ? t("cautious") : mode === "auto" ? t("hands-off") : mode === "unattended" || mode === "unattended_local" ? t("Unattended") : mode}</span>
         </div>
         <p className="mt-1 text-[12.5px] text-muted">
           {mode === "ask" && t("Safe and moderate actions run freely; anything sensitive (email, shell, purchases) waits for you.")}
           {mode === "strict" && t("Moderate and sensitive actions both wait for your approval.")}
-          {mode === "auto" && t("Everything is approved automatically except explicit deny rules. Use with care.")}
+          {mode === "auto" && t("Ordinary actions run automatically. Deny rules still apply; warnings and private data sent to unapproved destinations still need permission.")}
+          {mode === "unattended" && t("Select Unattended again to allow first-use actions.")}
+          {mode === "unattended_local" && t("Run tools and screen actions for tasks you start here without routine approval cards, even on first use. Essential hand-overs such as browser sign-in and missing details still ask you. Protected steps stop and explain why.")}
         </p>
         {data?.tainted && (
           <p className="mt-2 text-[12.5px] text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
@@ -999,6 +1037,15 @@ function PermissionsView({ open }: { open: boolean }) {
           </p>
         )}
       </div>
+      {state.settings?.sentinel.review && <SentinelReviewSettings
+        value={state.settings.sentinel.review}
+        chatModel={state.settings.llm.model}
+        onSave={async (review) => {
+          const saved = await api.updateSettings({ sentinel_review: review });
+          await refreshSettings();
+          return saved.sentinel.review!;
+        }}
+      />}
       <GrantList grants={data?.grants ?? []} onRevoke={revoke} />
       <PermissionList title={t("Always ask (from config)")} tools={state.settings?.sentinel.always_ask_tools ?? []} muted />
       {(data?.grants.length ?? 0) > 0 && (
@@ -1054,7 +1101,7 @@ function GrantList({ grants, onRevoke }: { grants: Grant[]; onRevoke: (g: Grant)
             </div>
             <ul className="space-y-1.5">
               {group.rows.map((g) => (
-                <li key={g.key} className="flex items-center gap-2.5 rounded-2xl bg-surface-2/60 px-3 py-2">
+                <li key={JSON.stringify([g.key, g.conversation_id ?? "", g.scope])} className="flex items-center gap-2.5 rounded-2xl bg-surface-2/60 px-3 py-2">
                   <span className="text-accent">{toolIcon(g.tool, 15)}</span>
                   <div className="min-w-0 flex-1">
                     <div className="text-[13.5px] font-medium truncate">{grantSubject(g.tool, g.target)}</div>

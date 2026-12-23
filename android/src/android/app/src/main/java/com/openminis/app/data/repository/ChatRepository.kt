@@ -115,8 +115,12 @@ class ChatRepository(internal val dao: ChatDao) {
     }
 
     suspend fun deleteSession(id: String) {
+        // nanoMuse: deleted history must not reappear as a later Hands run note.
+        io.github.nanomuse.hands.HandsRunMemory.shared.clear(id)
         dao.deleteMessages(id)
         dao.deleteSession(id)
+        // nanoMuse: local access metadata must not outlive a deleted conversation.
+        io.github.nanomuse.guard.SessionAccess.deleted(id)
         io.github.nanomuse.guard.Grants.clearSession(id) // nanoMuse
         io.github.nanomuse.sync.ConversationSync.changed() // nanoMuse: a tombstone goes to the other devices
     }
@@ -260,6 +264,17 @@ class ChatRepository(internal val dao: ChatDao) {
      * are prevented by the cap in [appendMessage].
      */
     suspend fun loadMessages(sessionId: String): List<MessageEntity> {
+        // nanoMuse: callers needing a full raw list share the same bounded reader.
+        val out = ArrayList<MessageEntity>()
+        visitMessagePages(sessionId) { out.addAll(it) }
+        return out
+    }
+
+    // nanoMuse: restore can convert each bounded page without retaining the entire raw transcript.
+    suspend fun visitMessagePages(
+        sessionId: String,
+        consume: suspend (List<MessageEntity>) -> Unit,
+    ) {
         // T-android-crash-safe-mode-v2: defensive guard. ChatViewModel.loadSession
         // is already gated upstream, but loadMessages has other call sites
         // (compaction, fork, regenerate-title, debug menu) that could fire
@@ -271,11 +286,10 @@ class ChatRepository(internal val dao: ChatDao) {
                 "ChatRepository",
                 "loadMessages: safe-mode active, skipping (sessionId=$sessionId)",
             )
-            return emptyList()
+            return
         }
         val total = dao.messageCountForSession(sessionId)
-        if (total == 0) return emptyList()
-        val out = ArrayList<MessageEntity>(total)
+        if (total == 0) return
         var offset = 0
         while (offset < total) {
             val limit = LOAD_PAGE_SIZE
@@ -296,10 +310,9 @@ class ChatRepository(internal val dao: ChatDao) {
                 }
             }
             if (page.isEmpty()) break
-            out.addAll(page)
+            consume(page)
             offset += limit
         }
-        return out
     }
 
     private suspend fun loadPageRowByRow(
@@ -322,6 +335,8 @@ class ChatRepository(internal val dao: ChatDao) {
     }
 
     suspend fun deleteMessagesAfter(sessionId: String, keepCount: Int) {
+        // nanoMuse: edited or regenerated history invalidates prior screen-task context.
+        io.github.nanomuse.hands.HandsRunMemory.shared.clear(sessionId)
         dao.deleteMessagesAfter(sessionId, keepCount)
         io.github.nanomuse.sync.ConversationSync.changed() // nanoMuse: an edit or regenerate — the cut rows become tombstones
     }
@@ -367,7 +382,6 @@ class ChatRepository(internal val dao: ChatDao) {
         reasoningContent: String? = null,
         modelSnapshot: ModelAttributionSnapshot? = null,
     ): MessageEntity {
-        val sortOrder = dao.nextSortOrder(sessionId)
         val now = System.currentTimeMillis()
         // Cap the body so a runaway tool_result (e.g. a 13 MB browser_use
         // dump — Issue #17) cannot land an oversize blob into a Room row
@@ -387,14 +401,13 @@ class ChatRepository(internal val dao: ChatDao) {
             partsJson = capped,
             createdAt = now,
             tokenUsage = tokenUsage,
-            sortOrder = sortOrder,
+            sortOrder = 0, // nanoMuse: appendWithPreview assigns the next position inside the transaction
             reasoningContent = reasoningContent,
             modelId = modelSnapshot?.modelId,
             modelDisplayName = modelSnapshot?.displayName,
             providerType = modelSnapshot?.providerTypeRaw,
             providerInstanceId = modelSnapshot?.providerInstanceId,
         )
-        dao.insertMessage(message)
         // [T-android-preview-flicker-toolresult] Only overwrite the preview
         // when this row actually yields one. A tool-result row is
         // `[{"type":"toolResult",…}]`, a shape extractTextPreview does not
@@ -407,15 +420,10 @@ class ChatRepository(internal val dao: ChatDao) {
         //
         // The row's own timestamp is still worth recording: it is what keeps
         // the session sorted as recently-active while a long tool chain runs.
-        val preview = extractTextPreview(capped)
-        if (preview != null) {
-            dao.updateLastMessage(sessionId, preview, now)
-        } else {
-            dao.touchSession(sessionId, now)
-        }
+        val stored = dao.appendWithPreview(message, extractTextPreview(capped)) // nanoMuse: one commit for row and session metadata
         // nanoMuse: a moment after the turn's last row, the chat reaches the account's other devices
         io.github.nanomuse.sync.ConversationSync.changed()
-        return message
+        return stored
     }
 
     /**

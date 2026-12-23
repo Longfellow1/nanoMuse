@@ -4,7 +4,9 @@ import android.content.Context
 import com.openminis.app.MinisApp
 import com.openminis.app.data.model.ModelEntry
 import com.openminis.app.data.model.ModelGroup
+import com.openminis.app.data.model.ProviderCredential
 import com.openminis.app.data.model.ProviderInstance
+import com.openminis.app.data.model.ProviderType
 import com.openminis.app.data.model.hasImageInput
 import com.openminis.app.data.repository.ProviderRepository
 import io.github.nanomuse.avatar.ImageGen
@@ -185,11 +187,17 @@ object ModelSlots {
         return repo.config.value.instances.filter { it.isEnabled && it.id != cloudId && repo.hasAnyCredential(it) }
     }
 
+    private fun isCodexOAuthChatModel(inst: ProviderInstance, modelId: String): Boolean =
+        inst.providerType == ProviderType.openAI &&
+            inst.credentialType == ProviderCredential.oauth &&
+            !modelId.startsWith("gpt-image-", ignoreCase = true)
+
     /** Models of [inst] that answer in text: the chat lane. For the relay, its menu's chat lane. */
     fun chatEntriesOf(context: Context, inst: ProviderInstance): List<ModelEntry> {
         val cfg = repo(context)?.config?.value ?: return emptyList()
         val all = cfg.modelEntries.filter {
-            it.providerInstanceId == inst.id && !it.isHidden && it.model.isTextOutput &&
+            it.providerInstanceId == inst.id && !it.isHidden &&
+                (it.model.isTextOutput || isCodexOAuthChatModel(inst, it.model.id)) &&
                 !ImageGen.looksLikeImageModel(it.model.id) && !VideoGen.looksLikeVideoModel(it.model.id)
         }
         if (!isCloud(context, inst)) return all
@@ -202,7 +210,10 @@ object ModelSlots {
     fun handsEntriesOf(context: Context, inst: ProviderInstance): List<ModelEntry> {
         if (!Hands.sees(context, inst)) return emptyList()
         val cfg = repo(context)?.config?.value ?: return emptyList()
-        val all = cfg.modelEntries.filter { it.providerInstanceId == inst.id && !it.isHidden && it.model.hasImageInput && it.model.isTextOutput }
+        val all = cfg.modelEntries.filter {
+            it.providerInstanceId == inst.id && !it.isHidden &&
+                it.model.hasImageInput && (it.model.isTextOutput || isCodexOAuthChatModel(inst, it.model.id))
+        }
         if (!isCloud(context, inst)) return all
         val lane = NanoMuseCloud.guiLaneIds(context)
         return if (lane.isEmpty()) all.filter { !NanoMuseCloud.isCatalogModel(context, it.model.id) }
@@ -228,6 +239,8 @@ object ModelSlots {
         val out = mutableListOf<Group>()
         // the relay's recommended model first and marked; a provider of the person's own lists
         // its models as they are, the mark is nanoMuse Cloud's word alone
+        // A signed-in account is not itself a media capability: only a model of that kind
+        // in the relay's menu may create a Cloud group.
         cloud?.let { options(context, slot, it, cloud = true) }?.takeIf { it.isNotEmpty() }
             ?.let { out += Group(cloud, true, ordered(it)) }
         for (inst in own) {
@@ -263,10 +276,9 @@ object ModelSlots {
             if (inst !in MediaModels.eligibleVideoInstances(context)) emptyList()
             else {
                 val rec = MediaModels.defaultVideoModel(context, inst)
-                val ids = MediaModels.availableVideoModels(context, inst)
-                    ?: repo(context)?.config?.value?.modelEntries
-                        ?.filter { it.providerInstanceId == inst.id && !it.isHidden && VideoGen.looksLikeVideoModel(it.model.id) }
-                        ?.map { it.model.id }.orEmpty().ifEmpty { listOf(rec) }
+                // what the key answered for plus the person's own video entries; the default
+                // alone until a first check has run and nothing is listed (#508)
+                val ids = MediaModels.videoChoices(context, inst).ifEmpty { listOf(rec) }
                 ids.map { Option(inst, it, recommended = it.equals(rec, ignoreCase = true)) }
             }
         }
@@ -428,7 +440,7 @@ object ModelSlots {
                         ?.let { Option(inst, it) }
                 }
                 Slot.VIDEO -> if (inst !in MediaModels.eligibleVideoInstances(context)) null else {
-                    SlotOrder.defaultModel(MediaModels.defaultVideoModel(context, inst), MediaModels.availableVideoModels(context, inst).orEmpty())
+                    SlotOrder.defaultModel(MediaModels.defaultVideoModel(context, inst), MediaModels.videoChoices(context, inst))
                         ?.let { Option(inst, it) }
                 }
             } ?: continue
