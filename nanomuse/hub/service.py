@@ -1123,7 +1123,7 @@ class HubService:
                     break
         if stopped:
             raise _RunStopped
-        return final or self.svc.ui.last_assistant_text.get(thread.id, "")
+        return final
 
     async def _forward_event(
         self, call: IncomingCall | LiveTurn, ev: dict[str, Any], *, fresh: bool = True
