@@ -17,7 +17,11 @@ import builtins  # ``list`` is a method name below; the class body needs the typ
 import json
 import re
 import sqlite3
+import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -28,6 +32,33 @@ if TYPE_CHECKING:
 
 GOAL_STATUSES = ("active", "paused", "done", "cancelled")
 STEP_STATUSES = ("pending", "in_progress", "done", "blocked", "skipped")
+STATUS_ACTORS = ("assistant", "human", "external", "unknown")
+_active_goal_run_id: ContextVar[str] = ContextVar("nanomuse_goal_run_id", default="")
+
+
+@contextmanager
+def goal_run_context(run_id: str) -> Iterator[None]:
+    """Bind the host-trusted agent run ID for every goal status change in this context."""
+    token = _active_goal_run_id.set((run_id or "").strip())
+    try:
+        yield
+    finally:
+        _active_goal_run_id.reset(token)
+
+
+def current_goal_run_id() -> str:
+    return _active_goal_run_id.get()
+
+
+def _normalize_attribution(actor: str, run_id: str) -> tuple[str, str]:
+    if actor not in STATUS_ACTORS:
+        raise ValueError(f"status actor must be one of {STATUS_ACTORS}")
+    run_id = (run_id or "").strip()
+    if actor == "assistant" and not run_id:
+        raise ValueError("assistant status transition requires a non-empty run_id")
+    return actor, run_id
+
+
 # Muse's life areas. "" means uncategorised.
 CATEGORIES = (
     "health",
@@ -139,6 +170,11 @@ class Goal:
     next_check_in: str = ""
     # a plan change the agent suggested and the user has not answered yet
     proposal: dict | None = None
+    # host-trusted attribution of the last goal status transition
+    status_actor: str = "unknown"
+    status_run_id: str = ""
+    status_changed_at: str = ""
+    status_seq: int = 0
 
     @property
     def next_step(self) -> Step | None:
@@ -191,8 +227,10 @@ class Goal:
 class GoalStore:
     def __init__(self, path: Path | str):
         self.path = str(path)
-        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self.path, timeout=5.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout = 5000")
         self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS goals (
@@ -229,13 +267,32 @@ class GoalStore:
             ("check_in", "TEXT NOT NULL DEFAULT ''"),
             ("next_check_in", "TEXT NOT NULL DEFAULT ''"),
             ("proposal", "TEXT NOT NULL DEFAULT ''"),
+            ("status_actor", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("status_run_id", "TEXT NOT NULL DEFAULT ''"),
+            ("status_changed_at", "TEXT NOT NULL DEFAULT ''"),
+            ("status_seq", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if column not in have:
                 self._conn.execute(f"ALTER TABLE goals ADD COLUMN {column} {decl}")
         self._conn.commit()
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                if getattr(self._conn, "in_transaction", False):
+                    self._conn.rollback()
+                raise
+            else:
+                if getattr(self._conn, "in_transaction", False):
+                    self._conn.commit()
 
     # ------------------------------------------------------------------ goals
     def create(
@@ -256,71 +313,77 @@ class GoalStore:
         gid = "g_" + uuid.uuid4().hex[:6]
         now = _now()
         nxt = next_check_in(check_in) if check_in else None
-        self._conn.execute(
-            "INSERT INTO goals (id,title,description,status,notes,created_at,updated_at,"
-            "category,due,check_in,next_check_in,proposal) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                gid,
-                title,
-                description.strip(),
-                "active",
-                "",
-                now,
-                now,
-                category,
-                due,
-                check_in,
-                nxt.astimezone(UTC).isoformat(timespec="seconds") if nxt else "",
-                "",
-            ),
-        )
-        for i, step in enumerate(steps or [], start=1):
+        with self._lock:
             self._conn.execute(
-                "INSERT INTO steps (id,goal_id,idx,title,status,note,updated_at) VALUES (?,?,?,?,?,?,?)",
-                ("s_" + uuid.uuid4().hex[:6], gid, i, step.strip(), "pending", "", now),
+                "INSERT INTO goals (id,title,description,status,notes,created_at,updated_at,"
+                "category,due,check_in,next_check_in,proposal) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    gid,
+                    title,
+                    description.strip(),
+                    "active",
+                    "",
+                    now,
+                    now,
+                    category,
+                    due,
+                    check_in,
+                    nxt.astimezone(UTC).isoformat(timespec="seconds") if nxt else "",
+                    "",
+                ),
             )
-        self._conn.commit()
-        return self.get(gid)  # type: ignore[return-value]
+            for i, step in enumerate(steps or [], start=1):
+                self._conn.execute(
+                    "INSERT INTO steps (id,goal_id,idx,title,status,note,updated_at) VALUES (?,?,?,?,?,?,?)",
+                    ("s_" + uuid.uuid4().hex[:6], gid, i, step.strip(), "pending", "", now),
+                )
+            self._conn.commit()
+            return self.get(gid)  # type: ignore[return-value]
 
     def get(self, goal_id: str) -> Goal | None:
-        row = self._conn.execute("SELECT * FROM goals WHERE id = ?", (goal_id,)).fetchone()
-        if not row:
-            return None
-        steps = [
-            Step(
-                id=r["id"],
-                goal_id=r["goal_id"],
-                idx=r["idx"],
-                title=r["title"],
-                status=r["status"],
-                note=r["note"],
-                updated_at=r["updated_at"],
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM goals WHERE id = ?", (goal_id,)).fetchone()
+            if not row:
+                return None
+            steps = [
+                Step(
+                    id=r["id"],
+                    goal_id=r["goal_id"],
+                    idx=r["idx"],
+                    title=r["title"],
+                    status=r["status"],
+                    note=r["note"],
+                    updated_at=r["updated_at"],
+                )
+                for r in self._conn.execute(
+                    "SELECT * FROM steps WHERE goal_id = ? ORDER BY idx", (goal_id,)
+                ).fetchall()
+            ]
+            proposal = None
+            if row["proposal"]:
+                try:
+                    proposal = json.loads(row["proposal"])
+                except ValueError:
+                    proposal = None
+            return Goal(
+                id=row["id"],
+                title=row["title"],
+                description=row["description"],
+                status=row["status"],
+                notes=row["notes"],
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+                steps=steps,
+                category=row["category"],
+                due=row["due"],
+                check_in=row["check_in"],
+                next_check_in=row["next_check_in"],
+                proposal=proposal,
+                status_actor=row["status_actor"],
+                status_run_id=row["status_run_id"],
+                status_changed_at=row["status_changed_at"],
+                status_seq=row["status_seq"],
             )
-            for r in self._conn.execute(
-                "SELECT * FROM steps WHERE goal_id = ? ORDER BY idx", (goal_id,)
-            ).fetchall()
-        ]
-        proposal = None
-        if row["proposal"]:
-            try:
-                proposal = json.loads(row["proposal"])
-            except ValueError:
-                proposal = None
-        return Goal(
-            id=row["id"],
-            title=row["title"],
-            description=row["description"],
-            status=row["status"],
-            notes=row["notes"],
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-            steps=steps,
-            category=row["category"],
-            due=row["due"],
-            check_in=row["check_in"],
-            next_check_in=row["next_check_in"],
-            proposal=proposal,
-        )
 
     def list(self, status: str | None = None, category: str | None = None) -> list[Goal]:
         where, params = [], []
@@ -331,8 +394,9 @@ class GoalStore:
             where.append("category = ?")
             params.append(category)
         sql = "SELECT id FROM goals" + (" WHERE " + " AND ".join(where) if where else "")
-        rows = self._conn.execute(sql + " ORDER BY created_at", params).fetchall()
-        return [g for g in (self.get(r["id"]) for r in rows) if g]
+        with self._lock:
+            rows = self._conn.execute(sql + " ORDER BY created_at", params).fetchall()
+            return [g for g in (self.get(r["id"]) for r in rows) if g]
 
     def update(
         self,
@@ -367,36 +431,50 @@ class GoalStore:
             return goal
         fields["updated_at"] = _now()
         sets = ", ".join(f"{k} = ?" for k in fields)
-        self._conn.execute(f"UPDATE goals SET {sets} WHERE id = ?", (*fields.values(), goal_id))
-        self._conn.commit()
-        return self.get(goal_id)
+        with self._lock:
+            self._conn.execute(f"UPDATE goals SET {sets} WHERE id = ?", (*fields.values(), goal_id))
+            self._conn.commit()
+            return self.get(goal_id)
 
-    def set_status(self, goal_id: str, status: str) -> Goal | None:
+    def set_status(
+        self, goal_id: str, status: str, *, actor: str = "unknown", run_id: str = ""
+    ) -> Goal | None:
         if status not in GOAL_STATUSES:
             raise ValueError(f"status must be one of {GOAL_STATUSES}")
-        self._conn.execute(
-            "UPDATE goals SET status = ?, updated_at = ? WHERE id = ?", (status, _now(), goal_id)
-        )
-        self._conn.commit()
+        actor, run_id = _normalize_attribution(actor, run_id)
+        with self._write_tx():
+            row = self._conn.execute("SELECT status FROM goals WHERE id = ?", (goal_id,)).fetchone()
+            if row is None:
+                return None
+            if row["status"] != status:
+                now = _now()
+                self._conn.execute(
+                    "UPDATE goals SET status = ?, status_actor = ?, status_run_id = ?, "
+                    "status_changed_at = ?, status_seq = status_seq + 1, updated_at = ? WHERE id = ?",
+                    (status, actor, run_id, now, now, goal_id),
+                )
         return self.get(goal_id)
 
     def append_note(self, goal_id: str, note: str) -> Goal | None:
-        goal = self.get(goal_id)
-        if not goal:
-            return None
-        notes = (goal.notes + "\n" if goal.notes else "") + f"[{_now()}] {note.strip()}"
-        self._conn.execute(
-            "UPDATE goals SET notes = ?, updated_at = ? WHERE id = ?", (notes, _now(), goal_id)
-        )
-        self._conn.commit()
-        return self.get(goal_id)
+        with self._lock:
+            goal = self.get(goal_id)
+            if not goal:
+                return None
+            notes = (goal.notes + "\n" if goal.notes else "") + f"[{_now()}] {note.strip()}"
+            self._conn.execute(
+                "UPDATE goals SET notes = ?, updated_at = ? WHERE id = ?",
+                (notes, _now(), goal_id),
+            )
+            self._conn.commit()
+            return self.get(goal_id)
 
     def delete(self, goal_id: str) -> bool:
-        cur = self._conn.execute("DELETE FROM goals WHERE id = ?", (goal_id,))
-        self._conn.execute("DELETE FROM steps WHERE goal_id = ?", (goal_id,))
-        self._conn.execute("DELETE FROM goal_contracts WHERE goal_id = ?", (goal_id,))
-        self._conn.commit()
-        return cur.rowcount > 0
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM goals WHERE id = ?", (goal_id,))
+            self._conn.execute("DELETE FROM steps WHERE goal_id = ?", (goal_id,))
+            self._conn.execute("DELETE FROM goal_contracts WHERE goal_id = ?", (goal_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
 
     # ------------------------------------------------------------------ contracts (host-only)
     def get_contract(self, goal_id: str) -> Contract | None:
@@ -404,14 +482,15 @@ class GoalStore:
         from nanomuse.goals.contracts import deserialize_contract
         from nanomuse.logger import logger
 
-        if getattr(self._conn, "in_transaction", False):
-            raise sqlite3.OperationalError(
-                "cannot read contract state during uncommitted transaction"
-            )
-        row = self._conn.execute(
-            "SELECT revision, contract_json FROM goal_contracts WHERE goal_id = ?",
-            (goal_id,),
-        ).fetchone()
+        with self._lock:
+            if getattr(self._conn, "in_transaction", False):
+                raise sqlite3.OperationalError(
+                    "cannot read contract state during uncommitted transaction"
+                )
+            row = self._conn.execute(
+                "SELECT revision, contract_json FROM goal_contracts WHERE goal_id = ?",
+                (goal_id,),
+            ).fetchone()
         if row is None or not row["contract_json"]:
             return None
         try:
@@ -432,14 +511,15 @@ class GoalStore:
 
     def get_highest_contract_revision(self, goal_id: str) -> int:
         """Return the highest committed contract revision for ``goal_id``, including cleared ones."""
-        if getattr(self._conn, "in_transaction", False):
-            raise sqlite3.OperationalError(
-                "cannot read contract revision during uncommitted transaction"
-            )
-        row = self._conn.execute(
-            "SELECT revision FROM goal_contracts WHERE goal_id = ?",
-            (goal_id,),
-        ).fetchone()
+        with self._lock:
+            if getattr(self._conn, "in_transaction", False):
+                raise sqlite3.OperationalError(
+                    "cannot read contract revision during uncommitted transaction"
+                )
+            row = self._conn.execute(
+                "SELECT revision FROM goal_contracts WHERE goal_id = ?",
+                (goal_id,),
+            ).fetchone()
         if row is None:
             return 0
         try:
@@ -463,66 +543,69 @@ class GoalStore:
         if contract.goal_id != goal_id:
             raise ValueError(f"contract goal_id {contract.goal_id!r} != {goal_id!r}")
         raw_json = serialize_contract(contract)
-        self._begin_contract_tx()
-        try:
-            goal_row = self._conn.execute(
-                "SELECT 1 FROM goals WHERE id = ?",
-                (goal_id,),
-            ).fetchone()
-            if goal_row is None:
-                raise ValueError(f"no goal {goal_id}")
-            cur = self._conn.execute(
-                """
-                INSERT INTO goal_contracts (goal_id, revision, contract_json, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(goal_id) DO UPDATE SET
-                    revision = excluded.revision,
-                    contract_json = excluded.contract_json,
-                    updated_at = excluded.updated_at
-                WHERE excluded.revision > goal_contracts.revision
-                """,
-                (goal_id, contract.revision, raw_json, _now()),
-            )
-            if cur.rowcount == 0:
-                existing = self._conn.execute(
-                    "SELECT revision FROM goal_contracts WHERE goal_id = ?",
+        with self._lock:
+            self._begin_contract_tx()
+            try:
+                goal_row = self._conn.execute(
+                    "SELECT 1 FROM goals WHERE id = ?",
                     (goal_id,),
                 ).fetchone()
-                prev_rev = existing["revision"] if existing is not None else "?"
-                raise ValueError(
-                    f"contract revision {contract.revision} must be > existing revision {prev_rev}"
+                if goal_row is None:
+                    raise ValueError(f"no goal {goal_id}")
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO goal_contracts (goal_id, revision, contract_json, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(goal_id) DO UPDATE SET
+                        revision = excluded.revision,
+                        contract_json = excluded.contract_json,
+                        updated_at = excluded.updated_at
+                    WHERE excluded.revision > goal_contracts.revision
+                    """,
+                    (goal_id, contract.revision, raw_json, _now()),
                 )
-            self._conn.commit()
-        except Exception:
-            self._rollback_quietly()
-            raise
+                if cur.rowcount == 0:
+                    existing = self._conn.execute(
+                        "SELECT revision FROM goal_contracts WHERE goal_id = ?",
+                        (goal_id,),
+                    ).fetchone()
+                    prev_rev = existing["revision"] if existing is not None else "?"
+                    raise ValueError(
+                        f"contract revision {contract.revision} must be > existing revision {prev_rev}"
+                    )
+                self._conn.commit()
+            except Exception:
+                self._rollback_quietly()
+                raise
         return contract
 
     def delete_contract(self, goal_id: str) -> bool:
         """Clear the active contract for ``goal_id`` while retaining high-water revision."""
-        self._begin_contract_tx()
-        try:
-            cur = self._conn.execute(
-                "UPDATE goal_contracts SET contract_json = '', updated_at = ? "
-                "WHERE goal_id = ? AND contract_json != ''",
-                (_now(), goal_id),
-            )
-            self._conn.commit()
-            return cur.rowcount > 0
-        except Exception:
-            self._rollback_quietly()
-            raise
+        with self._lock:
+            self._begin_contract_tx()
+            try:
+                cur = self._conn.execute(
+                    "UPDATE goal_contracts SET contract_json = '', updated_at = ? "
+                    "WHERE goal_id = ? AND contract_json != ''",
+                    (_now(), goal_id),
+                )
+                self._conn.commit()
+                return cur.rowcount > 0
+            except Exception:
+                self._rollback_quietly()
+                raise
 
     # ------------------------------------------------------------------ check-ins
     def due_check_ins(self, now: datetime | None = None) -> builtins.list[Goal]:
         """Active goals whose reminder time has come."""
         now_iso = (now or datetime.now(UTC)).astimezone(UTC).isoformat(timespec="seconds")
-        rows = self._conn.execute(
-            "SELECT id FROM goals WHERE status = 'active' AND next_check_in != '' "
-            "AND next_check_in <= ? ORDER BY next_check_in",
-            (now_iso,),
-        ).fetchall()
-        return [g for g in (self.get(r["id"]) for r in rows) if g]
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id FROM goals WHERE status = 'active' AND next_check_in != '' "
+                "AND next_check_in <= ? ORDER BY next_check_in",
+                (now_iso,),
+            ).fetchall()
+            return [g for g in (self.get(r["id"]) for r in rows) if g]
 
     def mark_checked_in(
         self,
@@ -534,116 +617,159 @@ class GoalStore:
         """Move the reminder to the occurrence after the one that was due (or, for a check-in
         sent early by hand, after the one that is scheduled). When ``occurrence`` is given,
         recovery can repeat the source acknowledgement without advancing the cadence twice."""
-        goal = self.get(goal_id)
-        if not goal:
-            return None
-        if occurrence and goal.next_check_in != occurrence:
-            return goal
-        after = (now or datetime.now(UTC)).astimezone()
-        if goal.next_check_in:
-            scheduled = datetime.fromisoformat(goal.next_check_in).astimezone()
-            after = max(after, scheduled)
-        nxt = next_check_in(goal.check_in, after=after) if goal.check_in else None
-        self._conn.execute(
-            "UPDATE goals SET next_check_in = ? WHERE id = ?",
-            (nxt.astimezone(UTC).isoformat(timespec="seconds") if nxt else "", goal_id),
-        )
-        self._conn.commit()
-        return self.get(goal_id)
+        with self._lock:
+            goal = self.get(goal_id)
+            if not goal:
+                return None
+            if occurrence and goal.next_check_in != occurrence:
+                return goal
+            after = (now or datetime.now(UTC)).astimezone()
+            if goal.next_check_in:
+                scheduled = datetime.fromisoformat(goal.next_check_in).astimezone()
+                after = max(after, scheduled)
+            nxt = next_check_in(goal.check_in, after=after) if goal.check_in else None
+            self._conn.execute(
+                "UPDATE goals SET next_check_in = ? WHERE id = ?",
+                (nxt.astimezone(UTC).isoformat(timespec="seconds") if nxt else "", goal_id),
+            )
+            self._conn.commit()
+            return self.get(goal_id)
 
     # ------------------------------------------------------------------ proposals
     def propose(self, goal_id: str, reason: str, steps: builtins.list[str]) -> Goal | None:
         """Suggest a revised plan: the remaining steps to replace the current pending ones."""
-        goal = self.get(goal_id)
-        if not goal:
-            return None
-        steps = [s.strip() for s in steps if s and s.strip()]
-        if not reason.strip() or not steps:
-            raise ValueError("a proposal needs a reason and at least one step")
-        proposal = {"reason": reason.strip()[:500], "steps": steps[:20], "created_at": _now()}
-        self._conn.execute(
-            "UPDATE goals SET proposal = ?, updated_at = ? WHERE id = ?",
-            (json.dumps(proposal, ensure_ascii=False), _now(), goal_id),
-        )
-        self._conn.commit()
-        return self.get(goal_id)
-
-    def accept_proposal(self, goal_id: str) -> Goal | None:
-        """Keep the finished steps, replace everything still open with the proposed ones."""
-        goal = self.get(goal_id)
-        if not goal or not goal.proposal:
-            return goal
-        keep = [s for s in goal.steps if s.status in ("done", "skipped")]
-        self._conn.execute(
-            "DELETE FROM steps WHERE goal_id = ? AND status NOT IN ('done', 'skipped')",
-            (goal_id,),
-        )
-        now = _now()
-        idx = max((s.idx for s in keep), default=0)
-        for title in goal.proposal.get("steps") or []:
-            idx += 1
+        with self._lock:
+            goal = self.get(goal_id)
+            if not goal:
+                return None
+            steps = [s.strip() for s in steps if s and s.strip()]
+            if not reason.strip() or not steps:
+                raise ValueError("a proposal needs a reason and at least one step")
+            proposal = {"reason": reason.strip()[:500], "steps": steps[:20], "created_at": _now()}
             self._conn.execute(
-                "INSERT INTO steps (id,goal_id,idx,title,status,note,updated_at) VALUES (?,?,?,?,?,?,?)",
-                ("s_" + uuid.uuid4().hex[:6], goal_id, idx, title, "pending", "", now),
+                "UPDATE goals SET proposal = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(proposal, ensure_ascii=False), _now(), goal_id),
             )
-        self._conn.execute(
-            "UPDATE goals SET proposal = '', status = 'active', updated_at = ? WHERE id = ?",
-            (now, goal_id),
-        )
-        self._conn.commit()
+            self._conn.commit()
+            return self.get(goal_id)
+
+    def accept_proposal(
+        self, goal_id: str, *, actor: str = "unknown", run_id: str = ""
+    ) -> Goal | None:
+        """Keep the finished steps, replace everything still open with the proposed ones."""
+        actor, run_id = _normalize_attribution(actor, run_id)
+        with self._write_tx():
+            goal = self.get(goal_id)
+            if not goal or not goal.proposal:
+                return goal
+            keep = [s for s in goal.steps if s.status in ("done", "skipped")]
+            self._conn.execute(
+                "DELETE FROM steps WHERE goal_id = ? AND status NOT IN ('done', 'skipped')",
+                (goal_id,),
+            )
+            now = _now()
+            idx = max((s.idx for s in keep), default=0)
+            for title in goal.proposal.get("steps") or []:
+                idx += 1
+                self._conn.execute(
+                    "INSERT INTO steps (id,goal_id,idx,title,status,note,updated_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    ("s_" + uuid.uuid4().hex[:6], goal_id, idx, title, "pending", "", now),
+                )
+            if goal.status != "active":
+                self._conn.execute(
+                    "UPDATE goals SET proposal = '', status = 'active', status_actor = ?, "
+                    "status_run_id = ?, status_changed_at = ?, status_seq = status_seq + 1, "
+                    "updated_at = ? WHERE id = ?",
+                    (actor, run_id, now, now, goal_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE goals SET proposal = '', updated_at = ? WHERE id = ?",
+                    (now, goal_id),
+                )
         return self.append_note(goal_id, f"plan adjusted: {goal.proposal.get('reason', '')}")
 
     def dismiss_proposal(self, goal_id: str) -> Goal | None:
-        goal = self.get(goal_id)
-        if not goal or not goal.proposal:
-            return goal
-        self._conn.execute(
-            "UPDATE goals SET proposal = '', updated_at = ? WHERE id = ?", (_now(), goal_id)
-        )
-        self._conn.commit()
+        with self._lock:
+            goal = self.get(goal_id)
+            if not goal or not goal.proposal:
+                return goal
+            self._conn.execute(
+                "UPDATE goals SET proposal = '', updated_at = ? WHERE id = ?", (_now(), goal_id)
+            )
+            self._conn.commit()
         return self.append_note(
             goal_id, f"the user kept the plan (declined: {goal.proposal.get('reason', '')})"
         )
 
     # ------------------------------------------------------------------ steps
     def add_step(self, goal_id: str, title: str) -> Goal | None:
-        goal = self.get(goal_id)
-        if not goal:
-            return None
-        idx = (max((s.idx for s in goal.steps), default=0)) + 1
-        self._conn.execute(
-            "INSERT INTO steps (id,goal_id,idx,title,status,note,updated_at) VALUES (?,?,?,?,?,?,?)",
-            ("s_" + uuid.uuid4().hex[:6], goal_id, idx, title.strip(), "pending", "", _now()),
-        )
-        self._conn.commit()
-        return self.get(goal_id)
+        with self._lock:
+            goal = self.get(goal_id)
+            if not goal:
+                return None
+            idx = (max((s.idx for s in goal.steps), default=0)) + 1
+            self._conn.execute(
+                "INSERT INTO steps (id,goal_id,idx,title,status,note,updated_at) VALUES (?,?,?,?,?,?,?)",
+                ("s_" + uuid.uuid4().hex[:6], goal_id, idx, title.strip(), "pending", "", _now()),
+            )
+            self._conn.commit()
+            return self.get(goal_id)
 
     def update_step(
-        self, goal_id: str, step_index: int, status: str | None = None, note: str | None = None
+        self,
+        goal_id: str,
+        step_index: int,
+        status: str | None = None,
+        note: str | None = None,
+        *,
+        actor: str = "unknown",
+        run_id: str = "",
     ) -> Goal | None:
         if status is not None and status not in STEP_STATUSES:
             raise ValueError(f"step status must be one of {STEP_STATUSES}")
-        goal = self.get(goal_id)
-        if not goal:
-            return None
-        step = next((s for s in goal.steps if s.idx == step_index), None)
-        if step is None:
-            raise ValueError(f"goal {goal_id} has no step {step_index}")
-        self._conn.execute(
-            "UPDATE steps SET status = ?, note = ?, updated_at = ? WHERE id = ?",
-            (status or step.status, note if note is not None else step.note, _now(), step.id),
-        )
-        self._conn.execute("UPDATE goals SET updated_at = ? WHERE id = ?", (_now(), goal_id))
-        self._conn.commit()
-        updated = self.get(goal_id)
-        # Auto-complete the goal when every step is done/skipped.
-        if (
-            updated
-            and updated.steps
-            and all(s.status in ("done", "skipped") for s in updated.steps)
-        ):
-            updated = self.set_status(goal_id, "done")
-        return updated
+        actor, run_id = _normalize_attribution(actor, run_id)
+        with self._write_tx():
+            goal_row = self._conn.execute(
+                "SELECT status FROM goals WHERE id = ?", (goal_id,)
+            ).fetchone()
+            if goal_row is None:
+                return None
+            step = self._conn.execute(
+                "SELECT id, status, note FROM steps WHERE goal_id = ? AND idx = ?",
+                (goal_id, step_index),
+            ).fetchone()
+            if step is None:
+                raise ValueError(f"goal {goal_id} has no step {step_index}")
+            now = _now()
+            self._conn.execute(
+                "UPDATE steps SET status = ?, note = ?, updated_at = ? WHERE id = ?",
+                (
+                    status or step["status"],
+                    note if note is not None else step["note"],
+                    now,
+                    step["id"],
+                ),
+            )
+            step_rows = self._conn.execute(
+                "SELECT status FROM steps WHERE goal_id = ?", (goal_id,)
+            ).fetchall()
+            # Auto-complete atomically when every step is done/skipped, keeping the
+            # step caller's attribution on the status change.
+            if (
+                step_rows
+                and all(r["status"] in ("done", "skipped") for r in step_rows)
+                and goal_row["status"] != "done"
+            ):
+                self._conn.execute(
+                    "UPDATE goals SET status = 'done', status_actor = ?, status_run_id = ?, "
+                    "status_changed_at = ?, status_seq = status_seq + 1, updated_at = ? WHERE id = ?",
+                    (actor, run_id, now, now, goal_id),
+                )
+            else:
+                self._conn.execute("UPDATE goals SET updated_at = ? WHERE id = ?", (now, goal_id))
+        return self.get(goal_id)
 
 
 def _clean_category(value: str) -> str:
@@ -672,10 +798,13 @@ __all__ = [
     "CATEGORIES",
     "CHECK_IN_CADENCES",
     "GOAL_STATUSES",
+    "STATUS_ACTORS",
     "STEP_STATUSES",
     "Goal",
     "GoalStore",
     "Step",
+    "current_goal_run_id",
+    "goal_run_context",
     "next_check_in",
     "parse_check_in",
     "parse_due",

@@ -28,6 +28,7 @@ from nanomuse.goals.evaluation import (
     evaluate,
     fingerprint,
 )
+from nanomuse.goals.store import STATUS_ACTORS
 from nanomuse.logger import logger
 
 RunOutcome = Literal["completed", "failed", "interrupted"]
@@ -169,6 +170,14 @@ class ShadowRunRecord:
     snapshot: dict[str, Any] | None
     created: bool = False
     conflict: bool = False
+    goal_status_actor: str = "unknown"
+    goal_status_run_id: str = ""
+    goal_status_seq: int = 0
+
+
+def _check_status_actor(actor: str | None) -> None:
+    if actor is not None and actor not in STATUS_ACTORS:
+        raise ValueError(f"status actor must be one of {STATUS_ACTORS}")
 
 
 class GoalShadowLedger:
@@ -235,6 +244,9 @@ class GoalShadowLedger:
                     finish_digest TEXT NOT NULL DEFAULT '',
                     snapshot_json TEXT NOT NULL DEFAULT '',
                     updated_at INTEGER NOT NULL,
+                    goal_status_actor TEXT NOT NULL DEFAULT 'unknown',
+                    goal_status_run_id TEXT NOT NULL DEFAULT '',
+                    goal_status_seq INTEGER NOT NULL DEFAULT 0,
                     UNIQUE (run_id, attempt)
                 )
                 """
@@ -242,10 +254,14 @@ class GoalShadowLedger:
             cols = {
                 r["name"] for r in self._conn.execute("PRAGMA table_info(shadow_runs)").fetchall()
             }
-            if "finish_seq" not in cols:
-                self._conn.execute(
-                    "ALTER TABLE shadow_runs ADD COLUMN finish_seq INTEGER NOT NULL DEFAULT 0"
-                )
+            for column, decl in (
+                ("finish_seq", "INTEGER NOT NULL DEFAULT 0"),
+                ("goal_status_actor", "TEXT NOT NULL DEFAULT 'unknown'"),
+                ("goal_status_run_id", "TEXT NOT NULL DEFAULT ''"),
+                ("goal_status_seq", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if column not in cols:
+                    self._conn.execute(f"ALTER TABLE shadow_runs ADD COLUMN {column} {decl}")
             self._conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_shadow_source_key_attempt
@@ -318,6 +334,13 @@ class GoalShadowLedger:
             snapshot=snapshot,
             created=created,
             conflict=conflict,
+            goal_status_actor=row["goal_status_actor"]
+            if "goal_status_actor" in row.keys()
+            else "unknown",
+            goal_status_run_id=row["goal_status_run_id"]
+            if "goal_status_run_id" in row.keys()
+            else "",
+            goal_status_seq=row["goal_status_seq"] if "goal_status_seq" in row.keys() else 0,
         )
 
     def _record_conflict(
@@ -358,9 +381,13 @@ class GoalShadowLedger:
         contract: Contract | None = None,
         goal_store_status: str = "",
         now: int | None = None,
+        goal_status_actor: str = "unknown",
+        goal_status_run_id: str = "",
+        goal_status_seq: int = 0,
     ) -> ShadowRunRecord:
         if not run_id.strip() or not goal_id.strip() or not source.strip():
             raise ValueError("run_id, goal_id and source must be non-empty")
+        _check_status_actor(goal_status_actor)
         ts = _now_epoch() if now is None else now
         resolved_host = host_id or _default_host_id()
         rev, chash, cjson = _serialize_contract(contract) if contract is not None else (0, "", "")
@@ -471,9 +498,10 @@ class GoalShadowLedger:
                 INSERT INTO shadow_runs (
                     run_id, attempt, host_id, source, source_key, goal_id,
                     contract_revision, contract_hash, contract_json, goal_store_status,
-                    state, started_at, updated_at
+                    state, started_at, updated_at,
+                    goal_status_actor, goal_status_run_id, goal_status_seq
                 )
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     run_id,
@@ -489,6 +517,9 @@ class GoalShadowLedger:
                     "started",
                     ts,
                     ts,
+                    goal_status_actor,
+                    goal_status_run_id,
+                    goal_status_seq,
                 ),
             )
             inserted = self._conn.execute(
@@ -514,9 +545,13 @@ class GoalShadowLedger:
         key_calls: Sequence[dict[str, Any]] = (),
         goal_store_status: str | None = None,
         only_if_started: bool = False,
+        goal_status_actor: str | None = None,
+        goal_status_run_id: str | None = None,
+        goal_status_seq: int | None = None,
     ) -> ShadowRunRecord:
         if state not in ("completed", "failed", "interrupted"):
             raise ValueError(f"invalid terminal run state: {state}")
+        _check_status_actor(goal_status_actor)
         ts = _now_epoch() if now is None else now
         evidence_dicts = [asdict(e) for e in evidence]
         key_calls_list = [dict(c) for c in key_calls]
@@ -532,6 +567,21 @@ class GoalShadowLedger:
 
             store_status = (
                 goal_store_status if goal_store_status is not None else row["goal_store_status"]
+            )
+            final_status_actor = (
+                goal_status_actor
+                if goal_status_actor is not None
+                else (row["goal_status_actor"] if "goal_status_actor" in row.keys() else "unknown")
+            )
+            final_status_run_id = (
+                goal_status_run_id
+                if goal_status_run_id is not None
+                else (row["goal_status_run_id"] if "goal_status_run_id" in row.keys() else "")
+            )
+            final_status_seq = (
+                goal_status_seq
+                if goal_status_seq is not None
+                else (row["goal_status_seq"] if "goal_status_seq" in row.keys() else 0)
             )
             finish_digest = fingerprint(
                 {
@@ -629,7 +679,8 @@ class GoalShadowLedger:
                     verdict=?, decision=?, decision_reason=?,
                     stalled_streak=?, unknown_streak=?,
                     tier1_failed_json=?, key_calls_json=?, evidence_json=?,
-                    finish_digest=?, snapshot_json=?, updated_at=?
+                    finish_digest=?, snapshot_json=?, updated_at=?,
+                    goal_status_actor=?, goal_status_run_id=?, goal_status_seq=?
                 WHERE run_id=? AND attempt=? AND state='started'
                 """,
                 (
@@ -649,6 +700,9 @@ class GoalShadowLedger:
                     finish_digest,
                     snapshot_json,
                     final_ts,
+                    final_status_actor,
+                    final_status_run_id,
+                    final_status_seq,
                     run_id,
                     attempt,
                 ),
@@ -788,6 +842,7 @@ class GoalShadowLedger:
 
 
 _EVIDENCE_KINDS = ("file.sha256.v1", "file.bytes.v1")
+_ATTRIBUTION_BUCKETS = ("assistant", "other_run", "human", "external", "unknown")
 
 
 def _empty_shadow_summary(*, exists: bool) -> dict[str, Any]:
@@ -796,6 +851,7 @@ def _empty_shadow_summary(*, exists: bool) -> dict[str, Any]:
         "total_runs": 0,
         "by_verdict": {},
         "false_completions": 0,
+        "false_completions_by_actor": {bucket: 0 for bucket in _ATTRIBUTION_BUCKETS},
         "unknown_runs": 0,
         "evidence_kinds": {kind: 0 for kind in _EVIDENCE_KINDS},
         "conflicts": 0,
@@ -874,11 +930,37 @@ def summarize_shadow_runs(
             conn.execute("COMMIT")
             return _empty_shadow_summary(exists=True)
 
-        query = """
-            SELECT run_id, attempt, goal_id, goal_store_status, state, verdict, decision,
-                   decision_reason, started_at, finished_at, evidence_json, snapshot_json
-            FROM shadow_runs
-        """
+        shadow_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(shadow_runs)").fetchall()
+        }
+        has_actor = "goal_status_actor" in shadow_cols
+        has_status_run_id = "goal_status_run_id" in shadow_cols
+        has_status_seq = "goal_status_seq" in shadow_cols
+        extra_cols = [
+            col
+            for col, present in (
+                ("goal_status_actor", has_actor),
+                ("goal_status_run_id", has_status_run_id),
+                ("goal_status_seq", has_status_seq),
+            )
+            if present
+        ]
+        select_cols = [
+            "run_id",
+            "attempt",
+            "goal_id",
+            "goal_store_status",
+            "state",
+            "verdict",
+            "decision",
+            "decision_reason",
+            "started_at",
+            "finished_at",
+            "evidence_json",
+            "snapshot_json",
+            *extra_cols,
+        ]
+        query = f"SELECT {', '.join(select_cols)} FROM shadow_runs"
         params: tuple[Any, ...] = ()
         if goal_id is not None:
             query += " WHERE goal_id=?"
@@ -888,6 +970,7 @@ def summarize_shadow_runs(
 
         by_verdict: dict[str, int] = {}
         false_completions = 0
+        false_completions_by_actor = {bucket: 0 for bucket in _ATTRIBUTION_BUCKETS}
         unknown_runs = 0
         evidence_kinds = {kind: 0 for kind in _EVIDENCE_KINDS}
         skipped_records = 0
@@ -897,12 +980,24 @@ def summarize_shadow_runs(
             verdict = row["verdict"] or ""
             decision = row["decision"] or ""
             store_status = row["goal_store_status"] or ""
+            status_actor = (row["goal_status_actor"] if has_actor else "unknown") or "unknown"
+            status_run_id = (row["goal_status_run_id"] if has_status_run_id else "") or ""
             if verdict:
                 by_verdict[verdict] = by_verdict.get(verdict, 0) + 1
             if verdict == "unknown":
                 unknown_runs += 1
             if store_status == "done" and decision == "replan" and verdict != "unknown":
-                false_completions += 1
+                if status_actor == "assistant":
+                    if status_run_id == row["run_id"]:
+                        false_completions += 1
+                        false_completions_by_actor["assistant"] += 1
+                    else:
+                        false_completions_by_actor["other_run"] += 1
+                elif status_actor in ("human", "external"):
+                    false_completions_by_actor[status_actor] += 1
+                else:
+                    false_completions += 1
+                    false_completions_by_actor["unknown"] += 1
 
             try:
                 evidence_list = json.loads(row["evidence_json"] or "[]")
@@ -954,6 +1049,8 @@ def summarize_shadow_runs(
                             "decision_reason": row["decision_reason"],
                             "started_at": started_val,
                             "finished_at": finished_val,
+                            "goal_status_actor": status_actor,
+                            "goal_status_run_id": status_run_id,
                         }
                     )
 
@@ -993,6 +1090,7 @@ def summarize_shadow_runs(
             "total_runs": len(rows),
             "by_verdict": by_verdict,
             "false_completions": false_completions,
+            "false_completions_by_actor": false_completions_by_actor,
             "unknown_runs": unknown_runs,
             "evidence_kinds": evidence_kinds,
             "conflicts": conflicts,
@@ -1043,7 +1141,22 @@ class ShadowGoalObserver:
             return
         self._note_loss(exc)
 
-    def begin_run(self, run_id: str, **kwargs: Any) -> ShadowRunRecord | None:
+    def begin_run(
+        self,
+        run_id: str,
+        *,
+        goal_status_actor: str | None = None,
+        goal_status_run_id: str | None = None,
+        goal_status_seq: int | None = None,
+        **kwargs: Any,
+    ) -> ShadowRunRecord | None:
+        _check_status_actor(goal_status_actor)
+        if goal_status_actor is not None:
+            kwargs["goal_status_actor"] = goal_status_actor
+        if goal_status_run_id is not None:
+            kwargs["goal_status_run_id"] = goal_status_run_id
+        if goal_status_seq is not None:
+            kwargs["goal_status_seq"] = goal_status_seq
         if not self.enabled:
             return None
         try:
@@ -1052,7 +1165,23 @@ class ShadowGoalObserver:
             self._note_loss(exc)
             return None
 
-    def finish_run(self, run_id: str, attempt: int, **kwargs: Any) -> ShadowRunRecord | None:
+    def finish_run(
+        self,
+        run_id: str,
+        attempt: int,
+        *,
+        goal_status_actor: str | None = None,
+        goal_status_run_id: str | None = None,
+        goal_status_seq: int | None = None,
+        **kwargs: Any,
+    ) -> ShadowRunRecord | None:
+        _check_status_actor(goal_status_actor)
+        if goal_status_actor is not None:
+            kwargs["goal_status_actor"] = goal_status_actor
+        if goal_status_run_id is not None:
+            kwargs["goal_status_run_id"] = goal_status_run_id
+        if goal_status_seq is not None:
+            kwargs["goal_status_seq"] = goal_status_seq
         if not self.enabled:
             return None
         try:

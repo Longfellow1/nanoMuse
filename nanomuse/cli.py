@@ -533,7 +533,7 @@ def goals_status(goal_id: str, status: str, config: ConfigOpt = None) -> None:
     from nanomuse.goals import GoalStore
 
     s = _settings(config)
-    goal = GoalStore(s.goals_db).set_status(goal_id, status)
+    goal = GoalStore(s.goals_db).set_status(goal_id, status, actor="human")
     console.print(goal.render() if goal else f"[red]no goal {goal_id}[/red]")
 
 
@@ -588,6 +588,10 @@ def goals_shadow(
     )
     table.add_row("By verdict", verdicts or "-")
     table.add_row("Runs: goal done, replan advised", str(summary["false_completions"]))
+    by_actor = summary.get("false_completions_by_actor") or {}
+    actor_parts = [f"{rich_escape(k)} {v}" for k, v in by_actor.items() if v]
+    if actor_parts:
+        table.add_row("Done + replan by actor", ", ".join(actor_parts))
     table.add_row("Unknown verdict runs", str(summary["unknown_runs"]))
     kinds = ", ".join(
         f"{rich_escape(kind)} {count}" for kind, count in summary["evidence_kinds"].items()
@@ -597,7 +601,14 @@ def goals_shadow(
     table.add_row("Observation loss", str(summary["observation_loss"]))
     table.add_row("Skipped records", str(summary["skipped_records"]))
     console.print(table)
-    if summary["false_completions"] or summary["recent_discrepancies"]:
+    discrepancies = summary["recent_discrepancies"]
+    has_unknown_actor = any(
+        (item.get("goal_status_actor") or "unknown") == "unknown" for item in discrepancies
+    )
+    has_known_actor = any(
+        (item.get("goal_status_actor") or "unknown") != "unknown" for item in discrepancies
+    )
+    if has_unknown_actor or (summary["false_completions"] and not has_known_actor):
         console.print("The ledger does not record who marked the goal done.")
 
     if summary["total_runs"] == 0:
@@ -613,13 +624,15 @@ def goals_shadow(
     recent.add_column("Verdict")
     recent.add_column("Decision")
     recent.add_column("Reason")
-    for item in summary["recent_discrepancies"]:
+    recent.add_column("Actor")
+    for item in discrepancies:
         recent.add_row(
             rich_escape(str(item["run_id"])),
             str(item["attempt"]),
             rich_escape(str(item["verdict"])),
             rich_escape(str(item["decision"])),
             rich_escape(str(item["decision_reason"])),
+            rich_escape(str(item.get("goal_status_actor") or "unknown")),
         )
     console.print(recent)
 
