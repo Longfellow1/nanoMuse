@@ -36,7 +36,7 @@ from nanomuse.bridge.server import Bridge
 from nanomuse.cloud import CLOUD_KEY, DEFAULT_CHAT_MODEL, CloudError, model_url
 from nanomuse.coding.service import CodingService
 from nanomuse.config import SENTINEL_MODES, UNATTENDED_MODES, LLMSettings, Settings
-from nanomuse.goals import Goal
+from nanomuse.goals import Goal, goal_run_context
 from nanomuse.goals.shadow import (
     is_host_alive as _is_shadow_host_alive,
 )
@@ -1454,6 +1454,9 @@ class MuseService:
                 host_id=self._shadow_host_id,
                 contract=shadow_contract,
                 goal_store_status=goal_obj.status,
+                goal_status_actor=goal_obj.status_actor,
+                goal_status_run_id=goal_obj.status_run_id,
+                goal_status_seq=goal_obj.status_seq,
             )
             if rec is None or not rec.created or rec.host_id != self._shadow_host_id:
                 return None
@@ -1476,10 +1479,15 @@ class MuseService:
         goal, _contract, run_id, attempt, _started_status = shadow_ctx
         try:
             latest_goal = self.app.goals.get(goal.id)
-            store_status = latest_goal.status if latest_goal is not None else goal.status
+            source_goal = latest_goal if latest_goal is not None else goal
+            store_status = source_goal.status
+            status_actor = source_goal.status_actor
+            status_run_id = source_goal.status_run_id
+            status_seq = source_goal.status_seq
         except Exception as exc:  # noqa: BLE001
             self.app.shadow_goals.note_external_loss(exc)
             store_status = ""
+            status_actor, status_run_id, status_seq = "unknown", "", 0
         return self.app.shadow_goals.finish_run(
             run_id,
             attempt,
@@ -1488,6 +1496,9 @@ class MuseService:
             evidence=evidence,
             key_calls=thread.agent.last_turn_calls,
             goal_store_status=store_status,
+            goal_status_actor=status_actor,
+            goal_status_run_id=status_run_id,
+            goal_status_seq=status_seq,
         )
 
     def _build_shadow_goal_notice(
@@ -1500,12 +1511,35 @@ class MuseService:
         started_status: str,
         post_run_status: str,
         record: Any,
+        *,
+        status_actor: str | None = None,
+        status_run_id: str | None = None,
     ) -> tuple[str, str, dict[str, Any]] | None:
         """Build a local-only warn notice payload when a goal becomes done unverified."""
         try:
             if not self.app.shadow_goals.enabled:
                 return None
             if contract is None:
+                return None
+            resolved_actor = (
+                status_actor
+                if status_actor is not None
+                else (getattr(record, "goal_status_actor", "unknown") or "unknown")
+                if record is not None
+                else "unknown"
+            )
+            resolved_run_id = (
+                status_run_id
+                if status_run_id is not None
+                else (getattr(record, "goal_status_run_id", "") or "")
+                if record is not None
+                else ""
+            )
+            # A human/external status change, or one by a different assistant run,
+            # is not this run's false completion. Unknown still warns (legacy rows).
+            if resolved_actor in ("human", "external"):
+                return None
+            if resolved_actor == "assistant" and resolved_run_id and resolved_run_id != run_id:
                 return None
             if record is not None:
                 if not getattr(record, "contract_hash", ""):
@@ -1517,7 +1551,11 @@ class MuseService:
                 verdict = str(getattr(record, "verdict", "") or "")
             else:
                 verdict = "unknown"
-            if started_status == "done" or post_run_status != "done":
+            if post_run_status != "done":
+                return None
+            if started_status == "done" and not (
+                resolved_actor == "assistant" and resolved_run_id == run_id
+            ):
                 return None
             if verdict == "verified":
                 return None
@@ -1604,19 +1642,23 @@ class MuseService:
         *,
         state: str,
         stop_reason: str,
-    ) -> tuple[Any | None, str, bool]:
-        """Collect post-run evidence off-thread; return ``(record, post_run_status, cancelled)``."""
+    ) -> tuple[Any | None, str, str, str, bool]:
+        """Collect post-run evidence off-thread; return
+        ``(record, post_run_status, post_run_actor, post_run_status_run_id, cancelled)``."""
         if shadow_ctx is None or not self.app.shadow_goals.enabled:
-            return None, "", False
+            return None, "", "unknown", "", False
         goal, contract, run_id, attempt, _started_status = shadow_ctx
-        # Snapshot status before awaiting evidence so an external done update
-        # during collection is not attributed to this run's notice.
+        # Snapshot status and attribution before awaiting evidence so an external
+        # done update during collection is not attributed to this run's notice.
         try:
             pre_collect_goal = self.app.goals.get(goal.id)
             post_run_status = str(pre_collect_goal.status) if pre_collect_goal is not None else ""
+            status_actor = getattr(pre_collect_goal, "status_actor", "unknown") or "unknown"
+            status_run_id = getattr(pre_collect_goal, "status_run_id", "") or ""
         except Exception as exc:  # noqa: BLE001
             self.app.shadow_goals.note_external_loss(exc)
             post_run_status = ""
+            status_actor, status_run_id = "unknown", ""
         cancelled = False
         evidence: list[Any] = []
         try:
@@ -1625,9 +1667,13 @@ class MuseService:
             cancelled = True
             evidence = []
         rec = self._finish_shadow_goal(
-            shadow_ctx, thread, state=state, stop_reason=stop_reason, evidence=evidence
+            shadow_ctx,
+            thread,
+            state=state,
+            stop_reason=stop_reason,
+            evidence=evidence,
         )
-        return rec, post_run_status, cancelled
+        return rec, post_run_status, status_actor, status_run_id, cancelled
 
     async def _worker(self, thread: Thread) -> None:
         token = current_thread.set(thread.id)
@@ -1661,13 +1707,23 @@ class MuseService:
                     )
                     shadow_ctx = self._begin_shadow_goal(incoming.delivery)
                     self.ui.begin_run(thread.id, background=purpose, model_used=incoming.model)
-                    final = await thread.agent.run(
-                        text,
-                        purpose=purpose,
-                        files=incoming.files,
-                        language=incoming.language,
-                        run=incoming.run,
+                    goal_run_id = (
+                        shadow_ctx[2]
+                        if shadow_ctx is not None
+                        else (
+                            f"service:{incoming.delivery}"
+                            if incoming.delivery
+                            else f"chat:{thread.id}:{uuid.uuid4().hex[:8]}"
+                        )
                     )
+                    with goal_run_context(goal_run_id):
+                        final = await thread.agent.run(
+                            text,
+                            purpose=purpose,
+                            files=incoming.files,
+                            language=incoming.language,
+                            run=incoming.run,
+                        )
                     quiet, final = (
                         prompts.split_quiet(final or "") if purpose else (False, final or "")
                     )
@@ -1690,6 +1746,8 @@ class MuseService:
                     (
                         shadow_rec,
                         post_run_status,
+                        post_run_actor,
+                        post_run_status_run_id,
                         cancelled_during_collect,
                     ) = await self._finish_shadow_goal_async(
                         shadow_ctx,
@@ -1701,7 +1759,12 @@ class MuseService:
                     shadow_ctx = None
                     staged_shadow_notice = (
                         self._build_shadow_goal_notice(
-                            thread, *notice_ctx, post_run_status, shadow_rec
+                            thread,
+                            *notice_ctx,
+                            post_run_status,
+                            shadow_rec,
+                            status_actor=post_run_actor,
+                            status_run_id=post_run_status_run_id,
                         )
                         if not cancelled_during_collect and notice_ctx is not None
                         else None
@@ -1739,6 +1802,8 @@ class MuseService:
                     (
                         shadow_rec,
                         post_run_status,
+                        post_run_actor,
+                        post_run_status_run_id,
                         cancelled_during_collect,
                     ) = await self._finish_shadow_goal_async(
                         shadow_ctx,
@@ -1768,7 +1833,12 @@ class MuseService:
                         and notice_ctx is not None
                     ):
                         staged_shadow_notice = self._build_shadow_goal_notice(
-                            thread, *notice_ctx, post_run_status, shadow_rec
+                            thread,
+                            *notice_ctx,
+                            post_run_status,
+                            shadow_rec,
+                            status_actor=post_run_actor,
+                            status_run_id=post_run_status_run_id,
                         )
                     if incoming.delivery:
                         self._complete_delivery(

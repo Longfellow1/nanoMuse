@@ -124,6 +124,13 @@ def test_missing_database_reports_zero_and_creates_nothing(
         "total_runs": 0,
         "by_verdict": {},
         "false_completions": 0,
+        "false_completions_by_actor": {
+            "assistant": 0,
+            "other_run": 0,
+            "human": 0,
+            "external": 0,
+            "unknown": 0,
+        },
         "unknown_runs": 0,
         "evidence_kinds": {"file.sha256.v1": 0, "file.bytes.v1": 0},
         "conflicts": 0,

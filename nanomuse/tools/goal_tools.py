@@ -4,9 +4,21 @@ from __future__ import annotations
 
 from typing import Any
 
-from nanomuse.goals import CATEGORIES, GOAL_STATUSES, STEP_STATUSES, GoalStore
+from nanomuse.goals import (
+    CATEGORIES,
+    GOAL_STATUSES,
+    STEP_STATUSES,
+    GoalStore,
+    current_goal_run_id,
+)
 from nanomuse.schema import RiskLevel, ToolResult
 from nanomuse.tools.base import BaseTool, CallAssessment
+
+
+def _tool_attribution() -> tuple[str, str]:
+    """Attribution is host-trusted: the model cannot choose the actor or run ID."""
+    rid = current_goal_run_id()
+    return ("assistant", rid) if rid else ("unknown", "")
 
 
 class Goals(BaseTool):
@@ -121,6 +133,7 @@ class Goals(BaseTool):
             )
 
         try:
+            actor, run_id = _tool_attribution()
             if action == "create":
                 if not title:
                     return ToolResult.fail("`title` is required")
@@ -158,7 +171,14 @@ class Goals(BaseTool):
                 if step_index is None:
                     return ToolResult.fail("`step_index` is required")
                 return show(
-                    self.store.update_step(goal_id, int(step_index), status=status, note=note)
+                    self.store.update_step(
+                        goal_id,
+                        int(step_index),
+                        status=status,
+                        note=note,
+                        actor=actor,
+                        run_id=run_id,
+                    )
                 )
             if action == "add_step":
                 if not title:
@@ -180,7 +200,7 @@ class Goals(BaseTool):
             if action == "set_status":
                 if not status:
                     return ToolResult.fail("`status` is required")
-                return show(self.store.set_status(goal_id, status))
+                return show(self.store.set_status(goal_id, status, actor=actor, run_id=run_id))
             if action == "note":
                 if not note:
                     return ToolResult.fail("`note` is required")

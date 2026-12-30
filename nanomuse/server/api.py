@@ -820,11 +820,13 @@ def create_app(settings: Settings, service: MuseService | None = None) -> FastAP
         store = svc.app.goals
         try:
             if body.status:
-                store.set_status(goal_id, body.status)
+                store.set_status(goal_id, body.status, actor="human")
             if body.note:
                 store.append_note(goal_id, body.note)
             if body.step_index is not None and (body.step_status or body.step_note is not None):
-                store.update_step(goal_id, body.step_index, body.step_status, body.step_note)
+                store.update_step(
+                    goal_id, body.step_index, body.step_status, body.step_note, actor="human"
+                )
             if any(
                 v is not None
                 for v in (body.title, body.description, body.category, body.due, body.check_in)
@@ -858,7 +860,7 @@ def create_app(settings: Settings, service: MuseService | None = None) -> FastAP
         goal = _goal_or_404(goal_id)
         if not goal.proposal:
             raise HTTPException(409, "nothing proposed")
-        svc.app.goals.accept_proposal(goal_id)
+        svc.app.goals.accept_proposal(goal_id, actor="human")
         svc.bus.publish({"kind": "goals"})
         return goal_to_dict(_goal_or_404(goal_id))
 

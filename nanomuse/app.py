@@ -30,7 +30,7 @@ from nanomuse.cost.gate import MonthlyBudgetGate
 from nanomuse.cost.ledger import PriceEntry
 from nanomuse.cost.recording import TaskCostRecorder
 from nanomuse.cost.store import PersistentCostLedger
-from nanomuse.goals import Goal, GoalStore
+from nanomuse.goals import Goal, GoalStore, goal_run_context
 from nanomuse.goals.contracts import collect_workspace_evidence
 from nanomuse.goals.evaluation import Contract, Evidence
 from nanomuse.goals.shadow import (
@@ -730,6 +730,9 @@ class NanoMuseApp:
                 host_id=host_id,
                 contract=contract,
                 goal_store_status=goal.status,
+                goal_status_actor=goal.status_actor,
+                goal_status_run_id=goal.status_run_id,
+                goal_status_seq=goal.status_seq,
             )
             shadow_active = rec is not None and rec.created and rec.host_id == host_id
         outcome: str = "failed"
@@ -738,10 +741,11 @@ class NanoMuseApp:
         try:
             self.agent.reset()
             surfacing = prompts.SURFACING.get("default", "")
-            reply = await self.agent.run(
-                prompts.ADVANCE_GOAL_PROMPT.format(goal=goal.render(), surfacing=surfacing),
-                run="goal",
-            )
+            with goal_run_context(run_id):
+                reply = await self.agent.run(
+                    prompts.ADVANCE_GOAL_PROMPT.format(goal=goal.render(), surfacing=surfacing),
+                    run="goal",
+                )
             budget_stopped = str(self.agent.last_budget.get("stopped") or "")
             if budget_stopped:
                 outcome = "failed"
@@ -779,10 +783,15 @@ class NanoMuseApp:
                 if shadow_active:
                     try:
                         latest = self.goals.get(goal.id)
-                        store_status = latest.status if latest is not None else goal.status
+                        source_goal = latest if latest is not None else goal
+                        store_status = source_goal.status
+                        status_actor = source_goal.status_actor
+                        status_run_id = source_goal.status_run_id
+                        status_seq = source_goal.status_seq
                     except Exception as exc:  # noqa: BLE001
                         self.shadow_goals.note_external_loss(exc)
                         store_status = ""
+                        status_actor, status_run_id, status_seq = "unknown", "", 0
                     self.shadow_goals.finish_run(
                         run_id,
                         attempt,
@@ -791,6 +800,9 @@ class NanoMuseApp:
                         evidence=evidence,
                         key_calls=self.agent.last_turn_calls,
                         goal_store_status=store_status,
+                        goal_status_actor=status_actor,
+                        goal_status_run_id=status_run_id,
+                        goal_status_seq=status_seq,
                     )
             finally:
                 if self.shadow_goals.enabled:
